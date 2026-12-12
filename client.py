@@ -7,6 +7,7 @@ credentials or faking stateless completions.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 import contextvars
@@ -16,13 +17,18 @@ import hashlib
 import inspect
 import json
 import logging
+import mimetypes
+import os
+from pathlib import Path
 import queue
 import re
+import stat
 import sys
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+from urllib import parse as urllib_parse
 import uuid
 
 try:
@@ -49,6 +55,40 @@ ACPSessionPool = _session_pool.ACPSessionPool
 logger = logging.getLogger(__name__)
 
 _DATA_IMAGE_URL_RE = re.compile(r"^data:(image/[\w.+-]+);base64,(.+)$", re.DOTALL)
+_DATA_URL_RE = re.compile(r"^data:([^;,]+)(?:;[^,]*)?;base64,(.+)$", re.DOTALL)
+_MAX_LOCAL_IMAGE_BYTES = 15 * 1024 * 1024
+
+_IMAGE_EXT_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".tiff": "image/tiff",
+    ".tif": "image/tiff",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".avif": "image/avif",
+    ".svg": "image/svg+xml",
+}
+
+_AUDIO_FORMAT_MIME: dict[str, str] = {
+    "wav": "audio/wav",
+    "wave": "audio/wav",
+    "mp3": "audio/mpeg",
+    "mpeg": "audio/mpeg",
+    "ogg": "audio/ogg",
+    "oga": "audio/ogg",
+    "opus": "audio/opus",
+    "flac": "audio/flac",
+    "m4a": "audio/mp4",
+    "mp4": "audio/mp4",
+    "aac": "audio/aac",
+    "webm": "audio/webm",
+    "pcm": "audio/pcm",
+    "pcm16": "audio/pcm",
+}
 _THINKING_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 _THINKING_ALIASES: dict[str, str] = {
     "minimal": "low",
@@ -122,20 +162,301 @@ def _flatten_text_content(content: Any) -> str:
         for item in content:
             if isinstance(item, Mapping):
                 kind = item.get("type")
-                if kind == "text" and isinstance(item.get("text"), str):
+                if kind in ("text", "input_text") and isinstance(item.get("text"), str):
                     parts.append(item["text"])
-                elif kind in ("image_url", "image"):
+                elif kind in ("image_url", "image", "input_image"):
                     parts.append("[image]")
+                elif kind in ("input_audio", "audio"):
+                    parts.append("[audio]")
+                elif kind in ("file", "input_file"):
+                    parts.append("[file]")
             elif isinstance(item, str):
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return str(content)
 
 
+def _guess_image_mime(path_str: str) -> str | None:
+    ext = Path(path_str).suffix.lower()
+    if ext in _IMAGE_EXT_MIME:
+        return _IMAGE_EXT_MIME[ext]
+    guessed, _ = mimetypes.guess_type(path_str)
+    if guessed and guessed.startswith("image/"):
+        return guessed
+    return None
+
+
+def _extract_local_path_from_url(url: str) -> tuple[str | None, bool]:
+    """Return ``(local_path, is_local_candidate)`` for an image URL/path string.
+
+    Distinguishes ``file://`` URIs and local filesystem paths from remote URLs
+    (``http://``, ``https://``, etc.). Remote ``file://otherhost/...`` URIs are
+    rejected as unsafe local candidates (returns ``(None, True)``).
+    """
+    lower = url.lower()
+    if lower.startswith("file://"):
+        parsed = urllib_parse.urlsplit(url)
+        if parsed.netloc and parsed.netloc.lower() not in ("localhost",):
+            return None, True
+        raw_path = urllib_parse.unquote(parsed.path or "")
+        # On Windows, file:///C:/foo yields /C:/foo -> strip leading slash.
+        if (
+            os.name == "nt"
+            and len(raw_path) >= 3
+            and raw_path[0] == "/"
+            and raw_path[1].isalpha()
+            and raw_path[2] == ":"
+        ):
+            raw_path = raw_path[1:]
+        return (raw_path if raw_path else None), True
+
+    # Any other URI scheme (http://, https://, data:, s3://, etc.) is not a local path.
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url) or lower.startswith("data:"):
+        return None, False
+
+    return url, True
+
+
+def _load_local_image_block(url: str, *, supports_images: bool) -> dict[str, Any]:
+    """Safely convert a local image path or ``file://`` URI into an ACP image block."""
+    raw_path, _ = _extract_local_path_from_url(url)
+    if not raw_path:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: invalid local file URI ({url})]",
+        }
+
+    label = Path(raw_path).name or raw_path
+
+    # Check Hermes's file-safety guard on the raw path BEFORE any resolve/stat/open.
+    try:
+        from agent.file_safety import raise_if_read_blocked
+    except ImportError:
+        raise_if_read_blocked = None
+    if callable(raise_if_read_blocked):
+        try:
+            raise_if_read_blocked(raw_path)
+        except ValueError:
+            return {
+                "type": "text",
+                "text": f"[Image omitted: local file read blocked ({label})]",
+            }
+
+    if not supports_images:
+        return {
+            "type": "text",
+            "text": "[Image omitted: active Antigravity session does not advertise image input]",
+        }
+
+    expanded = Path(os.path.expanduser(raw_path))
+    try:
+        st = expanded.stat()
+    except OSError:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: local file not found ({label})]",
+        }
+
+    if not stat.S_ISREG(st.st_mode):
+        return {
+            "type": "text",
+            "text": f"[Image omitted: path is not a regular file ({label})]",
+        }
+
+    mime_type = _guess_image_mime(str(expanded))
+    if not mime_type:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: unsupported non-image file ({label})]",
+        }
+
+    if st.st_size <= 0:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: local image file is empty ({label})]",
+        }
+    if st.st_size > _MAX_LOCAL_IMAGE_BYTES:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: local image exceeds 15 MB limit ({label})]",
+        }
+
+    try:
+        with expanded.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_LOCAL_IMAGE_BYTES + 1)
+    except OSError:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: could not read local image ({label})]",
+        }
+
+    if not raw_bytes or len(raw_bytes) > _MAX_LOCAL_IMAGE_BYTES:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: local image exceeds 15 MB limit ({label})]",
+        }
+
+    return {
+        "type": "image",
+        "mimeType": mime_type,
+        "data": base64.b64encode(raw_bytes).decode("ascii"),
+    }
+
+
+def _convert_image_url_or_path(url: str, *, supports_images: bool) -> dict[str, Any]:
+    match = _DATA_IMAGE_URL_RE.fullmatch(url)
+    if match:
+        if supports_images:
+            return {
+                "type": "image",
+                "mimeType": match.group(1),
+                "data": match.group(2),
+            }
+        return {
+            "type": "text",
+            "text": "[Image omitted: active Antigravity session does not advertise image input]",
+        }
+
+    _local_path, is_local = _extract_local_path_from_url(url)
+    if is_local:
+        return _load_local_image_block(url, supports_images=supports_images)
+
+    return {
+        "type": "text",
+        "text": f"[Image referenced by URL: {url}]",
+    }
+
+
+def _convert_audio_part(
+    part: Mapping[str, Any],
+    *,
+    supports_audio: bool,
+) -> dict[str, Any] | None:
+    inner = part.get("input_audio") if isinstance(part.get("input_audio"), Mapping) else part
+    raw_data = inner.get("data")
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        return None
+    data = raw_data.strip()
+
+    raw_mime = inner.get("mimeType") or inner.get("mime_type") or part.get("mimeType") or part.get("mime_type")
+    raw_fmt = inner.get("format") or part.get("format")
+
+    mime_type = str(raw_mime).strip() if isinstance(raw_mime, str) and raw_mime.strip() else ""
+    data_match = _DATA_URL_RE.fullmatch(data)
+    if data_match:
+        if not mime_type:
+            mime_type = data_match.group(1).strip()
+        data = data_match.group(2).strip()
+
+    if not mime_type and isinstance(raw_fmt, str) and raw_fmt.strip():
+        fmt = raw_fmt.strip().lower().lstrip(".")
+        mime_type = _AUDIO_FORMAT_MIME.get(fmt) or (fmt if "/" in fmt else f"audio/{fmt}")
+    if not mime_type:
+        mime_type = "audio/wav"
+
+    if supports_audio:
+        return {
+            "type": "audio",
+            "mimeType": mime_type,
+            "data": data,
+        }
+    return {
+        "type": "text",
+        "text": "[Audio omitted: active Antigravity session does not advertise audio input]",
+    }
+
+
+def _convert_file_part(
+    part: Mapping[str, Any],
+    *,
+    supports_embedded_context: bool,
+) -> dict[str, Any]:
+    inner = part.get("file") if isinstance(part.get("file"), Mapping) else part
+    filename = str(
+        inner.get("filename") or inner.get("name") or part.get("filename") or part.get("name") or ""
+    ).strip()
+    raw_uri = str(
+        inner.get("uri") or inner.get("file_url") or part.get("uri") or part.get("file_url") or ""
+    ).strip()
+    file_id = str(inner.get("file_id") or part.get("file_id") or "").strip()
+    mime_type = str(
+        inner.get("mimeType")
+        or inner.get("mime_type")
+        or part.get("mimeType")
+        or part.get("mime_type")
+        or ""
+    ).strip()
+
+    inline_text: str | None = None
+    if isinstance(inner.get("text"), str):
+        inline_text = inner["text"]
+    elif isinstance(part.get("text"), str):
+        inline_text = part["text"]
+
+    raw_blob = (
+        inner.get("blob")
+        or inner.get("file_data")
+        or inner.get("data")
+        or part.get("blob")
+        or part.get("file_data")
+        or part.get("data")
+    )
+    blob_data: str | None = None
+    if isinstance(raw_blob, str) and raw_blob.strip():
+        candidate = raw_blob.strip()
+        data_match = _DATA_URL_RE.fullmatch(candidate)
+        if data_match:
+            if not mime_type:
+                mime_type = data_match.group(1).strip()
+            blob_data = data_match.group(2).strip()
+        else:
+            blob_data = candidate
+
+    if not mime_type:
+        guessed, _ = mimetypes.guess_type(filename or raw_uri)
+        mime_type = guessed or ("text/plain" if inline_text is not None else "application/octet-stream")
+
+    if raw_uri:
+        uri = raw_uri
+    elif filename:
+        uri = f"file:///{urllib_parse.quote(filename.lstrip('/'))}"
+    elif file_id:
+        uri = f"file:///{urllib_parse.quote(file_id)}"
+    else:
+        uri = "file:///attachment"
+
+    label = filename or raw_uri or file_id or "attachment"
+    if supports_embedded_context and (inline_text is not None or blob_data is not None):
+        resource: dict[str, Any] = {
+            "uri": uri,
+            "mimeType": mime_type,
+        }
+        if inline_text is not None:
+            resource["text"] = inline_text
+        elif blob_data is not None:
+            resource["blob"] = blob_data
+        return {
+            "type": "resource",
+            "resource": resource,
+        }
+
+    if not supports_embedded_context and (inline_text is not None or blob_data is not None):
+        return {
+            "type": "text",
+            "text": f"[File omitted: active Antigravity session does not advertise embedded context ({label})]",
+        }
+    return {
+        "type": "text",
+        "text": f"[File referenced: {label}]",
+    }
+
+
 def message_to_acp_blocks(
     content: Any,
     *,
     supports_images: bool = True,
+    supports_audio: bool = False,
+    supports_embedded_context: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert an OpenAI message ``content`` field into ACP prompt content blocks."""
     if content is None:
@@ -154,34 +475,33 @@ def message_to_acp_blocks(
         if not isinstance(part, Mapping):
             continue
         kind = part.get("type")
-        if kind == "text":
+        if kind in ("text", "input_text"):
             text = part.get("text")
             if isinstance(text, str):
                 blocks.append({"type": "text", "text": text})
-        elif kind == "image_url":
+        elif kind in ("image_url", "input_image"):
             raw_url = part.get("image_url")
+            if raw_url is None and kind == "input_image":
+                raw_url = part.get("url")
             url = raw_url.get("url") if isinstance(raw_url, Mapping) else raw_url
-            if not isinstance(url, str) or not url.strip():
-                continue
-            url = url.strip()
-            match = _DATA_IMAGE_URL_RE.fullmatch(url)
-            if match:
+            if isinstance(url, str) and url.strip():
+                blocks.append(_convert_image_url_or_path(url.strip(), supports_images=supports_images))
+            elif (
+                kind == "input_image"
+                and isinstance(part.get("data"), str)
+                and isinstance(part.get("mimeType"), str)
+            ):
                 if supports_images:
                     blocks.append({
                         "type": "image",
-                        "mimeType": match.group(1),
-                        "data": match.group(2),
+                        "mimeType": part["mimeType"],
+                        "data": part["data"],
                     })
                 else:
                     blocks.append({
                         "type": "text",
                         "text": "[Image omitted: active Antigravity session does not advertise image input]",
                     })
-            else:
-                blocks.append({
-                    "type": "text",
-                    "text": f"[Image referenced by URL: {url}]",
-                })
         elif kind == "image" and isinstance(part.get("data"), str) and isinstance(part.get("mimeType"), str):
             if supports_images:
                 blocks.append({
@@ -194,6 +514,12 @@ def message_to_acp_blocks(
                     "type": "text",
                     "text": "[Image omitted: active Antigravity session does not advertise image input]",
                 })
+        elif kind in ("input_audio", "audio"):
+            converted_audio = _convert_audio_part(part, supports_audio=supports_audio)
+            if converted_audio is not None:
+                blocks.append(converted_audio)
+        elif kind in ("file", "input_file"):
+            blocks.append(_convert_file_part(part, supports_embedded_context=supports_embedded_context))
         elif isinstance(part.get("text"), str):
             blocks.append({"type": "text", "text": part["text"]})
 
@@ -233,10 +559,18 @@ def _split_messages(
 def extract_turn_payload(
     messages: Sequence[Mapping[str, Any]] | None,
     supports_images: bool = True,
+    *,
+    supports_audio: bool = False,
+    supports_embedded_context: bool = False,
 ) -> TurnPayload:
     """Separate system prompt, prior conversation turns, and latest user ACP blocks."""
     system_prompt, prior_messages, current_msg = _split_messages(messages)
-    blocks = message_to_acp_blocks(current_msg.get("content"), supports_images=supports_images)
+    blocks = message_to_acp_blocks(
+        current_msg.get("content"),
+        supports_images=supports_images,
+        supports_audio=supports_audio,
+        supports_embedded_context=supports_embedded_context,
+    )
     return TurnPayload(
         system_prompt=system_prompt,
         prior_messages=prior_messages,
@@ -1272,6 +1606,8 @@ class AntigravityACPClient:
                             content_blocks = message_to_acp_blocks(
                                 current_msg.get("content"),
                                 supports_images=pooled.acp.supports_images,
+                                supports_audio=pooled.acp.supports_audio,
+                                supports_embedded_context=pooled.acp.supports_embedded_context,
                             )
                             if needs_history_seed and prior_messages:
                                 seeded = format_condensed_history(prior_messages)

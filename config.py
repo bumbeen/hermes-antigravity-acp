@@ -15,7 +15,13 @@ logger = logging.getLogger(__name__)
 
 PROVIDER_ID = "antigravity-acp"
 BRIDGE_SERVER_NAME = "hermes-antigravity-acp"
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.2.0"
+
+HERMES_ATTACHMENT_SUBDIRS: tuple[str, ...] = (
+    "attachments",
+    "images",
+    "cache/documents",
+)
 
 NEVER_BRIDGED: frozenset[str] = frozenset({
     "terminal",
@@ -103,6 +109,7 @@ class PluginSettings:
     aux_model: str = ""
     allow_aux_calls: bool = True
     persist_sessions: bool = True
+    share_hermes_attachment_dirs: bool = True
 
     def resolved_hermes_tools(self) -> tuple[str, ...]:
         """Return effective bridged Hermes tool names with ``NEVER_BRIDGED`` excluded."""
@@ -236,6 +243,7 @@ def parse_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
         aux_model=_as_str(raw, "aux_model", ""),
         allow_aux_calls=_as_bool(raw, "allow_aux_calls", True),
         persist_sessions=_as_bool(raw, "persist_sessions", True),
+        share_hermes_attachment_dirs=_as_bool(raw, "share_hermes_attachment_dirs", True),
     )
 
 
@@ -433,3 +441,46 @@ def resolve_workspace_dir(
         with suppress(OSError):
             default_dir.chmod(0o700)
     return default_dir.resolve()
+
+
+def resolve_attachment_dirs(
+    settings: PluginSettings,
+    hermes_home: Path | str,
+    cwd: Path | str,
+) -> tuple[str, ...]:
+    """Collect existing Hermes attachment directories to share via ACP ``additionalDirectories``.
+
+    Checks ``("attachments", "images", "cache/documents")`` under *hermes_home*, resolves
+    real paths, deduplicates, and excludes *cwd* itself or directories already inside *cwd*.
+    """
+    if not settings.share_hermes_attachment_dirs:
+        return ()
+
+    home_path = Path(hermes_home).expanduser()
+    try:
+        resolved_cwd = Path(cwd).expanduser().resolve()
+    except OSError:
+        resolved_cwd = Path(cwd).expanduser()
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for rel in HERMES_ATTACHMENT_SUBDIRS:
+        candidate = home_path / rel
+        try:
+            if not candidate.is_dir():
+                continue
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved == resolved_cwd:
+            continue
+        try:
+            resolved.relative_to(resolved_cwd)
+            continue
+        except ValueError:
+            pass
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return tuple(out)

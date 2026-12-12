@@ -1,6 +1,6 @@
 name: antigravity-acp
 kind: model-provider
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 description: >-
   Google Antigravity ACP model provider — drives the official, unmodified `agy acp` CLI over
@@ -166,3 +166,11 @@ config_schema:
       Persist opaque Antigravity session IDs under `<hermes_home>/cache/antigravity-acp/` so
       restarting Hermes or reopening a chat resumes the existing Antigravity session and prompt
       cache.
+  share_hermes_attachment_dirs:
+    type: bool
+    default: true
+    label: Share Hermes attachment directories
+    description: >-
+      When true (default), pass existing Hermes media and document directories (`attachments`,
+      `images`, `cache/documents` under `<hermes_home>`) via ACP `additionalDirectories` when
+      supported by `agy`, allowing Antigravity to read attached files directly.

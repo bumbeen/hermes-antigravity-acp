@@ -2029,3 +2029,249 @@ class TestPersistentResumeAndLiveModeSwitch:
             pool1.shutdown_all_sync()
 
         assert store.load(home_key, "sess-abort-disk") is None
+
+
+class TestMultimodalAndAttachmentParity:
+    """Wave 3 tests for ACP multimodal capabilities, attachment dirs, and block conversion."""
+
+    def test_message_to_acp_blocks_input_text_images_audio_files_and_safety(
+        self,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        import base64
+
+        tmp_path = isolated_hermes_env["tmp_path"]
+        hermes_home = isolated_hermes_env["hermes_home"]
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        img_file = tmp_path / "photo.png"
+        img_file.write_bytes(png_bytes)
+
+        non_img_file = tmp_path / "notes.txt"
+        non_img_file.write_text("plain text", encoding="utf-8")
+
+        # Sensitive file blocked by agent.file_safety (e.g. .env or HERMES_HOME/auth.json)
+        secret_env = tmp_path / ".env"
+        secret_env.write_bytes(png_bytes)
+        secret_auth = hermes_home / "auth.json"
+        secret_auth.write_bytes(png_bytes)
+
+        oversized = tmp_path / "huge.png"
+        with oversized.open("wb") as fh:
+            fh.seek(15 * 1024 * 1024 + 1)
+            fh.write(b"\x00")
+
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+        b64_audio = base64.b64encode(b"RIFFdemo-audio").decode("ascii")
+        b64_pdf = base64.b64encode(b"%PDF-1.4\n").decode("ascii")
+
+        content = [
+            {"type": "input_text", "text": "Inspect these items"},
+            {"type": "input_image", "image_url": str(img_file)},
+            {"type": "image_url", "image_url": {"url": img_file.as_uri()}},
+            {"type": "input_image", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/remote.png"}},
+            {"type": "image_url", "image_url": {"url": str(secret_env)}},
+            {"type": "image_url", "image_url": {"url": str(secret_auth)}},
+            {"type": "image_url", "image_url": {"url": str(non_img_file)}},
+            {"type": "image_url", "image_url": {"url": str(tmp_path / "missing.png")}},
+            {"type": "image_url", "image_url": {"url": str(oversized)}},
+            {"type": "input_audio", "input_audio": {"data": b64_audio, "format": "mp3"}},
+            {"type": "audio", "data": b64_audio, "mimeType": "audio/ogg"},
+            {"type": "file", "file": {"filename": "report.pdf", "file_data": f"data:application/pdf;base64,{b64_pdf}"}},
+            {"type": "input_file", "filename": "README.md", "mimeType": "text/markdown", "text": "# Hello"},
+            {"type": "input_file", "filename": "remote-only.pdf", "file_id": "file-123"},
+        ]
+
+        # 1. All capabilities enabled
+        blocks = acp_client_mod.message_to_acp_blocks(
+            content,
+            supports_images=True,
+            supports_audio=True,
+            supports_embedded_context=True,
+        )
+        assert blocks[0] == {"type": "text", "text": "Inspect these items"}
+        # Local path, file:// URI, and data URL all become native ACP image blocks
+        assert blocks[1] == {"type": "image", "mimeType": "image/png", "data": b64_png}
+        assert blocks[2] == {"type": "image", "mimeType": "image/png", "data": b64_png}
+        assert blocks[3] == {"type": "image", "mimeType": "image/png", "data": b64_png}
+        # Remote URL stays text reference
+        assert blocks[4] == {"type": "text", "text": "[Image referenced by URL: https://example.com/remote.png]"}
+        # Blocked (.env and auth.json), non-image, missing, and oversized all fall back safely to text
+        assert blocks[5]["type"] == "text" and "blocked" in blocks[5]["text"].lower()
+        assert blocks[6]["type"] == "text" and "blocked" in blocks[6]["text"].lower()
+        assert blocks[7]["type"] == "text" and "non-image" in blocks[7]["text"].lower()
+        assert blocks[8]["type"] == "text" and "not found" in blocks[8]["text"].lower()
+        assert blocks[9]["type"] == "text" and "15 mb" in blocks[9]["text"].lower()
+        # Audio blocks
+        assert blocks[10] == {"type": "audio", "mimeType": "audio/mpeg", "data": b64_audio}
+        assert blocks[11] == {"type": "audio", "mimeType": "audio/ogg", "data": b64_audio}
+        # Embedded context resource blocks (blob + text) and file-id-only fallback
+        assert blocks[12] == {
+            "type": "resource",
+            "resource": {
+                "uri": "file:///report.pdf",
+                "mimeType": "application/pdf",
+                "blob": b64_pdf,
+            },
+        }
+        assert blocks[13] == {
+            "type": "resource",
+            "resource": {
+                "uri": "file:///README.md",
+                "mimeType": "text/markdown",
+                "text": "# Hello",
+            },
+        }
+        assert blocks[14]["type"] == "text" and "remote-only.pdf" in blocks[14]["text"]
+
+        # 2. Default capabilities (supports_audio=False, supports_embedded_context=False)
+        fallback_blocks = acp_client_mod.message_to_acp_blocks(
+            [
+                {"type": "input_audio", "input_audio": {"data": b64_audio, "format": "wav"}},
+                {"type": "audio", "data": b64_audio, "mimeType": "audio/flac"},
+                {"type": "file", "file": {"filename": "report.pdf", "file_data": b64_pdf}},
+                {"type": "input_file", "filename": "README.md", "text": "# Hello"},
+            ]
+        )
+        assert fallback_blocks[0] == {
+            "type": "text",
+            "text": "[Audio omitted: active Antigravity session does not advertise audio input]",
+        }
+        assert fallback_blocks[1] == {
+            "type": "text",
+            "text": "[Audio omitted: active Antigravity session does not advertise audio input]",
+        }
+        assert fallback_blocks[2]["type"] == "text" and "report.pdf" in fallback_blocks[2]["text"]
+        assert fallback_blocks[3]["type"] == "text" and "README.md" in fallback_blocks[3]["text"]
+
+    def test_acp_capabilities_additional_dirs_and_live_multimodal_forwarding(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        import base64
+
+        hermes_home = isolated_hermes_env["hermes_home"]
+        attachments_dir = hermes_home / "attachments"
+        images_dir = hermes_home / "images"
+        docs_dir = hermes_home / "cache" / "documents"
+        attachments_dir.mkdir(parents=True)
+        images_dir.mkdir(parents=True)
+        docs_dir.mkdir(parents=True)
+
+        # 1. Full capabilities advertised: additionalDirectories passed on session/new AND session/resume,
+        # and audio + embedded file resource forwarded natively on live turns.
+        fake_full = make_fake_agy(name="agy-mm-full")
+        b64_audio = base64.b64encode(b"audio-bytes").decode("ascii")
+        pool1 = pool_mod.ACPSessionPool()
+        try:
+            c1 = acp_client_mod.AntigravityACPClient(command=str(fake_full["binary"]), pool=pool1)
+            r1 = c1.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Analyze audio and file"},
+                            {"type": "input_audio", "input_audio": {"data": b64_audio, "format": "flac"}},
+                            {"type": "input_file", "filename": "spec.txt", "mimeType": "text/plain", "text": "hello"},
+                        ],
+                    }
+                ],
+                stream=False,
+                _acp_session_id="sess-mm-full",
+            )
+            t1 = r1.choices[0].message.content
+        finally:
+            pool1.shutdown_all_sync()
+
+        log_full = fake_full["read_log"]()
+        sess_new = next(m for m in log_full if m.get("method") == "session/new")
+        expected_dirs = [
+            str(attachments_dir.resolve()),
+            str(images_dir.resolve()),
+            str(docs_dir.resolve()),
+        ]
+        assert sess_new["params"]["additionalDirectories"] == expected_dirs
+
+        prompt_msg = next(m for m in log_full if m.get("method") == "session/prompt")
+        prompt_blocks = prompt_msg["params"]["prompt"]
+        assert any(b.get("type") == "audio" and b.get("mimeType") == "audio/flac" for b in prompt_blocks)
+        assert any(
+            b.get("type") == "resource" and b.get("resource", {}).get("text") == "hello"
+            for b in prompt_blocks
+        )
+
+        # Resume on a new pool MUST also pass additionalDirectories on session/resume
+        pool2 = pool_mod.ACPSessionPool()
+        try:
+            c2 = acp_client_mod.AntigravityACPClient(command=str(fake_full["binary"]), pool=pool2)
+            c2.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Analyze audio and file"},
+                            {"type": "input_audio", "input_audio": {"data": b64_audio, "format": "flac"}},
+                            {"type": "input_file", "filename": "spec.txt", "mimeType": "text/plain", "text": "hello"},
+                        ],
+                    },
+                    {"role": "assistant", "content": t1},
+                    {"role": "user", "content": "Follow up"},
+                ],
+                stream=False,
+                _acp_session_id="sess-mm-full",
+            )
+        finally:
+            pool2.shutdown_all_sync()
+
+        log_resumed = fake_full["read_log"]()
+        sess_resume = next(m for m in log_resumed if m.get("method") == "session/resume")
+        assert sess_resume["params"]["additionalDirectories"] == expected_dirs
+
+        # 2. Capabilities disabled: additionalDirectories omitted cleanly (no error!),
+        # and audio + embedded file fall back cleanly to text blocks!
+        fake_limited = make_fake_agy(
+            name="agy-mm-limited",
+            extra_flags=("--no-audio", "--no-embedded-context", "--no-additional-directories"),
+        )
+        pool3 = pool_mod.ACPSessionPool()
+        try:
+            c3 = acp_client_mod.AntigravityACPClient(command=str(fake_limited["binary"]), pool=pool3)
+            c3.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Fallback check"},
+                            {"type": "input_audio", "input_audio": {"data": b64_audio, "format": "wav"}},
+                            {"type": "input_file", "filename": "spec.txt", "text": "hello"},
+                        ],
+                    }
+                ],
+                stream=False,
+                _acp_session_id="sess-mm-limited",
+            )
+        finally:
+            pool3.shutdown_all_sync()
+
+        log_limited = fake_limited["read_log"]()
+        sess_new_lim = next(m for m in log_limited if m.get("method") == "session/new")
+        assert "additionalDirectories" not in sess_new_lim["params"]
+        prompt_lim = next(m for m in log_limited if m.get("method") == "session/prompt")
+        lim_blocks = prompt_lim["params"]["prompt"]
+        assert all(b.get("type") == "text" for b in lim_blocks)
+        assert any("Audio omitted" in b.get("text", "") for b in lim_blocks)
+        assert any("spec.txt" in b.get("text", "") for b in lim_blocks)
+
+        # 3. Fingerprint changes when share_hermes_attachment_dirs toggles
+        import config as plugin_config
+
+        s_on = plugin_config.PluginSettings(share_hermes_attachment_dirs=True)
+        s_off = plugin_config.PluginSettings(share_hermes_attachment_dirs=False)
+        fp_on = pool_mod._settings_session_fingerprint(s_on, "/usr/bin/agy", hermes_home, ())
+        fp_off = pool_mod._settings_session_fingerprint(s_off, "/usr/bin/agy", hermes_home, ())
+        assert fp_on != fp_off

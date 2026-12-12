@@ -39,7 +39,13 @@ class TestManifestV2:
         assert manifest.name == "antigravity-acp"
         assert manifest.kind == "model-provider"
         assert manifest.manifest_version == SUPPORTED_MANIFEST_VERSION == 2
+        assert manifest.version == "0.2.0"
         assert manifest.requires_hermes == ">=1.0.0"
+
+        import mcp_stdio_shim
+
+        assert plugin_config.PLUGIN_VERSION == "0.2.0"
+        assert mcp_stdio_shim.SHIM_VERSION == "0.2.0"
 
         defaults = {
             key: spec.get("default")
@@ -79,6 +85,7 @@ class TestPluginSettings:
         assert default_from_none.max_concurrent_sessions == 4
         assert default_from_none.allow_aux_calls is True
         assert default_from_none.persist_sessions is True
+        assert default_from_none.share_hermes_attachment_dirs is True
 
     def test_default_hermes_tools_parity_and_single_source_of_truth(self) -> None:
         import hermes_bridge_tools
@@ -132,6 +139,7 @@ class TestPluginSettings:
             "ask_tools": ["browser_vault", "custom_ask"],
             "allow_aux_calls": False,
             "persist_sessions": False,
+            "share_hermes_attachment_dirs": False,
         })
         assert parsed.binary == "/opt/bin/agy"
         assert parsed.default_model == "gemini-4-neon"
@@ -152,6 +160,7 @@ class TestPluginSettings:
         assert parsed.ask_tools == ("browser_vault", "custom_ask")
         assert parsed.allow_aux_calls is False
         assert parsed.persist_sessions is False
+        assert parsed.share_hermes_attachment_dirs is False
 
     def test_invalid_choices_and_bool_as_int_rejected(self) -> None:
         parsed = plugin_config.parse_settings({
@@ -162,6 +171,7 @@ class TestPluginSettings:
             "auto_approve_mcp": "yes",
             "bridge_all_hermes_mcp": "no",
             "persist_sessions": "no",
+            "share_hermes_attachment_dirs": "no",
         })
         assert parsed.default_thinking == ""
         assert parsed.default_mode == "default"
@@ -170,6 +180,7 @@ class TestPluginSettings:
         assert parsed.auto_approve_mcp is True
         assert parsed.bridge_all_hermes_mcp is True
         assert parsed.persist_sessions is True
+        assert parsed.share_hermes_attachment_dirs is True
 
     def test_load_settings_from_profile_config_yaml(self, isolated_hermes_env: dict[str, Path]) -> None:
         hermes_home = isolated_hermes_env["hermes_home"]
@@ -295,6 +306,39 @@ class TestBinaryAndWorkspaceDiscovery:
         assert expected.is_dir()
         if os.name != "nt":
             assert (expected.stat().st_mode & 0o777) == 0o700
+
+    def test_resolve_attachment_dirs_collects_deduplicates_and_excludes_cwd(
+        self,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        tmp_path = isolated_hermes_env["tmp_path"]
+        hermes_home = isolated_hermes_env["hermes_home"]
+        cwd = tmp_path / "workspace"
+        cwd.mkdir()
+
+        # None exist yet -> empty tuple
+        enabled = plugin_config.PluginSettings(share_hermes_attachment_dirs=True)
+        assert plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd) == ()
+
+        attachments = hermes_home / "attachments"
+        attachments.mkdir()
+        docs = hermes_home / "cache" / "documents"
+        docs.mkdir(parents=True)
+        # Symlink `images` -> `attachments` should deduplicate to one real path
+        (hermes_home / "images").symlink_to(attachments)
+
+        resolved = plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd)
+        assert resolved == (str(attachments.resolve()), str(docs.resolve()))
+
+        # Disabled setting returns ()
+        disabled = plugin_config.PluginSettings(share_hermes_attachment_dirs=False)
+        assert plugin_config.resolve_attachment_dirs(disabled, hermes_home, cwd) == ()
+
+        # Excludes cwd itself and paths already inside cwd
+        assert plugin_config.resolve_attachment_dirs(enabled, hermes_home, attachments) == (
+            str(docs.resolve()),
+        )
+        assert plugin_config.resolve_attachment_dirs(enabled, hermes_home, hermes_home) == ()
 
 
 class TestCleanAgyEnvAndArgv:

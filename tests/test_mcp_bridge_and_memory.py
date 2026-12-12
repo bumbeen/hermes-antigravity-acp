@@ -1435,7 +1435,8 @@ class TestLazyMCPBridgeSecurityAndFormatting:
             lambda name, _args, **_kw: (executed.append(name) or json.dumps({"ok": True, "tool": name})),
         )
 
-        # Zero configured MCP servers -> mcp_list and mcp_call omitted completely
+        # Zero configured MCP servers with auto-bridging enabled -> STILL emits mcp_list/mcp_call
+        # so servers added or enabled mid-session work without restarting the ACP session.
         status_rows: list[dict[str, Any]] = []
         status_calls: list[bool] = []
 
@@ -1455,9 +1456,29 @@ class TestLazyMCPBridgeSecurityAndFormatting:
         )
         empty_settings = plugin_config.PluginSettings(hermes_tools=("memory",))
         empty_cat = hermes_bridge_tools.build_catalog(empty_settings)
-        assert "mcp_list" not in empty_cat
-        assert "mcp_call" not in empty_cat
+        assert "mcp_list" in empty_cat
+        assert "mcp_call" in empty_cat
+        assert "enum" not in empty_cat["mcp_list"]["inputSchema"]["properties"]["server"]
+        assert "enum" not in empty_cat["mcp_call"]["inputSchema"]["properties"]["server"]
         assert status_calls and all(status_calls)
+
+        # Calling mcp_list with 0 servers returns a clean message without raising
+        empty_list_res = hermes_bridge_tools.dispatch_tool("mcp_list", {}, empty_cat, settings=empty_settings)
+        assert "No bridged MCP servers" in empty_list_res["content"][0]["text"]
+
+        # Enabling a server mid-session works immediately using the already-emitted empty_cat!
+        status_rows[:] = [{"name": "delta", "status": "connected", "disabled": False}]
+        mid_session_list = hermes_bridge_tools.dispatch_tool("mcp_list", {}, empty_cat, settings=empty_settings)
+        assert mid_session_list["isError"] is False
+        assert json.loads(mid_session_list["content"][0]["text"])["servers"] == {"delta": 1}
+        status_rows[:] = []
+
+        # Explicitly empty enabled_toolsets MUST still omit mcp_list and mcp_call even when auto-bridging
+        for empty_ts in ([], (), set()):
+            agent_empty_ts = SimpleNamespace(enabled_toolsets=empty_ts, disabled_toolsets=None)
+            cat_blocked = hermes_bridge_tools.build_catalog(empty_settings, agent_empty_ts)
+            assert "mcp_list" not in cat_blocked
+            assert "mcp_call" not in cat_blocked
 
         # Populate profile-scoped statuses covering connected, lazy, connecting, configured, disabled,
         # plus BRIDGE_SERVER_NAME and extra_mcp_servers collisions.

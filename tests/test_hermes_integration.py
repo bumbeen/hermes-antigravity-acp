@@ -399,6 +399,139 @@ class TestStockHermesPluginIntegration:
         assert "session/resume" in methods2
         assert "session/new" not in methods2
 
+    def test_provider_profile_auth_handler_accounts_model_hooks_and_dynamic_vision(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import subprocess
+        from types import SimpleNamespace
+
+        from agent.image_routing import _lookup_supports_vision
+        from hermes_cli.auth import get_external_process_provider_status
+        from hermes_cli.auth_plugin_providers import (
+            dispatch_plugin_auth,
+            plugin_missing_auth_handler_error,
+        )
+        from hermes_cli.web_routers.oauth import _resolve_provider_status
+
+        home = isolated_hermes_env["home"]
+        hermes_home = isolated_hermes_env["hermes_home"]
+        fake = make_fake_agy(name="agy-hooks")
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake["binary"]))
+
+        _install_plugin_symlink(hermes_home)
+        profile = providers.get_provider_profile("antigravity-acp")
+        assert profile is not None
+        assert profile.auth_handler is not None
+        assert profile.account_status is not None
+        assert plugin_missing_auth_handler_error("antigravity-acp", "add") is None
+
+        # 1. static_models, resolve_aux_model, default_reasoning_config, normalize_model_id
+        assert "gemini-4-neon" in profile.static_models
+        assert "gemini-4-hydrogen" in profile.static_models
+        assert profile.resolve_aux_model(vision=False) == "gemini-4-hydrogen"
+        assert profile.resolve_aux_model(vision=True) == "gemini-4-hydrogen"
+        assert profile.default_reasoning_config() is None
+        assert profile.normalize_model_id("neon") == "gemini-4-neon"
+        assert profile.normalize_model_id("OPUS") == "claude-opus-5-5"
+        assert profile.normalize_model_id("neon-high") == "gemini-4-neon-high"
+        assert profile.normalize_model_id("Gemini-4-Carbon") == "gemini-4-carbon"
+        assert profile.normalize_model_id("unrecognized-model") is None
+
+        # Write custom default_model, aux_model, and default_thinking into config.yaml
+        (hermes_home / "config.yaml").write_text(
+            "plugins:\n"
+            "  entries:\n"
+            "    antigravity-acp:\n"
+            "      settings:\n"
+            "        default_model: gemini-next-custom-preview\n"
+            "        aux_model: neon\n"
+            "        default_thinking: high\n",
+            encoding="utf-8",
+        )
+        assert profile.resolve_aux_model() == "gemini-4-neon"
+        assert profile.default_reasoning_config("gemini-next-custom-preview") == {"effort": "high"}
+
+        # Dynamic model_capabilities reports supports_vision=True for configured default_model
+        # BEFORE discover_models() ever runs, so Hermes's _lookup_supports_vision() returns True!
+        assert profile.model_capabilities.get("gemini-next-custom-preview", {}).get("supports_vision") is True
+        assert _lookup_supports_vision("antigravity-acp", "gemini-next-custom-preview", {}) is True
+
+        # 2. external_auth_evidence() & account_status() — strictly subprocess-free!
+        profile.invalidate_catalog_cache()
+        assert profile.external_auth_evidence() == (False, None)
+        acct_out = _resolve_provider_status("antigravity-acp", profile.account_status)
+        assert acct_out["logged_in"] is False
+        assert acct_out["source"] == "antigravity_cli"
+
+        # Local ~/.gemini/antigravity-cli state produces positive evidence without spawning agy
+        agy_cli_dir = home / ".gemini" / "antigravity-cli"
+        agy_cli_dir.mkdir(parents=True)
+        (agy_cli_dir / "installation_id").write_text("test-install-id\n", encoding="utf-8")
+        verified, source = profile.external_auth_evidence()
+        assert verified is True
+        assert source and "gemini_dir" in source
+        ext_status = get_external_process_provider_status("antigravity-acp")
+        assert ext_status["auth_verified"] is True
+        acct_in = _resolve_provider_status("antigravity-acp", profile.account_status)
+        assert acct_in["logged_in"] is True
+        assert "gemini_dir" in acct_in["source_label"]
+
+        # Cached probe takes priority over local dir evidence
+        setup = profile.setup_status(force_refresh=True)
+        assert setup["logged_in"] is True
+        verified_cached, source_cached = profile.external_auth_evidence()
+        assert verified_cached is True
+        assert source_cached == "antigravity (Antigravity Pro)"
+
+        # 3. auth_handler via stock dispatch_plugin_auth (status / add / login / logout / refresh)
+        assert dispatch_plugin_auth("status", SimpleNamespace(provider="antigravity-acp"), "antigravity-acp") is True
+        status_out = capsys.readouterr().out
+        assert "antigravity-acp: logged in" in status_out
+        assert "Antigravity Pro" in status_out
+
+        # Non-interactive add / logout print instructions and return True without raising SystemExit
+        monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
+        assert dispatch_plugin_auth("add", SimpleNamespace(provider="antigravity-acp"), "antigravity-acp") is True
+        assert "login" in capsys.readouterr().out
+        assert dispatch_plugin_auth("logout", SimpleNamespace(provider="antigravity-acp"), "antigravity-acp") is True
+        assert "logout" in capsys.readouterr().out
+
+        # Interactive add / logout invoke `agy login [--no-browser]` and `agy logout`
+        invoked: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kw: Any) -> Any:
+            invoked.append(list(cmd))
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+        monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+        assert dispatch_plugin_auth(
+            "add",
+            SimpleNamespace(provider="antigravity-acp", no_browser=True),
+            "antigravity-acp",
+        ) is True
+        assert dispatch_plugin_auth(
+            "logout",
+            SimpleNamespace(provider="antigravity-acp"),
+            "antigravity-acp",
+        ) is True
+        assert invoked == [
+            [str(fake["binary"]), "login", "--no-browser"],
+            [str(fake["binary"]), "logout"],
+        ]
+
+        # Unknown binary fails cleanly in external_auth_evidence and account_status
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", "/nonexistent/agy-missing")
+        assert profile.external_auth_evidence() == (False, None)
+        acct_missing = profile.account_status()
+        assert acct_missing["logged_in"] is False
+        assert "not found" in acct_missing["source_label"]
+
 
 @pytest.mark.live_agy
 class TestLiveAgyZeroInferenceProbe:
@@ -426,3 +559,62 @@ class TestLiveAgyZeroInferenceProbe:
         fetched = profile.fetch_models(timeout=20.0, force_refresh=False)
         assert isinstance(fetched, list) and len(fetched) == len(models)
         assert all(isinstance(mid, str) and mid for mid in fetched)
+
+    def test_live_agy_multimodal_capabilities_and_additional_directories(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import asyncio
+
+        import acp_protocol
+        import config as plugin_config
+
+        if not shutil.which("agy"):
+            pytest.skip("`agy` CLI is not installed on PATH")
+
+        monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_USE_ENV_HOME", raising=False)
+        tmp_path = isolated_hermes_env["tmp_path"]
+        cwd = tmp_path / "live-cwd"
+        extra_dir = tmp_path / "live-extra-attachments"
+        cwd.mkdir()
+        extra_dir.mkdir()
+
+        settings = plugin_config.PluginSettings()
+        binary = plugin_config.resolve_agy_binary(settings)
+        assert binary is not None
+
+        async def _check() -> None:
+            s1 = acp_protocol.ACPSession(binary, settings, cwd=cwd)
+            try:
+                await s1.open(cwd=cwd, timeout=20.0)
+                assert s1.supports_images is True
+                assert s1.supports_audio is True
+                assert s1.supports_embedded_context is True
+                assert s1.supports_additional_directories is True
+                await s1.start_session(
+                    cwd=cwd,
+                    mcp_servers=[],
+                    additional_directories=[str(extra_dir)],
+                    timeout=20.0,
+                )
+                sid = s1.session_id
+                assert sid
+            finally:
+                await s1.close()
+
+            s2 = acp_protocol.ACPSession(binary, settings, cwd=cwd)
+            try:
+                await s2.open(cwd=cwd, timeout=20.0)
+                await s2.start_session(
+                    cwd=cwd,
+                    mcp_servers=[],
+                    resume_session_id=sid,
+                    additional_directories=[str(extra_dir)],
+                    timeout=20.0,
+                )
+                assert s2.session_id == sid
+            finally:
+                await s2.close()
+
+        asyncio.run(_check())

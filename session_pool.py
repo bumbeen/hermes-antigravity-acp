@@ -108,6 +108,7 @@ def _settings_session_fingerprint(
         "auto_approve_mcp": settings.auto_approve_mcp,
         "auto_approve_servers": list(settings.auto_approve_servers),
         "ask_tools": list(settings.ask_tools),
+        "share_hermes_attachment_dirs": settings.share_hermes_attachment_dirs,
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -545,10 +546,12 @@ class ACPSessionPool:
                             self._sessions.pop(key, None)
                     await existing.close()
 
+            resolved_home = _config.resolve_hermes_home(hermes_home)
+            additional_dirs = _config.resolve_attachment_dirs(settings, resolved_home, cwd)
+
             store: _session_store.SessionStore | None = None
             resume_record: _session_store.SessionRecord | None = None
             if settings.persist_sessions:
-                resolved_home = _config.resolve_hermes_home(hermes_home)
                 store = _session_store.SessionStore(resolved_home)
                 if had_needs_reset or not prior_messages:
                     await asyncio.to_thread(store.delete, home_key, session_id)
@@ -608,6 +611,7 @@ class ACPSessionPool:
                             agent=agent,
                             turn_ctx=turn_ctx,
                             resume_session_id=resume_record.acp_session_id,
+                            additional_directories=additional_dirs,
                         )
                         pooled.committed_history_count = resume_record.committed_history_count
                         pooled.committed_last_assistant_fp = resume_record.committed_last_assistant_fp
@@ -644,6 +648,7 @@ class ACPSessionPool:
                         extra_args=extra_args,
                         agent=agent,
                         turn_ctx=turn_ctx,
+                        additional_directories=additional_dirs,
                     )
 
                 with self._lock:
@@ -683,6 +688,7 @@ class ACPSessionPool:
         agent: Any,
         turn_ctx: contextvars.Context | None = None,
         resume_session_id: str | None = None,
+        additional_directories: Sequence[str] | None = None,
     ) -> PooledACPSession:
         holder: dict[str, PooledACPSession | None] = {"pooled": None}
 
@@ -801,6 +807,7 @@ class ACPSessionPool:
                 model=model,
                 thinking=thinking,
                 mode=mode or settings.default_mode,
+                additional_directories=additional_directories,
             )
             pooled.acp_session_id = acp.session_id
             pooled.touch()

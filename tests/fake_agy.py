@@ -89,6 +89,9 @@ class FakeAgyServer:
         self.fail_resume = False
         self.no_system_append = False
         self.no_images = False
+        self.no_audio = False
+        self.no_embedded_context = False
+        self.no_additional_directories = False
         self.legacy_models = False
 
         i = 0
@@ -108,6 +111,12 @@ class FakeAgyServer:
                 self.no_system_append = True
             elif arg == "--no-images":
                 self.no_images = True
+            elif arg == "--no-audio":
+                self.no_audio = True
+            elif arg == "--no-embedded-context":
+                self.no_embedded_context = True
+            elif arg == "--no-additional-directories":
+                self.no_additional_directories = True
             elif arg == "--legacy-models":
                 self.legacy_models = True
             i += 1
@@ -141,7 +150,9 @@ class FakeAgyServer:
         path = Path(path_str)
         path.parent.mkdir(parents=True, exist_ok=True)
         lines = [json.dumps(item, ensure_ascii=False) for item in self._rpc_log]
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp_path = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
+        tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp_path, path)
         return str(path)
 
     async def send(self, payload: dict[str, Any]) -> None:
@@ -631,17 +642,21 @@ class FakeAgyServer:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         if method == "initialize":
+            session_caps: dict[str, Any] = {"resume": {}}
+            if not self.no_additional_directories:
+                session_caps["additionalDirectories"] = {}
             await self.send({
                 "id": rid,
                 "result": {
                     "protocolVersion": 2,
-                    "agentInfo": {"name": "fake-agy", "version": "1.5.29-fake"},
+                    "agentInfo": {"name": "fake-agy", "version": "1.5.30-fake"},
                     "agentCapabilities": {
-                        "promptCapabilities": {"image": not self.no_images},
-                        "sessionCapabilities": {
-                            "resume": {},
-                            "additionalDirectories": {},
+                        "promptCapabilities": {
+                            "image": not self.no_images,
+                            "audio": not self.no_audio,
+                            "embeddedContext": not self.no_embedded_context,
                         },
+                        "sessionCapabilities": session_caps,
                         "_meta": {
                             "antigravity": {
                                 "systemPrompt": {"append": not self.no_system_append},

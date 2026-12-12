@@ -487,7 +487,30 @@ def _mcp_bridge_specs(
             else f"{server} (not connected now)"
         )
 
-    listing = ", ".join(_label(s) for s in servers)
+    if servers:
+        listing = ", ".join(_label(s) for s in servers)
+        list_desc = (
+            f"List tools on bridged Hermes MCP servers: {listing}. No arguments lists "
+            "all available tools; server/query filter by server and text in the name "
+            "or description; tool returns that tool's full inputSchema. Inspect the "
+            "schema here, then invoke it with mcp_call."
+        )
+        call_desc = (
+            f"Call a tool on a bridged Hermes MCP server ({listing}). Call mcp_list "
+            "first to verify tool names and parameters."
+        )
+    else:
+        list_desc = (
+            "List tools on bridged Hermes MCP servers configured in the active Hermes "
+            "profile (none enabled at session start; servers added or enabled mid-session "
+            "appear automatically). No arguments lists all available tools; server/query "
+            "filter by server and text in the name or description; tool returns that "
+            "tool's full inputSchema. Inspect the schema here, then invoke it with mcp_call."
+        )
+        call_desc = (
+            "Call a tool on a bridged Hermes MCP server. Call mcp_list first to verify "
+            "available servers, tool names, and parameters."
+        )
     server_schema: dict[str, Any] = (
         {"type": "string"}
         if allow_dynamic_servers
@@ -495,12 +518,7 @@ def _mcp_bridge_specs(
     )
     return {
         "mcp_list": {
-            "description": (
-                f"List tools on bridged Hermes MCP servers: {listing}. No arguments lists "
-                "all available tools; server/query filter by server and text in the name "
-                "or description; tool returns that tool's full inputSchema. Inspect the "
-                "schema here, then invoke it with mcp_call."
-            ),
+            "description": list_desc,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
@@ -513,10 +531,7 @@ def _mcp_bridge_specs(
             "_dispatch": "mcp_list",
         },
         "mcp_call": {
-            "description": (
-                f"Call a tool on a bridged Hermes MCP server ({listing}). Call mcp_list "
-                "first to verify tool names and parameters."
-            ),
+            "description": call_desc,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
@@ -530,6 +545,21 @@ def _mcp_bridge_specs(
             "_dispatch": "mcp_call",
         },
     }
+
+
+def _agent_has_empty_enabled_toolsets(agent: Any) -> bool:
+    """Return True when *agent* explicitly restricts ``enabled_toolsets`` to an empty collection."""
+    if agent is None:
+        return False
+    enabled_ts = getattr(agent, "enabled_toolsets", None)
+    if enabled_ts is None:
+        return False
+    if isinstance(enabled_ts, (str, bytes)):
+        return not enabled_ts.strip()
+    try:
+        return len(enabled_ts) == 0
+    except TypeError:
+        return not any(True for _ in enabled_ts)
 
 
 def _memory_provider_tools_allowed(agent: Any, *, memory_tool_present: bool) -> bool:
@@ -687,9 +717,13 @@ def build_catalog(settings: Any = None, agent: Any = None) -> dict[str, dict[str
     _add_memory_provider_tools(catalog, agent, memory_tool_present=("memory" in catalog))
 
     # Lazy 2-tool MCP bridge to stay well under agy's 127-tool cap.
-    if bridged_servers:
+    # When auto-bridging is active, emit mcp_list/mcp_call even at 0 initial servers
+    # (unless agent explicitly passed an empty enabled_toolsets) so servers enabled
+    # mid-session via manage_connections or `hermes mcp add` work immediately.
+    auto_bridge = _is_auto_bridging_mcp(settings)
+    if bridged_servers or (auto_bridge and not _agent_has_empty_enabled_toolsets(agent)):
         counts: dict[str, int] | None = None
-        if registry is not None:
+        if registry is not None and bridged_servers:
             try:
                 live = _live_mcp_definitions(registry, bridged_mcp_names(registry, bridged_servers))
                 counts = {server: len(tools) for server, tools in live.items()}
@@ -699,7 +733,7 @@ def build_catalog(settings: Any = None, agent: Any = None) -> dict[str, dict[str
             _mcp_bridge_specs(
                 bridged_servers,
                 counts,
-                allow_dynamic_servers=_is_auto_bridging_mcp(settings),
+                allow_dynamic_servers=auto_bridge,
             )
         )
 

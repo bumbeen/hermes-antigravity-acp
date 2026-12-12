@@ -55,6 +55,13 @@ hermes model
 ```
 Pick **Antigravity ACP** from the provider list. Hermes checks `agy` availability and login status via a zero-inference handshake, lists your account's live models, and saves your selection.
 
+You can also inspect or manage sign-in directly through Hermes's auth CLI (or **Hermes Desktop → Settings → Accounts**):
+```bash
+hermes auth status antigravity-acp
+hermes auth add antigravity-acp
+hermes auth logout antigravity-acp
+```
+
 You can also use short model aliases in `/model`:
 - `neon` → `gemini-4-neon`
 - `hydrogen` → `gemini-4-hydrogen`
@@ -128,15 +135,29 @@ plugins:
 
         # Cross-restart session resume (opaque session IDs under <hermes_home>/cache/)
         persist_sessions: true
+
+        # Share existing Hermes attachment dirs (`attachments`, `images`,
+        # `cache/documents`) via ACP `additionalDirectories` when supported
+        share_hermes_attachment_dirs: true
 ```
+
+### Persistent Sessions & Live Mode Sync
+- **Cross-restart session resume (`persist_sessions: true`):** Opaque Antigravity session IDs and transcript fingerprints are persisted under `<hermes_home>/cache/antigravity-acp/`. Restarting Hermes or reopening a conversation automatically resumes the existing Antigravity session via `session/resume` without resending prior history or losing the prompt cache.
+- **Live mode & `/yolo` sync:** Changes to `default_mode` apply to live pooled sessions between turns with zero restart overhead, while Hermes `/yolo` and `approvals.mode: off` stay strictly live per-tool-call through Hermes's approval gate.
+
+### Multimodal & Attachment Parity
+- **Images (`image_url`, `input_image`, `image`):** Base64 data URLs and safe local image paths or `file://` URIs (checked against Hermes's file-safety rules, image MIME type, and a 15 MB size limit) are sent as native ACP image blocks whenever the active session advertises image input; remote HTTP/HTTPS URLs and blocked/oversized paths fall back cleanly to safe text references.
+- **Audio (`input_audio`, `audio`):** OpenAI `input_audio` (`wav`, `mp3`, `ogg`, `flac`, `m4a`, etc.) and ACP audio blocks forward natively when `agy` advertises `promptCapabilities.audio`, falling back cleanly to text otherwise.
+- **Files (`file`, `input_file`):** Inline text and base64 files forward as ACP embedded-context `resource` blocks when `agy` advertises `promptCapabilities.embeddedContext`, with safe filename/URI text fallbacks otherwise.
+- **Hermes attachment directories (`share_hermes_attachment_dirs: true`):** Existing `attachments`, `images`, and `cache/documents` directories under `<hermes_home>` are passed via ACP `additionalDirectories` (when supported by `agy`) on both `session/new` and `session/resume` so Antigravity can read attached files directly.
 
 ### Memory Providers
 Built-in Hermes `memory` (both `memory` and `user` targets), `session_search`, and active external **Memory Providers** (e.g., Honcho, Mem0, Hindsight) are discovered dynamically per turn and bridged automatically through the local loopback MCP server. Writes to built-in `memory` mirror to active external memory providers identically to stock Hermes.
 
 ### `extra_mcp_servers` vs `bridge_all_hermes_mcp` / `bridged_mcp_servers` (`agy`'s 127-Tool Cap)
 Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
-- By default (**`bridge_all_hermes_mcp: true`**), every enabled MCP server configured in your active Hermes profile is automatically exposed through just **2 compact lazy-bridge tools** (`mcp_list` and `mcp_call`), keeping tool counts well below 127 while reusing Hermes's existing MCP connections, OAuth sessions, `tools.include` / `tools.exclude` filters, and per-session `enabled_toolsets` / `disabled_toolsets` restrictions. When zero Hermes MCP servers are configured, `mcp_list` and `mcp_call` are omitted completely.
-- Set **`bridge_all_hermes_mcp: false`** to bridge only the servers listed in **`bridged_mcp_servers`** (or include `"*"` in `bridged_mcp_servers` as an explicit wildcard).
+- By default (**`bridge_all_hermes_mcp: true`**), every enabled MCP server configured in your active Hermes profile is automatically exposed through just **2 compact lazy-bridge tools** (`mcp_list` and `mcp_call`), keeping tool counts well below 127 while reusing Hermes's existing MCP connections, OAuth sessions, `tools.include` / `tools.exclude` filters, and per-session `enabled_toolsets` / `disabled_toolsets` restrictions. `mcp_list` and `mcp_call` remain registered under auto-bridging even when zero MCP servers are enabled at session start (unless an agent explicitly restricts `enabled_toolsets` to empty), so servers added or enabled mid-session via `manage_connections` or `hermes mcp add` work immediately without restarting the ACP session.
+- Set **`bridge_all_hermes_mcp: false`** to bridge only the servers listed in **`bridged_mcp_servers`** (or include `"*"` in `bridged_mcp_servers` as an explicit wildcard). When `bridge_all_hermes_mcp: false` and `bridged_mcp_servers` is empty, `mcp_list` and `mcp_call` are omitted completely.
 - Use **`extra_mcp_servers`** for small local stdio or unauthenticated HTTP MCP servers you want attached directly to `agy acp`. Servers listed in `extra_mcp_servers` are automatically excluded from the lazy bridge so they are never double-exposed. Note that Hermes `tools.include` / `tools.exclude` filters do not apply to directly attached `extra_mcp_servers`; keep servers on the lazy bridge when tool filtering is needed.
 
 ### Approval Policy

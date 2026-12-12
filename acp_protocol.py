@@ -337,6 +337,16 @@ class ACPSession:
         return isinstance(prompt_caps, Mapping) and prompt_caps.get("image") is True
 
     @property
+    def supports_audio(self) -> bool:
+        prompt_caps = self.agent_capabilities.get("promptCapabilities")
+        return isinstance(prompt_caps, Mapping) and prompt_caps.get("audio") is True
+
+    @property
+    def supports_embedded_context(self) -> bool:
+        prompt_caps = self.agent_capabilities.get("promptCapabilities")
+        return isinstance(prompt_caps, Mapping) and prompt_caps.get("embeddedContext") is True
+
+    @property
     def supports_system_append(self) -> bool:
         meta = self.agent_capabilities.get("_meta")
         if not isinstance(meta, Mapping):
@@ -350,7 +360,12 @@ class ACPSession:
     @property
     def supports_additional_directories(self) -> bool:
         sc = self.agent_capabilities.get("sessionCapabilities")
-        return isinstance(sc, Mapping) and "additionalDirectories" in sc
+        if not isinstance(sc, Mapping):
+            sc = self.agent_capabilities.get("session_capabilities")
+        if not isinstance(sc, Mapping) or "additionalDirectories" not in sc:
+            return False
+        val = sc.get("additionalDirectories")
+        return val is not False and val is not None
 
     @property
     def selected_model(self) -> str | None:
@@ -921,10 +936,10 @@ class ACPSession:
         sc = self.agent_capabilities.get("sessionCapabilities")
         sc_map = sc if isinstance(sc, Mapping) else {}
 
-        if additional_directories:
-            if not self.supports_additional_directories:
-                raise ACPError("This agy version does not support additional workspace directories")
-            params["additionalDirectories"] = [str(d) for d in additional_directories]
+        if additional_directories and self.supports_additional_directories:
+            cleaned_dirs = [str(d) for d in additional_directories if str(d).strip()]
+            if cleaned_dirs:
+                params["additionalDirectories"] = cleaned_dirs
 
         if system_prompt:
             if self.supports_system_append:
