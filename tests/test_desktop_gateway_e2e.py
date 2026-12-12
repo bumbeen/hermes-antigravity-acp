@@ -549,6 +549,8 @@ class TestDesktopTuiGatewayE2E:
             tool_starts = [p for name, p in events if name == "tool.start"]
             tool_completes = [p for name, p in events if name == "tool.complete"]
             assert any(p.get("name") == "read_file" for p in tool_starts), f"tool.start={tool_starts}"
+            read_start = next(p for p in tool_starts if p.get("name") == "read_file")
+            assert read_start.get("context") == "example.py", f"blank/wrong tool subtitle: {read_start}"
             assert any(p.get("name") == "read_file" for p in tool_completes), f"tool.complete={tool_completes}"
 
             final_payload = _event_payload(complete)
@@ -557,6 +559,79 @@ class TestDesktopTuiGatewayE2E:
             assert "After tool." in final_payload["text"]
             assert final_payload["usage"]["context_max"] == 1_048_576
             assert final_payload["usage"]["input"] > 0
+
+    def test_desktop_plan_checklist_tool_progress_and_inline_diff(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+    ) -> None:
+        home = isolated_hermes_env["home"]
+        hermes_home = isolated_hermes_env["hermes_home"]
+        tmp_path = isolated_hermes_env["tmp_path"]
+        fake = make_fake_agy(name="agy-desktop-wave3")
+
+        _copy_plugin_tree(hermes_home / "plugins" / "antigravity-acp")
+        _write_desktop_config(hermes_home, fake["binary"], set_default_provider=True)
+
+        with _TuiGatewayClient(home=home, hermes_home=hermes_home, cwd=tmp_path) as gw:
+            sid = gw.call(
+                "session.create",
+                {"provider": "antigravity-acp", "model": "gemini-4-neon", "cwd": str(tmp_path)},
+            )["result"]["session_id"]
+
+            # 1. ACP plan updates -> Desktop todo.updated + todo_list tool.complete
+            gw.call("prompt.submit", {"session_id": sid, "text": "@@plan_update"})
+            frames1, complete1 = gw.recv_until(
+                lambda f: _event_type(f) == "message.complete",
+                timeout=20.0,
+            )
+            assert complete1 is not None, f"missing message.complete; stderr={gw.stderr_tail()}"
+            events1 = [(_event_type(f), _event_payload(f)) for f in frames1 if _event_type(f)]
+            todo_updates = [p for name, p in events1 if name == "todo.updated"]
+            assert len(todo_updates) == 2, f"expected 2 todo.updated events, got {todo_updates}"
+            assert todo_updates[0]["revision"] == 1
+            assert todo_updates[1]["revision"] == 2
+            assert [t["status"] for t in todo_updates[1]["todos"]] == [
+                "completed",
+                "completed",
+                "in_progress",
+            ]
+            todo_completes = [
+                p for name, p in events1 if name == "tool.complete" and p.get("name") == "todo_list"
+            ]
+            assert len(todo_completes) == 2
+
+            # 2. Tool-card preview subtitle, intermediate tool.progress, and inline_diff on edit
+            gw.call("prompt.submit", {"session_id": sid, "text": "@@tool_progress_and_diff"})
+            frames2, complete2 = gw.recv_until(
+                lambda f: _event_type(f) == "message.complete",
+                timeout=20.0,
+            )
+            assert complete2 is not None, f"missing message.complete; stderr={gw.stderr_tail()}"
+            events2 = [(_event_type(f), _event_payload(f)) for f in frames2 if _event_type(f)]
+
+            patch_starts = [
+                p for name, p in events2 if name == "tool.start" and p.get("name") == "patch"
+            ]
+            assert len(patch_starts) == 1
+            assert patch_starts[0].get("context") == "src/app.py"
+
+            patch_progress = [
+                p for name, p in events2 if name == "tool.progress" and p.get("name") == "patch"
+            ]
+            assert [p.get("message") for p in patch_progress] == [
+                "Applying edit to src/app.py",
+                "Verifying edit in src/app.py",
+            ]
+            assert all(p.get("tool_id") == "tc-diff-1" for p in patch_progress)
+
+            patch_completes = [
+                p for name, p in events2 if name == "tool.complete" and p.get("name") == "patch"
+            ]
+            assert len(patch_completes) == 1
+            assert patch_completes[0].get("inline_diff"), f"missing inline_diff: {patch_completes[0]}"
+            assert isinstance(patch_completes[0].get("result"), dict)
+            assert "+    return 'hello world'" in patch_completes[0]["result"]["diff"]
 
     def test_desktop_interactive_approval_allow_and_deny(
         self,

@@ -10,6 +10,10 @@ Implements JSON-RPC 2.0 over newline-delimited stdio matching the official
 Prompt directives (inside user text blocks):
   - default: emits `agent_thought_chunk`, `agent_message_chunk`, `usage_update`
   - `@@tool`: emits pre-tool text, `tool_call`, `tool_call_update` completed, post-tool text
+  - `@@plan_update`: emits ACP `plan` updates with `pending`, `in_progress`, and `completed` entries
+  - `@@tool_progress_and_diff [tool_name]`: emits `tool_call` with `rawInput` + `locations`,
+    intermediate `tool_call_update` progress frames (with a duplicate), and a terminal
+    `tool_call_update` containing a `type: "diff"` content block
   - `@@perm_native`: sends `session/request_permission` for native `run_command`
   - `@@perm_mcp_legacy [server] [tool]`: sends legacy `mcp_<server>_<tool>` permission request
   - `@@perm_call_mcp_tool [server] [tool]`: sends `call_mcp_tool` permission request
@@ -403,6 +407,102 @@ class FakeAgyServer:
             await self.send_update(sid, {
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": f"SLOW_DONE:{duration:.2f}"},
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        if "@@plan_update" in full_prompt:
+            await self.send_update(sid, {
+                "sessionUpdate": "plan",
+                "entries": [
+                    {"content": "Inspect repository layout", "status": "completed", "priority": "high"},
+                    {"content": "Implement Wave 3 handlers", "status": "in_progress", "priority": "high"},
+                    {"content": "Run full verification suite", "status": "pending", "priority": "medium"},
+                    {"content": "   ", "status": "pending"},
+                ],
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "PLAN_UPDATED_STEP_1"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "plan",
+                "entries": [
+                    {"content": "Inspect repository layout", "status": "completed", "priority": "high"},
+                    {"content": "Implement Wave 3 handlers", "status": "completed", "priority": "high"},
+                    {"content": "Run full verification suite", "status": "in_progress", "priority": "medium"},
+                ],
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "usage_update",
+                "inputTokens": 24,
+                "outputTokens": 12,
+                "totalTokens": 36,
+                "size": 1048576,
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        diff_match = re.search(r"@@tool_progress_and_diff(?:\s+(\S+))?", full_prompt)
+        if diff_match:
+            tool_name = diff_match.group(1) or "patch"
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-diff-1",
+                "name": tool_name,
+                "title": "Edit src/app.py",
+                "kind": "edit",
+                "status": "in_progress",
+                "rawInput": {"TargetFile": "src/app.py"},
+                "locations": [{"path": "src/app.py", "line": 1}],
+            })
+            # First intermediate progress update
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-diff-1",
+                "status": "in_progress",
+                "title": "Applying edit to src/app.py",
+                "locations": [{"path": "src/app.py", "line": 2}],
+            })
+            # Duplicate intermediate frame (should be suppressed)
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-diff-1",
+                "status": "in_progress",
+                "title": "Applying edit to src/app.py",
+                "locations": [{"path": "src/app.py", "line": 2}],
+            })
+            # Distinct second intermediate progress update
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-diff-1",
+                "status": "in_progress",
+                "title": "Verifying edit in src/app.py",
+            })
+            # Terminal completion with ACP type=="diff" content block
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-diff-1",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "src/app.py",
+                        "oldText": "def greet():\n    return 'hello'\n",
+                        "newText": "def greet():\n    return 'hello world'\n",
+                    }
+                ],
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "DIFF_TOOL_DONE"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "usage_update",
+                "inputTokens": 35,
+                "outputTokens": 15,
+                "totalTokens": 50,
+                "size": 1048576,
             })
             await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
             return

@@ -1118,6 +1118,365 @@ def _make_completion(
     )
 
 
+_ACP_PLAN_STATUS_MAP: dict[str, str] = {
+    "pending": "pending",
+    "todo": "pending",
+    "queued": "pending",
+    "not_started": "pending",
+    "in_progress": "in_progress",
+    "in-progress": "in_progress",
+    "running": "in_progress",
+    "active": "in_progress",
+    "working": "in_progress",
+    "completed": "completed",
+    "complete": "completed",
+    "done": "completed",
+    "finished": "completed",
+    "succeeded": "completed",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "skipped": "cancelled",
+    "failed": "cancelled",
+    "aborted": "cancelled",
+}
+
+_KEY_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^a-zA-Z]|$)|[A-Z]?[a-z]+|[0-9]+")
+_SECRET_EXACT_TOKENS: frozenset[str] = frozenset({
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "secret",
+    "secrets",
+    "authorization",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "bearer",
+    "apikey",
+    "authtoken",
+    "passkey",
+})
+_SECRET_KEY_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("api", "key"),
+    ("access", "key"),
+    ("secret", "key"),
+    ("private", "key"),
+    ("signing", "key"),
+    ("auth", "key"),
+    ("auth", "header"),
+    ("session", "key"),
+    ("client", "key"),
+    ("encryption", "key"),
+    ("master", "key"),
+})
+_FALLBACK_SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)(\S+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s+)([A-Za-z0-9._~+/-]{12,}=*)"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|"
+            r"sk-[A-Za-z0-9_.-]{10,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b((?:api[_-]?key|password|passwd|secret|access[_-]?token|auth[_-]?token)"
+            r"\s*[:=]\s*['\"]?)([^'\"\s&,;]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+_BEARER_STANDALONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])Bearer\s+(?:\[[^\]]+\]|[A-Za-z0-9._~+/-]{12,}=*)",
+    re.IGNORECASE,
+)
+_HERMES_PRIMARY_PREVIEW_KEYS: dict[str, tuple[str, ...]] = {
+    "terminal": ("command",),
+    "web_search": ("query",),
+    "web_extract": ("urls",),
+    "read_file": ("path", "file", "filepath"),
+    "write_file": ("path",),
+    "patch": ("path",),
+    "search_files": ("pattern",),
+    "browser_navigate": ("url",),
+    "browser_click": ("ref",),
+    "browser_type": ("text",),
+    "image_generate": ("prompt",),
+    "text_to_speech": ("text",),
+    "vision_analyze": ("question",),
+    "skill_view": ("name", "file_path"),
+    "skills_list": ("category",),
+    "cronjob_manage": ("action",),
+    "execute_code": ("code",),
+    "browser_exec": ("code",),
+    "delegate_task": ("goal", "tasks", "action"),
+    "skill_manage": ("name",),
+    "memory": ("action", "operations"),
+    "process_manage": ("action", "session_id"),
+    "todo_list": ("todos",),
+}
+_HERMES_FALLBACK_PREVIEW_KEYS: tuple[str, ...] = (
+    "query",
+    "text",
+    "command",
+    "path",
+    "name",
+    "prompt",
+    "code",
+    "goal",
+)
+
+
+def map_acp_plan_entries(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    """Map ACP ``plan`` entries into Hermes ``TodoStore.write(...)`` item dicts."""
+    mapped: list[dict[str, str]] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_content = entry.get("content")
+        content = raw_content.strip() if isinstance(raw_content, str) else ""
+        if not content:
+            continue
+        raw_status = str(entry.get("status") or "pending").strip().lower()
+        status = _ACP_PLAN_STATUS_MAP.get(raw_status, "pending")
+        mapped.append({
+            "id": f"plan-{len(mapped) + 1}",
+            "content": content,
+            "status": status,
+        })
+    return mapped
+
+
+def _format_plan_progress_summary(items: Sequence[Mapping[str, str]]) -> str:
+    if not items:
+        return "Plan cleared"
+    total = len(items)
+    done = sum(1 for item in items if item.get("status") == "completed")
+    active = next((item for item in items if item.get("status") == "in_progress"), None)
+    if active is None:
+        active = next((item for item in items if item.get("status") == "pending"), None)
+    if active and active.get("content"):
+        label = " ".join(str(active["content"]).split())
+        if len(label) > 80:
+            label = label[:79] + "…"
+        return f"Plan ({done}/{total} done): {label}"
+    return f"Plan ({done}/{total} done)"
+
+
+def _is_secret_arg_key(key: str) -> bool:
+    tokens = [tok.lower() for tok in _KEY_TOKEN_RE.findall(key)]
+    if not tokens:
+        return False
+    if any(tok in _SECRET_EXACT_TOKENS for tok in tokens):
+        return True
+    if tokens[-1] == "token":
+        return True
+    return any(
+        (tokens[i], tokens[i + 1]) in _SECRET_KEY_PAIRS
+        for i in range(len(tokens) - 1)
+    )
+
+
+def _redact_text_for_display(text: str, *, code_file: bool = False) -> str:
+    if not isinstance(text, str) or not text:
+        return "" if text is None else str(text)
+    redacted = text
+    used_hermes = False
+    try:
+        from agent.redact import redact_sensitive_text
+        redacted = redact_sensitive_text(text, force=True, code_file=code_file)
+        used_hermes = True
+    except Exception:
+        pass
+    if used_hermes:
+        if "earer" in redacted.lower():
+            redacted = _BEARER_STANDALONE_RE.sub("Bearer [REDACTED]", redacted)
+        return redacted
+    for pattern, repl in _FALLBACK_SECRET_VALUE_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
+
+
+def _apply_hermes_tool_arg_redaction(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    for mod_name in ("agent.display", "agent.redact"):
+        try:
+            mod = __import__(mod_name, fromlist=["redact_tool_args_for_display"])
+            fn = getattr(mod, "redact_tool_args_for_display", None)
+        except Exception:
+            fn = None
+        if callable(fn):
+            try:
+                res = fn(tool_name, dict(args))
+                if isinstance(res, Mapping):
+                    return dict(res)
+            except Exception:
+                pass
+    return dict(args)
+
+
+def _redact_value_for_display(
+    value: Any,
+    *,
+    depth: int = 0,
+    max_str_len: int = 1000,
+) -> Any:
+    if isinstance(value, str):
+        redacted = _redact_text_for_display(value)
+        if max_str_len > 0 and len(redacted) > max_str_len:
+            return redacted[: max_str_len - 1] + "…"
+        return redacted
+    if depth >= 4:
+        return "[...]" if isinstance(value, (Mapping, list, tuple)) else value
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            if _is_secret_arg_key(ks):
+                out[ks] = "[REDACTED]"
+            else:
+                out[ks] = _redact_value_for_display(v, depth=depth + 1, max_str_len=max_str_len)
+        return out
+    if isinstance(value, list):
+        return [
+            _redact_value_for_display(item, depth=depth + 1, max_str_len=max_str_len)
+            for item in value[:20]
+        ]
+    return value
+
+
+def _first_nonempty_str(mapping: Mapping[str, Any], *keys: str) -> str:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def build_display_tool_args(
+    tool_name: str,
+    summary: str = "",
+    meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build redacted, Hermes ``build_tool_preview()``-compatible args for UI tool cards."""
+    raw_input = meta.get("raw_input") if isinstance(meta, Mapping) else None
+    locations = meta.get("locations") if isinstance(meta, Mapping) else None
+    title = meta.get("title") if isinstance(meta, Mapping) and isinstance(meta.get("title"), str) else ""
+
+    base: dict[str, Any] = {}
+    if isinstance(raw_input, Mapping) and raw_input:
+        pre_redacted = _apply_hermes_tool_arg_redaction(tool_name, dict(raw_input))
+        scrubbed = _redact_value_for_display(pre_redacted)
+        if isinstance(scrubbed, dict):
+            base = scrubbed
+
+    if isinstance(locations, list) and locations and "locations" not in base:
+        base["locations"] = _redact_value_for_display(locations, depth=1)
+
+    if not base.get("command"):
+        cmd = _first_nonempty_str(base, "CommandLine", "command", "cmd", "Cmd")
+        if cmd:
+            base["command"] = cmd
+
+    if not base.get("path"):
+        path = _first_nonempty_str(
+            base,
+            "Path",
+            "path",
+            "TargetFile",
+            "AbsolutePath",
+            "file_path",
+            "FilePath",
+            "file",
+            "File",
+            "DirectoryPath",
+            "SearchPath",
+            "TargetPath",
+            "uri",
+        )
+        if not path and isinstance(base.get("locations"), list):
+            for loc in base["locations"]:
+                if isinstance(loc, Mapping) and isinstance(loc.get("path"), str) and loc["path"].strip():
+                    path = loc["path"].strip()
+                    break
+        if path:
+            base["path"] = path
+
+    if not base.get("pattern"):
+        pat = _first_nonempty_str(base, "Pattern", "pattern", "Regex", "regex", "Glob", "glob")
+        if pat:
+            base["pattern"] = pat
+
+    if not base.get("query"):
+        query = _first_nonempty_str(
+            base,
+            "Query",
+            "query",
+            "SearchTerm",
+            "search_query",
+            "pattern",
+            "Pattern",
+        )
+        if query:
+            base["query"] = query
+
+    if tool_name == "search_files" and not base.get("pattern") and base.get("query"):
+        base["pattern"] = base["query"]
+
+    if not base.get("url"):
+        url = _first_nonempty_str(base, "Url", "url", "URL")
+        if url:
+            base["url"] = url
+    if not base.get("urls"):
+        raw_urls = base.get("Urls")
+        if isinstance(raw_urls, list) and raw_urls:
+            base["urls"] = raw_urls
+        elif tool_name == "web_extract" and isinstance(base.get("url"), str) and base["url"]:
+            base["urls"] = [base["url"]]
+
+    if not base.get("name"):
+        if tool_name == "call_mcp_tool":
+            srv = _first_nonempty_str(base, "ServerName", "server_name", "server")
+            tn = _first_nonempty_str(base, "ToolName", "tool_name", "tool")
+            if srv and tn:
+                base["name"] = f"{srv}.{tn}"
+            elif tn:
+                base["name"] = tn
+        else:
+            name_val = _first_nonempty_str(base, "ToolName", "tool_name", "name", "Name", "SkillName")
+            if name_val:
+                base["name"] = name_val
+
+    if not base.get("text"):
+        txt = _first_nonempty_str(base, "Text", "text", "Message", "message")
+        if txt:
+            base["text"] = txt
+    if not base.get("prompt"):
+        prompt_val = _first_nonempty_str(base, "Prompt", "prompt")
+        if prompt_val:
+            base["prompt"] = prompt_val
+    if not base.get("goal"):
+        goal_val = _first_nonempty_str(base, "Goal", "goal")
+        if goal_val:
+            base["goal"] = goal_val
+    if not base.get("code"):
+        code_val = _first_nonempty_str(base, "Code", "code")
+        if code_val:
+            base["code"] = code_val
+
+    primary_keys = _HERMES_PRIMARY_PREVIEW_KEYS.get(tool_name, _HERMES_FALLBACK_PREVIEW_KEYS)
+    has_primary = any(bool(base.get(k)) for k in primary_keys)
+    if not has_primary:
+        fallback_raw = summary or title
+        fallback_text = _redact_text_for_display(fallback_raw) if fallback_raw else ""
+        if fallback_text:
+            base["text"] = fallback_text
+
+    return base
+
+
 def _invoke_agent_callback(
     turn_ctx: contextvars.Context,
     agent: Any,
@@ -1134,6 +1493,61 @@ def _invoke_agent_callback(
         turn_ctx.copy().run(lambda: cb(*args, **kwargs))
     except Exception:
         logger.debug("antigravity-acp: agent.%s raised", attr, exc_info=True)
+
+
+def _invoke_tool_progress_callback(
+    turn_ctx: contextvars.Context,
+    agent: Any,
+    event_type: str,
+    tool_name: str,
+    preview: str | None = None,
+    display_args: dict[str, Any] | None = None,
+    **extra_kwargs: Any,
+) -> None:
+    """Invoke ``agent.tool_progress_callback`` while adapting to simpler signatures."""
+    if agent is None:
+        return
+    cb = getattr(agent, "tool_progress_callback", None)
+    if not callable(cb):
+        return
+
+    all_pos = (event_type, tool_name, preview, display_args)
+    pos_args: tuple[Any, ...] = all_pos
+    kw_args: dict[str, Any] = dict(extra_kwargs)
+
+    try:
+        sig = inspect.signature(cb)
+    except (TypeError, ValueError):
+        sig = None
+
+    if sig is not None:
+        has_var_pos = False
+        has_var_kw = False
+        pos_count = 0
+        accepted_kw: set[str] = set()
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_POSITIONAL:
+                has_var_pos = True
+            elif param.kind == inspect.Parameter.VAR_KEYWORD:
+                has_var_kw = True
+            elif param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                pos_count += 1
+                if param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                    accepted_kw.add(param.name)
+            elif param.kind == inspect.Parameter.KEYWORD_ONLY:
+                accepted_kw.add(param.name)
+        if not has_var_pos:
+            pos_args = all_pos[:pos_count]
+        if not has_var_kw:
+            kw_args = {k: v for k, v in extra_kwargs.items() if k in accepted_kw}
+
+    try:
+        turn_ctx.copy().run(lambda: cb(*pos_args, **kw_args))
+    except Exception:
+        logger.debug("antigravity-acp: agent.tool_progress_callback raised", exc_info=True)
 
 
 class _ActiveTurn:
@@ -1461,6 +1875,8 @@ class AntigravityACPClient:
             emitted_any_text = False
             last_text_char = ""
             tool_started_at: dict[str, float] = {}
+            plan_seq = 0
+            last_plan_state: tuple[int, list[dict[str, str]]] | None = None
 
             def _emit_text(text: str) -> None:
                 nonlocal tool_ran_since_text, emitted_any_text, last_text_char
@@ -1517,19 +1933,79 @@ class AntigravityACPClient:
                     ),
                 ))
 
-            def _on_tool_start(call_id: str, tool_name: str, summary: str) -> None:
+            def _on_plan(entries: list[dict[str, Any]]) -> None:
+                nonlocal plan_seq, last_plan_state
+                if agent is None or turn.cancelled.is_set():
+                    return
+                mapped_items = map_acp_plan_entries(entries)
+                todo_store = getattr(agent, "_todo_store", None)
+                write_fn = getattr(todo_store, "write", None)
+                wrote_snapshot: dict[str, Any] | None = None
+
+                if callable(write_fn):
+                    try:
+                        written_items = turn_ctx.copy().run(lambda: write_fn(mapped_items))
+                        snapshot_fn = getattr(todo_store, "snapshot", None)
+                        raw_snap = turn_ctx.copy().run(snapshot_fn) if callable(snapshot_fn) else None
+                        if isinstance(raw_snap, Mapping) and isinstance(raw_snap.get("todos"), list):
+                            rev = int(raw_snap.get("revision") or 0)
+                            todos_list = list(raw_snap["todos"])
+                        else:
+                            plan_seq += 1
+                            rev = plan_seq
+                            todos_list = list(written_items) if isinstance(written_items, list) else mapped_items
+                        if todos_list or rev > 0:
+                            wrote_snapshot = {"todos": todos_list, "revision": rev}
+                    except Exception:
+                        logger.debug("antigravity-acp: agent._todo_store.write raised", exc_info=True)
+
+                if wrote_snapshot is not None and callable(getattr(agent, "tool_complete_callback", None)):
+                    rev = wrote_snapshot["revision"]
+                    state_key = (rev, wrote_snapshot["todos"])
+                    if state_key == last_plan_state:
+                        return
+                    last_plan_state = state_key
+                    _invoke_agent_callback(
+                        turn_ctx,
+                        agent,
+                        "tool_complete_callback",
+                        f"acp-plan-{rev}",
+                        "todo_list",
+                        {"todos": wrote_snapshot["todos"]},
+                        json.dumps(wrote_snapshot, ensure_ascii=False),
+                    )
+                    return
+
+                plan_seq += 1
+                summary_text = _format_plan_progress_summary(mapped_items)
+                _invoke_tool_progress_callback(
+                    turn_ctx,
+                    agent,
+                    "tool.progress",
+                    "todo_list",
+                    summary_text,
+                    {"todos": mapped_items},
+                    tool_call_id=f"acp-plan-{plan_seq}",
+                )
+
+            def _on_tool_start(
+                call_id: str,
+                tool_name: str,
+                summary: str,
+                meta: Mapping[str, Any] | None = None,
+            ) -> None:
                 nonlocal tool_ran_since_text
                 if emitted_any_text:
                     tool_ran_since_text = True
                 tool_started_at[call_id] = time.monotonic()
-                display_args = {"summary": summary} if summary else {}
-                _invoke_agent_callback(
+                display_args = build_display_tool_args(tool_name, summary, meta)
+                redacted_summary = _redact_text_for_display(summary) if summary else ""
+                _invoke_tool_progress_callback(
                     turn_ctx,
                     agent,
-                    "tool_progress_callback",
                     "tool.started",
                     tool_name,
-                    summary or None,
+                    redacted_summary or None,
                     display_args,
                 )
                 _invoke_agent_callback(
@@ -1541,12 +2017,40 @@ class AntigravityACPClient:
                     display_args,
                 )
 
+            def _on_tool_progress(
+                call_id: str,
+                tool_name: str,
+                message: str,
+                meta: Mapping[str, Any] | None = None,
+            ) -> None:
+                if turn.cancelled.is_set():
+                    return
+                redacted_message = _redact_text_for_display(message) if message else ""
+                if not redacted_message:
+                    return
+                display_args = build_display_tool_args(tool_name, redacted_message, meta)
+                progress_kw: dict[str, Any] = {"tool_call_id": call_id}
+                if isinstance(meta, Mapping):
+                    for key in ("progress", "total", "percent"):
+                        if key in meta and meta[key] is not None:
+                            progress_kw[key] = meta[key]
+                _invoke_tool_progress_callback(
+                    turn_ctx,
+                    agent,
+                    "tool.progress",
+                    tool_name,
+                    redacted_message,
+                    display_args,
+                    **progress_kw,
+                )
+
             def _on_tool_complete(
                 call_id: str,
                 tool_name: str,
                 summary: str,
                 preview: str,
                 status: str,
+                meta: Mapping[str, Any] | None = None,
             ) -> None:
                 nonlocal tool_ran_since_text
                 if emitted_any_text:
@@ -1554,18 +2058,58 @@ class AntigravityACPClient:
                 started = tool_started_at.pop(call_id, None)
                 duration = (time.monotonic() - started) if started is not None else None
                 is_error = status.lower() in ("failed", "error", "cancelled", "canceled")
-                display_args = {"summary": summary} if summary else {}
-                _invoke_agent_callback(
+                display_args = build_display_tool_args(tool_name, summary, meta)
+
+                diffs = meta.get("diffs") if isinstance(meta, Mapping) else None
+                if isinstance(diffs, list) and diffs:
+                    redacted_chunks: list[str] = []
+                    diff_paths: list[str] = []
+                    for item in diffs:
+                        if not isinstance(item, Mapping):
+                            continue
+                        raw_diff = item.get("diff")
+                        if isinstance(raw_diff, str) and raw_diff.strip():
+                            redacted_chunks.append(_redact_text_for_display(raw_diff, code_file=True))
+                        raw_path = item.get("path")
+                        if isinstance(raw_path, str) and raw_path.strip():
+                            diff_paths.append(raw_path.strip())
+                    if redacted_chunks:
+                        combined_diff = "\n".join(redacted_chunks)
+                        max_diff_chars = _acp_protocol._MAX_DIFF_CHARS
+                        if len(combined_diff) > max_diff_chars:
+                            suffix = "\n... [diff truncated]"
+                            combined_diff = (
+                                combined_diff[: max(0, max_diff_chars - len(suffix))].rstrip()
+                                + suffix
+                            )
+                        result_obj: dict[str, Any] = {
+                            "diff": combined_diff,
+                            "success": not is_error,
+                        }
+                        primary_path = diff_paths[0] if diff_paths else (
+                            display_args["path"] if isinstance(display_args.get("path"), str) else ""
+                        )
+                        if primary_path:
+                            result_obj["path"] = primary_path
+                        if len(diff_paths) > 1:
+                            result_obj["paths"] = diff_paths
+                        complete_result = json.dumps(result_obj, ensure_ascii=False)
+                    else:
+                        complete_result = _redact_text_for_display(preview) if preview else ""
+                else:
+                    complete_result = _redact_text_for_display(preview) if preview else ""
+
+                _invoke_tool_progress_callback(
                     turn_ctx,
                     agent,
-                    "tool_progress_callback",
                     "tool.completed",
                     tool_name,
                     None,
                     None,
                     duration=duration,
                     is_error=is_error,
-                    result=preview,
+                    result=complete_result,
+                    tool_call_id=call_id,
                 )
                 _invoke_agent_callback(
                     turn_ctx,
@@ -1574,7 +2118,7 @@ class AntigravityACPClient:
                     call_id,
                     tool_name,
                     display_args,
-                    preview,
+                    complete_result,
                 )
 
             def _on_usage(usage_dict: dict[str, Any]) -> None:
@@ -1596,7 +2140,9 @@ class AntigravityACPClient:
                 on_text_delta=_emit_text,
                 on_reasoning_delta=_emit_reasoning,
                 on_tool_start=_on_tool_start,
+                on_tool_progress=_on_tool_progress,
                 on_tool_complete=_on_tool_complete,
+                on_plan=_on_plan,
                 on_usage=_on_usage,
                 on_keepalive=_on_keepalive,
             )

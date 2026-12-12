@@ -1,0 +1,514 @@
+"""Focused tests for Wave 3: live ACP plans, redacted tool previews, progress, and diffs."""
+from __future__ import annotations
+
+import json
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent.display import build_tool_preview, extract_edit_diff
+from tools.todo_tool import TodoStore
+from tui_gateway.tool_progress import _normalize_todo_state
+
+import acp_protocol
+import client as acp_client_mod
+import session_pool as pool_mod
+
+
+class TestLiveAcpPlanToTodoStore:
+    def test_plan_updates_sync_real_todo_store_and_emit_todo_list_completions(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-plan")
+        todo_store = TodoStore()
+        completions: list[tuple[str, str, dict[str, Any], str]] = []
+        progress_events: list[tuple[Any, ...]] = []
+
+        fake_agent = SimpleNamespace(
+            session_id="sess-plan-1",
+            task_id="task-plan-1",
+            _todo_store=todo_store,
+            tool_complete_callback=lambda cid, name, args, res: completions.append((cid, name, args, res)),
+            tool_progress_callback=lambda *a, **kw: progress_events.append((a, kw)),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@plan_update"}],
+                stream=False,
+                _acp_session_id="sess-plan-1",
+            )
+            assert "PLAN_UPDATED_STEP_1" in resp.choices[0].message.content
+
+            # Two distinct ACP plan frames -> two monotonic revisions on real Hermes TodoStore.
+            assert todo_store.snapshot()["revision"] == 2
+            final_todos = todo_store.read()
+            assert [t["id"] for t in final_todos] == ["plan-1", "plan-2", "plan-3"]
+            assert [t["status"] for t in final_todos] == ["completed", "completed", "in_progress"]
+            assert [t["content"] for t in final_todos] == [
+                "Inspect repository layout",
+                "Implement Wave 3 handlers",
+                "Run full verification suite",
+            ]
+
+            todo_completions = [c for c in completions if c[1] == "todo_list"]
+            assert len(todo_completions) == 2
+
+            cid1, name1, args1, res1 = todo_completions[0]
+            assert cid1 == "acp-plan-1"
+            assert name1 == "todo_list"
+            assert len(args1["todos"]) == 3  # blank entry filtered out
+            parsed1 = json.loads(res1)
+            norm1 = _normalize_todo_state(parsed1)
+            assert norm1 is not None
+            assert norm1["revision"] == 1
+            assert norm1["todos"][1]["status"] == "in_progress"
+
+            cid2, name2, args2, res2 = todo_completions[1]
+            assert cid2 == "acp-plan-2"
+            assert name2 == "todo_list"
+            assert len(args2["todos"]) == 3
+            parsed2 = json.loads(res2)
+            norm2 = _normalize_todo_state(parsed2)
+            assert norm2 is not None
+            assert norm2["revision"] == 2
+            assert norm2["todos"][1]["status"] == "completed"
+            assert norm2["todos"][2]["status"] == "in_progress"
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_plan_update_falls_back_gracefully_without_todo_store_or_complete_cb(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-plan-fallback")
+        progress_events: list[tuple[str, str, str | None, str]] = []
+
+        # Case 1: no _todo_store, only tool_progress_callback
+        agent_no_store = SimpleNamespace(
+            session_id="sess-plan-fb-1",
+            tool_progress_callback=lambda ev, name, preview=None, _args=None, **kw: progress_events.append(
+                (ev, name, preview, str(kw.get("tool_call_id") or ""))
+            ),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: agent_no_store)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@plan_update"}],
+                stream=False,
+                _acp_session_id="sess-plan-fb-1",
+            )
+            assert "PLAN_UPDATED_STEP_1" in resp.choices[0].message.content
+            plan_progress = [e for e in progress_events if e[0] == "tool.progress" and e[1] == "todo_list"]
+            assert len(plan_progress) == 2
+            assert "Plan (1/3 done): Implement Wave 3 handlers" == plan_progress[0][2]
+            assert "Plan (2/3 done): Run full verification suite" == plan_progress[1][2]
+            assert plan_progress[0][3] == "acp-plan-1"
+            assert plan_progress[1][3] == "acp-plan-2"
+
+            # Case 2: _todo_store.write raises an error -> must not crash turn, falls back cleanly
+            class _BrokenStore:
+                def write(self, _items: Any) -> Any:
+                    raise RuntimeError("boom")
+
+            progress_events.clear()
+            agent_broken = SimpleNamespace(
+                session_id="sess-plan-fb-2",
+                _todo_store=_BrokenStore(),
+                tool_complete_callback=lambda *_a: None,
+                tool_progress_callback=lambda ev, name, preview=None, _args=None, **kw: progress_events.append(
+                    (ev, name, preview, str(kw.get("tool_call_id") or ""))
+                ),
+            )
+            monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: agent_broken)
+            resp2 = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@plan_update"}],
+                stream=False,
+                _acp_session_id="sess-plan-fb-2",
+            )
+            assert "PLAN_UPDATED_STEP_1" in resp2.choices[0].message.content
+            assert len([e for e in progress_events if e[0] == "tool.progress" and e[1] == "todo_list"]) == 2
+
+            # Case 3: neither _todo_store nor any callbacks -> silent no-op
+            monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: SimpleNamespace(session_id="sess-plan-fb-3"))
+            resp3 = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@plan_update"}],
+                stream=False,
+                _acp_session_id="sess-plan-fb-3",
+            )
+            assert "PLAN_UPDATED_STEP_1" in resp3.choices[0].message.content
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_map_acp_plan_entries_normalizes_statuses_and_skips_invalid(self) -> None:
+        mapped = acp_client_mod.map_acp_plan_entries([
+            {"content": "Step A", "status": "DONE"},
+            {"content": "Step B", "status": "in-progress"},
+            {"content": "Step C", "status": "canceled"},
+            {"content": "Step D", "status": "unknown_status"},
+            {"content": "   ", "status": "pending"},
+        ])
+        assert mapped == [
+            {"id": "plan-1", "content": "Step A", "status": "completed"},
+            {"id": "plan-2", "content": "Step B", "status": "in_progress"},
+            {"id": "plan-3", "content": "Step C", "status": "cancelled"},
+            {"id": "plan-4", "content": "Step D", "status": "pending"},
+        ]
+
+
+class TestRedactedToolCardPreviews:
+    def test_build_tool_preview_produces_non_blank_subtitles_for_native_and_mcp_tools(self) -> None:
+        cases = [
+            (
+                "run_command",
+                {"raw_input": {"CommandLine": "pytest -q tests/test_usage_and_context.py"}},
+                "",
+                "pytest -q tests/test_usage_and_context.py",
+            ),
+            (
+                "read_file",
+                {"raw_input": {"AbsolutePath": "/workspace/src/main.py"}},
+                "",
+                "main.py",
+            ),
+            (
+                "edit_file",
+                {"raw_input": {}, "locations": [{"path": "src/service.py", "line": 12}]},
+                "",
+                "src/service.py",
+            ),
+            (
+                "search_files",
+                {"raw_input": {"Query": "SessionPool", "SearchPath": "src/"}},
+                "",
+                "SessionPool",
+            ),
+            (
+                "search_files",
+                {"raw_input": {"Pattern": "def handle_prompt"}},
+                "",
+                "def handle_prompt",
+            ),
+            (
+                "call_mcp_tool",
+                {"raw_input": {"ServerName": "docs", "ToolName": "search_guides"}},
+                "",
+                "docs.search_guides",
+            ),
+            (
+                "mcp_custom_lookup",
+                {"raw_input": {"item_id": "42"}, "title": "Lookup item 42"},
+                "Lookup item 42",
+                "Lookup item 42",
+            ),
+        ]
+        for tool_name, meta, summary, expected in cases:
+            display_args = acp_client_mod.build_display_tool_args(tool_name, summary, meta)
+            preview = build_tool_preview(tool_name, display_args)
+            assert preview, f"blank preview for {tool_name}: display_args={display_args}"
+            assert expected in preview, f"{tool_name}: expected {expected!r} in {preview!r}"
+
+        # Primary keys present -> fallback "text" must NOT be added unnecessarily.
+        read_args = acp_client_mod.build_display_tool_args(
+            "read_file",
+            "/workspace/src/main.py",
+            {"raw_input": {"AbsolutePath": "/workspace/src/main.py"}},
+        )
+        assert "text" not in read_args
+
+    def test_secret_fields_and_patterns_are_redacted_before_display_args(self) -> None:
+        gh_pat = "ghp_1234567890abcdef1234567890abcdef"
+        bearer_tok = "tok_supersecret9876543210abcdef"
+        raw_api_key = "plain-opaque-secret-value-99"
+        raw_cookie = "sessionid=xyz987secretcookie"
+
+        display_args = acp_client_mod.build_display_tool_args(
+            "run_command",
+            f"curl -H 'Authorization: Bearer {bearer_tok}' https://api.example.com",
+            {
+                "raw_input": {
+                    "CommandLine": (
+                        f"curl -H 'Authorization: Bearer {bearer_tok}' "
+                        f"https://{gh_pat}@github.com/org/repo"
+                    ),
+                    "api_key": raw_api_key,
+                    "Authorization": f"Bearer {bearer_tok}",
+                    "Cookie": raw_cookie,
+                    "max_tokens": 512,
+                    "headers": {
+                        "X-Api-Key": raw_api_key,
+                        "password": "hunter2-secret-password",
+                        "Content-Type": "application/json",
+                    },
+                }
+            },
+        )
+
+        serialized = json.dumps(display_args)
+        assert raw_api_key not in serialized
+        assert gh_pat not in serialized
+        assert bearer_tok not in serialized
+        assert raw_cookie not in serialized
+        assert "hunter2-secret-password" not in serialized
+
+        assert display_args["api_key"] == "[REDACTED]"
+        assert display_args["Authorization"] == "[REDACTED]"
+        assert display_args["Cookie"] == "[REDACTED]"
+        assert display_args["headers"]["X-Api-Key"] == "[REDACTED]"
+        assert display_args["headers"]["password"] == "[REDACTED]"
+        assert display_args["headers"]["Content-Type"] == "application/json"
+        assert display_args["max_tokens"] == 512
+
+        preview = build_tool_preview("run_command", display_args)
+        assert preview and "curl" in preview
+        assert gh_pat not in preview
+        assert bearer_tok not in preview
+
+    def test_fallback_redaction_works_when_agent_redact_unavailable(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setitem(sys.modules, "agent.redact", None)
+        gh_pat = "ghp_abcdef1234567890abcdef1234567890"
+        bearer_tok = "opaqueBearerToken1234567890"
+
+        display_args = acp_client_mod.build_display_tool_args(
+            "run_command",
+            "",
+            {
+                "raw_input": {
+                    "CommandLine": f"curl -H 'Authorization: Bearer {bearer_tok}' --data {gh_pat}",
+                    "secret_token": "top-secret-42",
+                }
+            },
+        )
+        serialized = json.dumps(display_args)
+        assert gh_pat not in serialized
+        assert bearer_tok not in serialized
+        assert "top-secret-42" not in serialized
+        assert display_args["secret_token"] == "[REDACTED]"
+
+
+class TestToolProgressAndUnifiedDiffs:
+    def test_intermediate_progress_delivery_duplicate_suppression_and_diff_result(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-progress-diff")
+        starts: list[tuple[str, str, dict[str, Any]]] = []
+        progresses: list[tuple[str, str, str | None, dict[str, Any]]] = []
+        completes: list[tuple[str, str, dict[str, Any], str]] = []
+
+        fake_agent = SimpleNamespace(
+            session_id="sess-diff-1",
+            tool_start_callback=lambda cid, name, args: starts.append((cid, name, args)),
+            tool_progress_callback=lambda ev, name, preview=None, _args=None, **kw: progresses.append(
+                (ev, name, preview, kw)
+            ),
+            tool_complete_callback=lambda cid, name, args, res: completes.append((cid, name, args, res)),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@tool_progress_and_diff"}],
+                stream=False,
+                _acp_session_id="sess-diff-1",
+            )
+            assert "DIFF_TOOL_DONE" in resp.choices[0].message.content
+
+            assert len(starts) == 1
+            assert starts[0][0] == "tc-diff-1"
+            assert starts[0][1] == "patch"
+            assert starts[0][2]["path"] == "src/app.py"
+            assert starts[0][2]["locations"] == [{"path": "src/app.py", "line": 1}]
+            assert build_tool_preview("patch", starts[0][2]) == "src/app.py"
+
+            # Duplicate intermediate frame suppressed -> exactly 2 mid-tool progress events.
+            mid_progress = [p for p in progresses if p[0] == "tool.progress"]
+            assert len(mid_progress) == 2
+            assert mid_progress[0][1] == "patch"
+            assert mid_progress[0][2] == "Applying edit to src/app.py"
+            assert mid_progress[0][3]["tool_call_id"] == "tc-diff-1"
+            assert mid_progress[1][2] == "Verifying edit in src/app.py"
+            assert mid_progress[1][3]["tool_call_id"] == "tc-diff-1"
+
+            assert len(completes) == 1
+            cid, name, c_args, c_res = completes[0]
+            assert cid == "tc-diff-1"
+            assert name == "patch"
+            assert c_args["path"] == "src/app.py"
+
+            parsed = json.loads(c_res)
+            assert parsed["path"] == "src/app.py"
+            assert parsed["success"] is True
+            assert "--- a/src/app.py" in parsed["diff"]
+            assert "+++ b/src/app.py" in parsed["diff"]
+            assert "-    return 'hello'" in parsed["diff"]
+            assert "+    return 'hello world'" in parsed["diff"]
+
+            # Real Hermes extract_edit_diff extracts the unified diff cleanly.
+            extracted = extract_edit_diff("patch", c_res)
+            assert extracted == parsed["diff"]
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_simple_two_arg_tool_progress_callback_does_not_raise_type_error(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-simple-cb")
+        seen: list[tuple[str, str]] = []
+
+        fake_agent = SimpleNamespace(
+            session_id="sess-simple-cb-1",
+            tool_progress_callback=lambda ev, name: seen.append((ev, name)),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@tool_progress_and_diff edit_file"}],
+                stream=False,
+                _acp_session_id="sess-simple-cb-1",
+            )
+            assert "DIFF_TOOL_DONE" in resp.choices[0].message.content
+            assert ("tool.started", "edit_file") in seen
+            assert seen.count(("tool.progress", "edit_file")) == 2
+            assert ("tool.completed", "edit_file") in seen
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_format_diff_block_truncates_large_diffs_and_preserves_extract_result_preview(self) -> None:
+        old_text = "".join(f"line {i:03d} old value\n" for i in range(250))
+        new_text = "".join(f"line {i:03d} new value\n" for i in range(250))
+
+        diff = acp_protocol._format_diff_block(
+            {"type": "diff", "path": "/repo/big.py", "oldText": old_text, "newText": new_text},
+            max_lines=40,
+            max_chars=1200,
+        )
+        assert diff.startswith("--- a/repo/big.py\n+++ b/repo/big.py\n")
+        assert "... [diff truncated:" in diff
+        assert len(diff) <= 1200
+        assert len(diff.splitlines()) <= 41
+
+        # No-op diff returns empty string.
+        assert acp_protocol._format_diff_block(
+            {"type": "diff", "path": "same.py", "oldText": "abc\n", "newText": "abc\n"}
+        ) == ""
+
+        # _extract_result_preview combines text and diff content blocks cleanly.
+        preview = acp_protocol._extract_result_preview({
+            "content": [
+                {"type": "text", "text": "Updated file."},
+                {"type": "diff", "path": "src/x.py", "oldText": "a = 1\n", "newText": "a = 2\n"},
+            ]
+        })
+        assert "Updated file." in preview
+        assert "--- a/src/x.py" in preview
+        assert "+a = 2" in preview
+
+    def test_legacy_arity_tool_callbacks_and_noop_status_updates_remain_compatible(self) -> None:
+        starts: list[tuple[str, str, str]] = []
+        progresses: list[tuple[str, str, str]] = []
+        completes: list[tuple[str, str, str, str, str]] = []
+
+        session = acp_protocol.ACPSession("agy")
+        session.session_id = "s-1"
+        turn = acp_protocol._TurnState(
+            acp_protocol.TurnCallbacks(
+                on_tool_start=lambda cid, name, summary: starts.append((cid, name, summary)),
+                on_tool_progress=lambda cid, name, msg: progresses.append((cid, name, msg)),
+                on_tool_complete=lambda cid, name, summary, preview, status: completes.append(
+                    (cid, name, summary, preview, status)
+                ),
+            )
+        )
+        session._turn = turn
+
+        # Start tool call
+        session._handle_session_update({
+            "sessionId": "s-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c1",
+                "name": "run_command",
+                "title": "Run tests",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "pytest"},
+            },
+        })
+        # Bare status-only update and identical title repeat -> both suppressed
+        session._handle_session_update({
+            "sessionId": "s-1",
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress"},
+        })
+        session._handle_session_update({
+            "sessionId": "s-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c1",
+                "status": "in_progress",
+                "title": "Run tests",
+            },
+        })
+        # Meaningful update -> emitted once
+        session._handle_session_update({
+            "sessionId": "s-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c1",
+                "status": "in_progress",
+                "title": "Run tests (50%)",
+            },
+        })
+        # Terminal completion
+        session._handle_session_update({
+            "sessionId": "s-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c1",
+                "status": "completed",
+                "rawOutput": {"output": "3 passed"},
+            },
+        })
+
+        assert starts == [("c1", "run_command", "pytest")]
+        assert progresses == [("c1", "run_command", "Run tests (50%)")]
+        assert completes == [("c1", "run_command", "pytest", "3 passed", "completed")]
+
+    def test_diff_result_redacts_secrets_while_preserving_code_constants(self) -> None:
+        gh_pat = "ghp_99998888777766665555444433332222"
+        diff = acp_protocol._format_diff_block({
+            "type": "diff",
+            "path": "src/config.py",
+            "oldText": "MAX_TOKENS = 100\nTOKEN = 'old'\n",
+            "newText": f"MAX_TOKENS = 200\nTOKEN = '{gh_pat}'\n",
+        })
+        redacted = acp_client_mod._redact_text_for_display(diff, code_file=True)
+        assert "MAX_TOKENS = 200" in redacted
+        assert gh_pat not in redacted

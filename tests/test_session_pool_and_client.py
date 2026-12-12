@@ -58,8 +58,19 @@ class TestStreamingToolsUsageAndKeepalive:
             assert final.usage.completion_tokens == 15
             assert final.usage.total_tokens == 45
 
-            assert ("start", "tc-1", "read_file", {"summary": "/tmp/example.py"}) in events
-            assert ("complete", "tc-1", "read_file", {"summary": "/tmp/example.py"}, "ok-tool-output") in events
+            assert (
+                "start",
+                "tc-1",
+                "read_file",
+                {"AbsolutePath": "/tmp/example.py", "path": "/tmp/example.py"},
+            ) in events
+            assert (
+                "complete",
+                "tc-1",
+                "read_file",
+                {"AbsolutePath": "/tmp/example.py", "path": "/tmp/example.py"},
+                "ok-tool-output",
+            ) in events
             assert any(e[0] == "progress" and e[1] == "tool.started" and e[2] == "read_file" for e in events)
             assert any(e[0] == "progress" and e[1] == "tool.completed" and e[2] == "read_file" for e in events)
         finally:

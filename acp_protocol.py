@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+import difflib
 import inspect
 import json
 import os
@@ -169,6 +170,8 @@ _PREVIEW_KEYS: tuple[str, ...] = (
 )
 
 _MAX_TRACKED_TOOL_CALLS = 512
+_MAX_DIFF_LINES = 120
+_MAX_DIFF_CHARS = 4000
 CANCEL_GRACE_SECONDS: float = 10.0
 
 
@@ -197,8 +200,10 @@ class TurnCallbacks:
 
     on_text_delta: Callable[[str], None] | None = None
     on_reasoning_delta: Callable[[str], None] | None = None
-    on_tool_start: Callable[[str, str, str], None] | None = None
-    on_tool_complete: Callable[[str, str, str, str, str], None] | None = None
+    on_tool_start: Callable[..., None] | None = None
+    on_tool_progress: Callable[..., None] | None = None
+    on_tool_complete: Callable[..., None] | None = None
+    on_plan: Callable[[list[dict[str, Any]]], None] | None = None
     on_usage: Callable[[dict[str, Any]], None] | None = None
     on_keepalive: Callable[[], None] | None = None
 
@@ -253,6 +258,162 @@ def _extract_tool_name(call: Mapping[str, Any]) -> str:
     return "tool"
 
 
+def _extract_locations(call: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw = call.get("locations")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        path = item.get("path")
+        if not isinstance(path, str) or not path.strip():
+            continue
+        loc: dict[str, Any] = {"path": path.strip()}
+        for key in ("line", "endLine", "column"):
+            val = item.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                loc[key] = val
+        out.append(loc)
+    return out
+
+
+def _format_location_label(loc: Mapping[str, Any]) -> str:
+    path = str(loc.get("path") or "").strip()
+    if not path:
+        return ""
+    line = loc.get("line")
+    if isinstance(line, int) and not isinstance(line, bool) and line > 0:
+        return f"{path}:{line}"
+    return path
+
+
+def _normalize_plan_entries(raw_entries: Sequence[Any]) -> list[dict[str, Any]]:
+    """Normalize ACP ``plan`` entries, keeping valid items with non-empty content."""
+    entries: list[dict[str, Any]] = []
+    for item in raw_entries:
+        if not isinstance(item, Mapping):
+            continue
+        raw_content = item.get("content")
+        content = raw_content.strip() if isinstance(raw_content, str) else ""
+        if not content:
+            continue
+        raw_status = item.get("status")
+        status = (
+            raw_status.strip().lower()
+            if isinstance(raw_status, str) and raw_status.strip()
+            else "pending"
+        )
+        entry: dict[str, Any] = {
+            "content": content,
+            "status": status,
+        }
+        raw_priority = item.get("priority")
+        if isinstance(raw_priority, str) and raw_priority.strip():
+            entry["priority"] = raw_priority.strip().lower()
+        raw_id = item.get("id")
+        if isinstance(raw_id, str) and raw_id.strip():
+            entry["id"] = raw_id.strip()
+        entries.append(entry)
+    return entries
+
+
+def _format_diff_block(
+    block: Mapping[str, Any],
+    *,
+    max_lines: int = _MAX_DIFF_LINES,
+    max_chars: int = _MAX_DIFF_CHARS,
+) -> str:
+    """Format an ACP ``type == "diff"`` content block as a capped unified diff."""
+    if not isinstance(block, Mapping) or block.get("type") != "diff":
+        return ""
+    raw_path = block.get("path")
+    path = str(raw_path).strip() if isinstance(raw_path, str) and raw_path.strip() else "file"
+    display_path = path.lstrip("/") or path
+
+    raw_old = block.get("oldText") if "oldText" in block else block.get("old_text")
+    raw_new = block.get("newText") if "newText" in block else block.get("new_text")
+    old_text = "" if raw_old is None else (raw_old if isinstance(raw_old, str) else str(raw_old))
+    new_text = "" if raw_new is None else (raw_new if isinstance(raw_new, str) else str(raw_new))
+
+    if old_text == new_text:
+        return ""
+
+    old_lines = old_text.splitlines(keepends=True)
+    new_lines = new_text.splitlines(keepends=True)
+    if old_lines and not old_lines[-1].endswith(("\n", "\r")):
+        old_lines[-1] = old_lines[-1] + "\n"
+    if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+        new_lines[-1] = new_lines[-1] + "\n"
+
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{display_path}",
+            tofile=f"b/{display_path}",
+            n=3,
+        )
+    )
+    if not diff_lines:
+        return ""
+
+    raw_lines = [line.rstrip("\r\n") for line in diff_lines]
+    total_lines = len(raw_lines)
+    kept: list[str] = []
+    char_count = 0
+    truncated = False
+    notice_reserve = 64
+
+    for idx, line in enumerate(raw_lines):
+        if max_lines > 0 and idx >= max_lines:
+            truncated = True
+            break
+        added = len(line) + (1 if kept else 0)
+        remaining_after = total_lines - idx - 1
+        budget = (max_chars - notice_reserve) if (max_chars > notice_reserve and remaining_after > 0) else max_chars
+        if max_chars > 0 and kept and (char_count + added) > budget:
+            truncated = True
+            break
+        if max_chars > 0 and not kept and len(line) > max_chars:
+            kept.append(line[: max(0, max_chars - notice_reserve)])
+            truncated = True
+            break
+        kept.append(line)
+        char_count += added
+
+    if truncated:
+        omitted = max(1, total_lines - len(kept))
+        kept.append(f"... [diff truncated: {omitted} more line(s) omitted]")
+    return "\n".join(kept)
+
+
+def _extract_diff_blocks(
+    call: Mapping[str, Any],
+    *,
+    max_lines: int = _MAX_DIFF_LINES,
+    max_chars: int = _MAX_DIFF_CHARS,
+) -> list[dict[str, str]]:
+    """Extract formatted unified diffs from ACP ``content`` blocks of ``type == "diff"``."""
+    content = call.get("content")
+    if not isinstance(content, list):
+        return []
+    diffs: list[dict[str, str]] = []
+    for item in content:
+        if not isinstance(item, Mapping):
+            continue
+        inner = item.get("content") if isinstance(item.get("content"), Mapping) else item
+        if not isinstance(inner, Mapping) or inner.get("type") != "diff":
+            continue
+        formatted = _format_diff_block(inner, max_lines=max_lines, max_chars=max_chars)
+        if not formatted:
+            continue
+        raw_path = inner.get("path")
+        path = str(raw_path).strip() if isinstance(raw_path, str) else ""
+        diffs.append({"path": path, "diff": formatted})
+    return diffs
+
+
 def _extract_tool_summary(call: Mapping[str, Any], limit: int = 120) -> str:
     raw = call.get("rawInput") if isinstance(call.get("rawInput"), Mapping) else (
         call.get("args") if isinstance(call.get("args"), Mapping) else {}
@@ -265,6 +426,11 @@ def _extract_tool_summary(call: Mapping[str, Any], limit: int = 120) -> str:
             text = " ".join(str(val).split())
             if text:
                 return text[:limit]
+    locations = _extract_locations(call)
+    if locations:
+        loc_label = _format_location_label(locations[0])
+        if loc_label:
+            return loc_label[:limit]
     title = call.get("title")
     if isinstance(title, str) and title.strip():
         return " ".join(title.split())[:limit]
@@ -272,6 +438,29 @@ def _extract_tool_summary(call: Mapping[str, Any], limit: int = 120) -> str:
 
 
 def _extract_result_preview(call: Mapping[str, Any], limit: int = 200) -> str:
+    content = call.get("content")
+    if isinstance(content, list):
+        diff_parts: list[str] = []
+        text_parts: list[str] = []
+        for item in content:
+            if not isinstance(item, Mapping):
+                continue
+            inner = item.get("content") if isinstance(item.get("content"), Mapping) else item
+            if not isinstance(inner, Mapping):
+                continue
+            if inner.get("type") == "diff":
+                formatted = _format_diff_block(inner)
+                if formatted:
+                    diff_parts.append(formatted)
+            elif isinstance(inner.get("text"), str) and inner["text"].strip():
+                text_parts.append(inner["text"].strip())
+        if diff_parts:
+            combined = "\n\n".join([*text_parts, *diff_parts])
+            if len(combined) > _MAX_DIFF_CHARS:
+                suffix = "\n... [diff truncated]"
+                combined = combined[: max(0, _MAX_DIFF_CHARS - len(suffix))].rstrip() + suffix
+            return combined
+
     raw_out = call.get("rawOutput")
     if isinstance(raw_out, str) and raw_out.strip():
         return " ".join(raw_out.split())[:limit]
@@ -283,7 +472,6 @@ def _extract_result_preview(call: Mapping[str, Any], limit: int = 200) -> str:
         with suppress(Exception):
             return json.dumps(raw_out, ensure_ascii=False)[:limit]
 
-    content = call.get("content")
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
@@ -299,11 +487,96 @@ def _extract_result_preview(call: Mapping[str, Any], limit: int = 200) -> str:
     return ""
 
 
+def _extract_progress_text(
+    update: Mapping[str, Any],
+    existing: Mapping[str, Any],
+    limit: int = 160,
+) -> str:
+    """Build a compact single-line progress message for an intermediate tool update."""
+    if update.get("content") is not None or update.get("rawOutput") is not None:
+        raw_preview = _extract_result_preview(update, limit=limit)
+        if raw_preview:
+            return " ".join(raw_preview.split())[:limit]
+    title = update.get("title")
+    if isinstance(title, str) and title.strip():
+        return " ".join(title.split())[:limit]
+    locations = _extract_locations(update)
+    if locations:
+        loc_label = _format_location_label(locations[0])
+        if loc_label:
+            return loc_label[:limit]
+    if isinstance(update.get("rawInput"), Mapping) or isinstance(update.get("args"), Mapping):
+        summary = _extract_tool_summary(existing, limit=limit)
+        if summary:
+            return summary
+    for key in ("message", "statusMessage", "detail"):
+        val = update.get(key)
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())[:limit]
+    return ""
+
+
+def _build_tool_call_meta(
+    existing: Mapping[str, Any],
+    *,
+    update: Mapping[str, Any] | None = None,
+    status: str = "",
+) -> dict[str, Any]:
+    raw_input = existing.get("rawInput") if isinstance(existing.get("rawInput"), Mapping) else (
+        existing.get("args") if isinstance(existing.get("args"), Mapping) else {}
+    )
+    meta: dict[str, Any] = {
+        "raw_input": dict(raw_input),
+        "locations": _extract_locations(existing),
+        "title": existing.get("title") if isinstance(existing.get("title"), str) else "",
+        "kind": existing.get("kind") if isinstance(existing.get("kind"), str) else "",
+        "status": status,
+        "diffs": _extract_diff_blocks(existing),
+    }
+    if isinstance(update, Mapping):
+        for key in ("progress", "total", "percent"):
+            val = update.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                meta[key] = val
+    return meta
+
+
+def _accepts_positional_arity(callback: Callable[..., Any], target_arity: int) -> bool:
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= target_arity
+
+
 def _safe_invoke(callback: Callable[..., Any] | None, *args: Any) -> None:
     if callback is None:
         return
     with suppress(Exception):
         callback(*args)
+
+
+def _safe_invoke_with_optional_meta(
+    callback: Callable[..., Any] | None,
+    base_args: tuple[Any, ...],
+    meta: dict[str, Any],
+) -> None:
+    if callback is None:
+        return
+    with suppress(Exception):
+        if _accepts_positional_arity(callback, len(base_args) + 1):
+            callback(*base_args, meta)
+        else:
+            callback(*base_args)
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -323,6 +596,7 @@ class _TurnState:
         self.tool_calls: dict[str, dict[str, Any]] = {}
         self.started_tools: set[str] = set()
         self.completed_tools: set[str] = set()
+        self.last_tool_progress: dict[str, str] = {}
         self.auto_approved: list[str] = []
         self.usage: dict[str, Any] = {}
         self.cancelled: bool = False
@@ -768,6 +1042,14 @@ class ACPSession:
                 _safe_invoke(turn.callbacks.on_reasoning_delta, thought)
             return
 
+        if kind == "plan":
+            raw_entries = update.get("entries")
+            if isinstance(raw_entries, list):
+                normalized_entries = _normalize_plan_entries(raw_entries)
+                if normalized_entries or not raw_entries:
+                    _safe_invoke(turn.callbacks.on_plan, normalized_entries)
+            return
+
         if kind in ("tool_call", "tool_call_update"):
             self._handle_tool_update(turn, kind, update)
 
@@ -786,57 +1068,94 @@ class ACPSession:
             existing = {"id": call_id}
             turn.tool_calls[call_id] = existing
             while len(turn.tool_calls) > _MAX_TRACKED_TOOL_CALLS:
-                turn.tool_calls.pop(next(iter(turn.tool_calls)))
+                evicted_id = next(iter(turn.tool_calls))
+                turn.tool_calls.pop(evicted_id, None)
+                turn.last_tool_progress.pop(evicted_id, None)
 
         for field_name, value in update.items():
             if value is None:
                 continue
-            if (
-                field_name == "rawInput"
-                and isinstance(value, Mapping)
-                and isinstance(existing.get("rawInput"), Mapping)
-            ):
-                existing["rawInput"] = {**existing["rawInput"], **value}
+            if field_name in ("rawInput", "args") and isinstance(value, Mapping):
+                if isinstance(existing.get(field_name), Mapping):
+                    existing[field_name] = {**existing[field_name], **value}
+                elif value or field_name not in existing:
+                    existing[field_name] = dict(value)
+            elif field_name == "locations":
+                if isinstance(value, list) and value:
+                    existing["locations"] = [dict(loc) for loc in value if isinstance(loc, Mapping)]
+            elif field_name in ("title", "kind", "name", "toolName"):
+                if isinstance(value, str) and value.strip():
+                    existing[field_name] = value
+            elif field_name == "content":
+                if (isinstance(value, list) and value) or (isinstance(value, str) and value.strip()):
+                    existing["content"] = value
             else:
                 existing[field_name] = value
 
+        was_already_started = call_id in turn.started_tools
         tool_name = _extract_tool_name(existing)
         summary = _extract_tool_summary(existing)
         status = str(existing.get("status") or "").lower()
         existing["name"] = tool_name
         existing["summary"] = summary
+        call_meta = _build_tool_call_meta(existing, update=update, status=status)
 
         has_label = any(
             isinstance(existing.get(k), str) and existing[k].strip()
             for k in ("name", "toolName", "title")
         )
-        if call_id not in turn.started_tools and has_label:
-            # Wait briefly if the initial pending event arrived before arguments/title.
+        if not was_already_started and has_label:
+            # Wait briefly if the initial pending event arrived before arguments/title/locations.
             waiting_for_args = (
                 kind == "tool_call"
                 and status in ("", "pending")
                 and not existing.get("rawInput")
                 and not existing.get("args")
+                and not existing.get("locations")
                 and not existing.get("title")
             )
             if not waiting_for_args:
                 turn.started_tools.add(call_id)
-                _safe_invoke(turn.callbacks.on_tool_start, call_id, tool_name, summary)
+                initial_progress = _extract_progress_text(existing, existing)
+                if initial_progress:
+                    turn.last_tool_progress[call_id] = initial_progress
+                _safe_invoke_with_optional_meta(
+                    turn.callbacks.on_tool_start,
+                    (call_id, tool_name, summary),
+                    call_meta,
+                )
+
+        if (
+            was_already_started
+            and kind == "tool_call_update"
+            and call_id not in turn.completed_tools
+            and status not in _TERMINAL_TOOL_STATUSES
+        ):
+            progress_text = _extract_progress_text(update, existing)
+            if progress_text and progress_text != turn.last_tool_progress.get(call_id):
+                turn.last_tool_progress[call_id] = progress_text
+                _safe_invoke_with_optional_meta(
+                    turn.callbacks.on_tool_progress,
+                    (call_id, tool_name, progress_text),
+                    call_meta,
+                )
 
         if status in _TERMINAL_TOOL_STATUSES and call_id not in turn.completed_tools:
             if call_id not in turn.started_tools:
                 turn.started_tools.add(call_id)
-                _safe_invoke(turn.callbacks.on_tool_start, call_id, tool_name, summary)
+                _safe_invoke_with_optional_meta(
+                    turn.callbacks.on_tool_start,
+                    (call_id, tool_name, summary),
+                    call_meta,
+                )
             turn.completed_tools.add(call_id)
+            turn.last_tool_progress.pop(call_id, None)
             preview = _extract_result_preview(existing)
             existing["result_preview"] = preview
-            _safe_invoke(
+            _safe_invoke_with_optional_meta(
                 turn.callbacks.on_tool_complete,
-                call_id,
-                tool_name,
-                summary,
-                preview,
-                status,
+                (call_id, tool_name, summary, preview, status),
+                call_meta,
             )
 
     def _is_turn_cancelled(self) -> bool:
