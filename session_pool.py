@@ -102,6 +102,7 @@ def _settings_session_fingerprint(
         "gemini_dir": settings.gemini_dir,
         "include_default_customizations": settings.include_default_customizations,
         "hermes_tools": list(settings.resolved_hermes_tools()),
+        "bridge_all_hermes_mcp": settings.bridge_all_hermes_mcp,
         "bridged_mcp_servers": list(settings.bridged_mcp_servers),
         "extra_mcp_entries": list(extra_mcp_entries),
         "auto_approve_mcp": settings.auto_approve_mcp,

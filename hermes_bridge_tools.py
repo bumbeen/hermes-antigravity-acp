@@ -18,41 +18,20 @@ import threading
 import time
 from typing import Any
 
+try:
+    from . import config as _config
+except ImportError:
+    import config as _config
+
 logger = logging.getLogger(__name__)
 
-BRIDGE_SERVER_NAME = "hermes-antigravity-acp"
-
-NEVER_BRIDGED: frozenset[str] = frozenset({
-    "terminal",
-    "read_file",
-    "write_file",
-    "patch",
-    "search_files",
-    "execute_code",
-    "process",
-    "process_manage",
-    "delegate_task",
-})
-
-DEFAULT_HERMES_TOOLS: tuple[str, ...] = (
-    "memory",
-    "session_search",
-    "skills_list",
-    "skill_view",
-    "skill_manage",
-    "cronjob_manage",
-    "browser_exec",
-    "browser_vault",
-    "image_generate",
-    "text_to_speech",
-    "vision_analyze",
-    "web_search",
-    "web_extract",
-)
+BRIDGE_SERVER_NAME = _config.BRIDGE_SERVER_NAME
+NEVER_BRIDGED = _config.NEVER_BRIDGED
+DEFAULT_HERMES_TOOLS = _config.DEFAULT_HERMES_TOOLS
+DEFAULT_ASK_TOOLS = _config.DEFAULT_ASK_TOOLS
 
 HERMES_MCP_PREFIX = "mcp__"
 MCP_LIST_SUMMARY = 160
-DEFAULT_ASK_TOOLS: tuple[str, ...] = ("computer_use", "browser_vault")
 _DATA_IMAGE_RE = re.compile(r"^data:(image/[\w.+-]+);base64,(.+)$", re.DOTALL)
 
 
@@ -178,7 +157,19 @@ def _resolved_tool_names(settings: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _resolved_bridged_servers(settings: Any) -> tuple[str, ...]:
+def _extra_mcp_server_names(settings: Any) -> set[str]:
+    excluded: set[str] = set()
+    for entry in _setting(settings, "extra_mcp_servers", None) or ():
+        if isinstance(entry, Mapping):
+            raw = entry.get("name")
+            if isinstance(raw, str) and raw.strip():
+                excluded.add(raw.strip())
+        elif isinstance(entry, str) and entry.strip():
+            excluded.add(entry.strip())
+    return excluded
+
+
+def _raw_bridged_mcp_servers(settings: Any) -> tuple[str, ...]:
     raw = _setting(settings, "bridged_mcp_servers", None) or ()
     seen: set[str] = set()
     out: list[str] = []
@@ -188,6 +179,49 @@ def _resolved_bridged_servers(settings: Any) -> tuple[str, ...]:
             seen.add(name)
             out.append(name)
     return tuple(out)
+
+
+def _is_auto_bridging_mcp(settings: Any) -> bool:
+    if bool(_setting(settings, "bridge_all_hermes_mcp", True)):
+        return True
+    return "*" in _raw_bridged_mcp_servers(settings)
+
+
+def _discover_hermes_mcp_servers() -> list[str]:
+    """Discover enabled Hermes MCP servers scoped strictly to the active profile."""
+    try:
+        from tools.mcp import get_mcp_status
+
+        entries = get_mcp_status(include_runtime=True)
+    except Exception as exc:
+        logger.debug("antigravity-acp: could not inspect Hermes MCP status (%s)", type(exc).__name__)
+        return []
+    if not isinstance(entries, Iterable) or isinstance(entries, (str, bytes)):
+        return []
+    discovered: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("disabled") or entry.get("status") == "disabled":
+            continue
+        name = str(entry.get("name") or "").strip()
+        if name:
+            discovered.append(name)
+    return discovered
+
+
+def _resolved_bridged_servers(settings: Any) -> tuple[str, ...]:
+    excluded = {BRIDGE_SERVER_NAME, *_extra_mcp_server_names(settings)}
+    raw_explicit = _raw_bridged_mcp_servers(settings)
+    explicit = [name for name in raw_explicit if name != "*" and name not in excluded]
+    if _is_auto_bridging_mcp(settings):
+        discovered = [
+            name
+            for name in _discover_hermes_mcp_servers()
+            if name != "*" and name not in excluded
+        ]
+        return tuple(sorted(set(discovered) | set(explicit)))
+    return tuple(explicit)
 
 
 def _sanitize_mcp_component(value: str) -> str:
@@ -438,6 +472,8 @@ def _bare_mcp_tool(server: str, tool: Any) -> str:
 def _mcp_bridge_specs(
     servers: tuple[str, ...],
     counts: Mapping[str, int] | None = None,
+    *,
+    allow_dynamic_servers: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Build the 2 compact lazy-bridge tools (``mcp_list`` and ``mcp_call``)."""
     counts = counts or {}
@@ -452,6 +488,11 @@ def _mcp_bridge_specs(
         )
 
     listing = ", ".join(_label(s) for s in servers)
+    server_schema: dict[str, Any] = (
+        {"type": "string"}
+        if allow_dynamic_servers
+        else {"type": "string", "enum": list(servers)}
+    )
     return {
         "mcp_list": {
             "description": (
@@ -464,7 +505,7 @@ def _mcp_bridge_specs(
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    "server": {"type": "string", "enum": list(servers)},
+                    "server": dict(server_schema),
                     "tool": {"type": "string"},
                     "query": {"type": "string"},
                 },
@@ -473,15 +514,15 @@ def _mcp_bridge_specs(
         },
         "mcp_call": {
             "description": (
-                "Call a tool on a bridged Hermes MCP server (call mcp_list first to verify "
-                "tool names and parameters)."
+                f"Call a tool on a bridged Hermes MCP server ({listing}). Call mcp_list "
+                "first to verify tool names and parameters."
             ),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["server", "tool"],
                 "properties": {
-                    "server": {"type": "string", "enum": list(servers)},
+                    "server": dict(server_schema),
                     "tool": {"type": "string", "minLength": 1, "maxLength": 160},
                     "arguments": {"type": "object"},
                 },
@@ -654,7 +695,13 @@ def build_catalog(settings: Any = None, agent: Any = None) -> dict[str, dict[str
                 counts = {server: len(tools) for server, tools in live.items()}
             except Exception as exc:
                 logger.warning("antigravity-acp: could not count bridged MCP tools (%s)", type(exc).__name__)
-        catalog.update(_mcp_bridge_specs(bridged_servers, counts))
+        catalog.update(
+            _mcp_bridge_specs(
+                bridged_servers,
+                counts,
+                allow_dynamic_servers=_is_auto_bridging_mcp(settings),
+            )
+        )
 
     return catalog
 
@@ -1107,6 +1154,12 @@ def dispatch_tool(
 
     dispatch_kind = str(spec.get("_dispatch") or "registry")
     registry_name = str(spec.get("registry_name") or name)
+    if registry_name in NEVER_BRIDGED:
+        return _format_mcp_output(
+            {"error": f"Tool '{registry_name}' is not allowed through the bridge"},
+            force_error=True,
+        )
+
     ask_tools = _resolved_ask_tools(settings)
     if (
         name in ask_tools
@@ -1124,11 +1177,7 @@ def dispatch_tool(
             return denied
 
     try:
-        is_inline_tool = (
-            dispatch_kind in ("memory_builtin", "memory_provider", "session_search")
-            or registry_name == "browser_vault"
-        )
-        if agent is not None and is_inline_tool:
+        if agent is not None and dispatch_kind not in ("mcp_list", "mcp_call"):
             inline_name = registry_name if dispatch_kind == "registry" else name
             handled, raw = _dispatch_via_inline_executor(inline_name, args, agent, session_meta)
             if not handled:
@@ -1169,11 +1218,6 @@ def dispatch_tool(
             if isinstance(raw, Mapping) and isinstance(raw.get("content"), list) and "isError" in raw:
                 return {"content": list(raw["content"]), "isError": bool(raw["isError"])}
         else:
-            if registry_name in NEVER_BRIDGED:
-                return _format_mcp_output(
-                    {"error": f"Tool '{registry_name}' is not allowed through the bridge"},
-                    force_error=True,
-                )
             from model_tools import handle_function_call
 
             raw = handle_function_call(

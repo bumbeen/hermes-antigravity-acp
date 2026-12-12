@@ -17,12 +17,12 @@ from typing import Any
 
 try:
     from .acp_protocol import SECRET_FIELD_RE
+    from .config import BRIDGE_SERVER_NAME
 except ImportError:
     from acp_protocol import SECRET_FIELD_RE
+    from config import BRIDGE_SERVER_NAME
 
 logger = logging.getLogger(__name__)
-
-BRIDGE_SERVER_NAME = "hermes-antigravity-acp"
 
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.:-]")
@@ -181,7 +181,7 @@ def _configured_server_names(settings: Any) -> tuple[str, ...]:
         elif isinstance(entry, str) and entry.strip():
             names.append(entry.strip())
     for raw in _setting(settings, "bridged_mcp_servers", None) or ():
-        if isinstance(raw, str) and raw.strip():
+        if isinstance(raw, str) and raw.strip() and raw.strip() != "*":
             names.append(raw.strip())
     return tuple(names)
 

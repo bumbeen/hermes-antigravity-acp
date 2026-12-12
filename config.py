@@ -38,16 +38,34 @@ DEFAULT_HERMES_TOOLS: tuple[str, ...] = (
     "cronjob_manage",
     "browser_exec",
     "browser_vault",
+    "browser_cdp",
+    "browser_dialog",
     "image_generate",
     "text_to_speech",
     "vision_analyze",
+    "video_generate",
+    "video_analyze",
     "web_search",
     "web_extract",
+    "clarify",
+    "todo_list",
+    "discord",
+    "discord_admin",
+    "manage_connections",
+    "desktop_preview",
+    "drive_preview",
+    "annotate_preview",
+    "desktop_project",
+    "react_to_message",
+    "focus_pane",
+    "set_theme",
 )
 
 DEFAULT_ASK_TOOLS: tuple[str, ...] = (
     "computer_use",
     "browser_vault",
+    "manage_catalog",
+    "discord_admin",
 )
 
 VALID_THINKING_LEVELS: tuple[str, ...] = ("", "low", "medium", "high", "xhigh")
@@ -74,6 +92,7 @@ class PluginSettings:
     workspace_dir: str = ""
     hermes_tools: tuple[str, ...] = ()
     extra_mcp_servers: tuple[Any, ...] = ()
+    bridge_all_hermes_mcp: bool = True
     bridged_mcp_servers: tuple[str, ...] = ()
     auto_approve_mcp: bool = True
     auto_approve_servers: tuple[str, ...] = ()
@@ -197,6 +216,7 @@ def parse_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
         workspace_dir=_as_str(raw, "workspace_dir", ""),
         hermes_tools=_as_str_tuple(raw, "hermes_tools", ()),
         extra_mcp_servers=_as_mcp_tuple(raw, "extra_mcp_servers"),
+        bridge_all_hermes_mcp=_as_bool(raw, "bridge_all_hermes_mcp", True),
         bridged_mcp_servers=_as_str_tuple(raw, "bridged_mcp_servers", ()),
         auto_approve_mcp=_as_bool(raw, "auto_approve_mcp", True),
         auto_approve_servers=_as_str_tuple(raw, "auto_approve_servers", ()),

@@ -984,6 +984,16 @@ class TestAuditHardeningRegressions:
         )
         assert fp_default == fp_accept == fp_auto
 
+        # Changing bridge_all_hermes_mcp MUST invalidate _settings_session_fingerprint,
+        # while transient runtime MCP status changes MUST NOT.
+        fp_bridge_off = pool_mod._settings_session_fingerprint(
+            plugin_config.PluginSettings(bridge_all_hermes_mcp=False),
+            "/usr/bin/agy",
+            Path("/tmp"),
+            [],
+        )
+        assert fp_bridge_off != fp_default
+
         fake = make_fake_agy(name="agy-mode-live")
         hermes_home = isolated_hermes_env["hermes_home"]
         key = (pool_mod.resolve_home_key(hermes_home), "sess-mode-switch")

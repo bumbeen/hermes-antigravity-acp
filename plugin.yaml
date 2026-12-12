@@ -76,8 +76,10 @@ config_schema:
     label: Bridged Hermes tools
     description: >-
       Explicit list of Hermes tool names to expose to Antigravity over the local MCP bridge. Leave
-      empty to expose the curated default set of Hermes-unique tools (memory, skills, cron, web,
-      media, browser). Native file/shell/subagent tools are never bridged.
+      empty to expose the curated default set of stock Hermes tools (memory, session search,
+      skills, cron, web, browser, media, clarify, todos, Discord, connectors, and desktop UI —
+      each automatically gated by active toolsets and availability). Native file/shell/subagent
+      tools are never bridged.
   extra_mcp_servers:
     type: list
     default: []
@@ -85,13 +87,23 @@ config_schema:
     description: >-
       Additional MCP server definitions (ACP `mcpServers` entries) passed directly to `agy acp`
       alongside the Hermes bridge server.
+  bridge_all_hermes_mcp:
+    type: bool
+    default: true
+    label: Auto-bridge all configured Hermes MCP servers
+    description: >-
+      When true (default), automatically bridge all enabled MCP servers configured in the active
+      Hermes profile via the 2-tool lazy proxy (`mcp_list` and `mcp_call`), staying well under
+      `agy`'s 127-tool cap. Servers listed in `extra_mcp_servers` are excluded to prevent
+      duplicates. Set to false to bridge only the servers listed in `bridged_mcp_servers`.
   bridged_mcp_servers:
     type: list
     default: []
     label: Bridged Hermes MCP servers
     description: >-
-      Names of MCP servers configured in Hermes `mcp_servers` whose tools should also be bridged
-      into Antigravity sessions.
+      Additional MCP server names from Hermes `mcp_servers` to expose via the 2-tool lazy proxy
+      (`mcp_list` and `mcp_call`). Supports `"*"` as an explicit wildcard equivalent to
+      `bridge_all_hermes_mcp: true`.
   auto_approve_mcp:
     type: bool
     default: true
@@ -108,7 +120,7 @@ config_schema:
       (still honoring `ask_tools`).
   ask_tools:
     type: list
-    default: ["computer_use", "browser_vault"]
+    default: ["computer_use", "browser_vault", "manage_catalog", "discord_admin"]
     label: Always-ask tools
     description: >-
       Tool names that always require explicit interactive user confirmation even when auto-approval

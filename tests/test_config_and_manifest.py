@@ -67,11 +67,49 @@ class TestPluginSettings:
         assert default_from_none == plugin_config.PluginSettings()
         assert default_from_list == plugin_config.PluginSettings()
         assert default_from_none.default_mode == "default"
+        assert default_from_none.bridge_all_hermes_mcp is True
         assert default_from_none.auto_approve_mcp is True
         assert default_from_none.ask_tools == plugin_config.DEFAULT_ASK_TOOLS
+        assert default_from_none.ask_tools == (
+            "computer_use",
+            "browser_vault",
+            "manage_catalog",
+            "discord_admin",
+        )
         assert default_from_none.max_concurrent_sessions == 4
         assert default_from_none.allow_aux_calls is True
         assert default_from_none.persist_sessions is True
+
+    def test_default_hermes_tools_parity_and_single_source_of_truth(self) -> None:
+        import hermes_bridge_tools
+
+        assert hermes_bridge_tools.BRIDGE_SERVER_NAME is plugin_config.BRIDGE_SERVER_NAME
+        assert hermes_bridge_tools.NEVER_BRIDGED is plugin_config.NEVER_BRIDGED
+        assert hermes_bridge_tools.DEFAULT_HERMES_TOOLS is plugin_config.DEFAULT_HERMES_TOOLS
+        assert hermes_bridge_tools.DEFAULT_ASK_TOOLS is plugin_config.DEFAULT_ASK_TOOLS
+
+        expected_additions = {
+            "browser_cdp",
+            "browser_dialog",
+            "clarify",
+            "todo_list",
+            "video_generate",
+            "video_analyze",
+            "discord",
+            "discord_admin",
+            "manage_connections",
+            "desktop_preview",
+            "drive_preview",
+            "annotate_preview",
+            "desktop_project",
+            "react_to_message",
+            "focus_pane",
+            "set_theme",
+        }
+        defaults = set(plugin_config.DEFAULT_HERMES_TOOLS)
+        assert expected_additions <= defaults
+        assert defaults.isdisjoint(plugin_config.NEVER_BRIDGED)
+        assert defaults.isdisjoint({"send_message", "session_command", "mixture_of_agents"})
 
     def test_clamping_choices_and_type_validation(self) -> None:
         parsed = plugin_config.parse_settings({
@@ -84,6 +122,7 @@ class TestPluginSettings:
             "session_idle_ttl_seconds": 5,
             "turn_inactivity_timeout_seconds": 999_999,
             "hermes_tools": ["memory", "terminal", "memory", "", 123, "web_search"],
+            "bridge_all_hermes_mcp": False,
             "bridged_mcp_servers": ["github", "github", "  linear  "],
             "extra_mcp_servers": [
                 {"name": "docs", "command": "npx", "args": ["-y", "docs-mcp"]},
@@ -104,6 +143,7 @@ class TestPluginSettings:
         assert parsed.turn_inactivity_timeout_seconds == 86400
         assert parsed.hermes_tools == ("memory", "terminal", "web_search")
         assert parsed.resolved_hermes_tools() == ("memory", "web_search")
+        assert parsed.bridge_all_hermes_mcp is False
         assert parsed.bridged_mcp_servers == ("github", "linear")
         assert parsed.extra_mcp_servers == (
             {"name": "docs", "command": "npx", "args": ["-y", "docs-mcp"]},
@@ -120,6 +160,7 @@ class TestPluginSettings:
             "max_concurrent_sessions": True,
             "session_idle_ttl_seconds": 0,
             "auto_approve_mcp": "yes",
+            "bridge_all_hermes_mcp": "no",
             "persist_sessions": "no",
         })
         assert parsed.default_thinking == ""
@@ -127,6 +168,7 @@ class TestPluginSettings:
         assert parsed.max_concurrent_sessions == 4
         assert parsed.session_idle_ttl_seconds == 30
         assert parsed.auto_approve_mcp is True
+        assert parsed.bridge_all_hermes_mcp is True
         assert parsed.persist_sessions is True
 
     def test_load_settings_from_profile_config_yaml(self, isolated_hermes_env: dict[str, Path]) -> None:

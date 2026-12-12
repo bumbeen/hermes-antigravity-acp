@@ -90,25 +90,32 @@ plugins:
         # Fallback CWD when no session workspace is set
         workspace_dir: ""
 
-        # Hermes tools exposed to `agy` over the local loopback MCP bridge
-        # Leave empty for the curated default set (memory, session_search,
-        # skills, cron, browser, media, web). Native shell/file/subagent tools
-        # are never bridged.
+        # Hermes tools exposed to `agy` over the local loopback MCP bridge.
+        # Leave empty for the curated stock v1.0.0 default set (memory,
+        # session_search, skills, cron, browser, web, media, clarify, todos,
+        # Discord, connectors, desktop preview/UI — each automatically gated by
+        # the active session's toolsets and requirements). Native shell/file/
+        # subagent tools are never bridged.
         hermes_tools: []
 
         # Direct ACP MCP servers passed straight to `agy acp` (names from
         # Hermes `mcp_servers` or inline {name, command/url} dicts).
         extra_mcp_servers: []
 
-        # Lazy-bridged Hermes MCP servers exposed via 2 compact tools
-        # (`mcp_list` + `mcp_call`) — ideal for OAuth servers or staying under
-        # `agy`'s 127-tool limit.
+        # Automatically expose all enabled MCP servers configured in the active
+        # Hermes profile via the 2-tool lazy proxy (`mcp_list` + `mcp_call`).
+        # Servers in `extra_mcp_servers` are excluded to avoid duplicates.
+        bridge_all_hermes_mcp: true
+
+        # Explicit additional Hermes MCP servers to expose via `mcp_list` +
+        # `mcp_call`. Supports `"*"` as an explicit wildcard equivalent to
+        # `bridge_all_hermes_mcp: true`.
         bridged_mcp_servers: []
 
         # Approval policy
         auto_approve_mcp: true
         auto_approve_servers: []
-        ask_tools: ["computer_use", "browser_vault"]
+        ask_tools: ["computer_use", "browser_vault", "manage_catalog", "discord_admin"]
 
         # Pool & timeout controls
         max_concurrent_sessions: 4
@@ -126,15 +133,16 @@ plugins:
 ### Memory Providers
 Built-in Hermes `memory` (both `memory` and `user` targets), `session_search`, and active external **Memory Providers** (e.g., Honcho, Mem0, Hindsight) are discovered dynamically per turn and bridged automatically through the local loopback MCP server. Writes to built-in `memory` mirror to active external memory providers identically to stock Hermes.
 
-### `extra_mcp_servers` vs `bridged_mcp_servers` (`agy`'s 127-Tool Cap)
+### `extra_mcp_servers` vs `bridge_all_hermes_mcp` / `bridged_mcp_servers` (`agy`'s 127-Tool Cap)
 Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
-- Use **`extra_mcp_servers`** for small local stdio or unauthenticated HTTP MCP servers you want attached directly to `agy acp`. Note that Hermes `tools.include` / `tools.exclude` filters do not apply to directly attached `extra_mcp_servers`; use `bridged_mcp_servers` when tool filtering is needed.
-- Use **`bridged_mcp_servers`** for large MCP servers, OAuth-authenticated Hermes `mcp_servers` entries, or servers requiring `tools.include` / `tools.exclude` filtering. All listed servers share just **2 compact bridge tools** (`mcp_list` and `mcp_call`), keeping tool counts well below 127 while reusing Hermes's existing MCP connections and OAuth sessions.
+- By default (**`bridge_all_hermes_mcp: true`**), every enabled MCP server configured in your active Hermes profile is automatically exposed through just **2 compact lazy-bridge tools** (`mcp_list` and `mcp_call`), keeping tool counts well below 127 while reusing Hermes's existing MCP connections, OAuth sessions, `tools.include` / `tools.exclude` filters, and per-session `enabled_toolsets` / `disabled_toolsets` restrictions. When zero Hermes MCP servers are configured, `mcp_list` and `mcp_call` are omitted completely.
+- Set **`bridge_all_hermes_mcp: false`** to bridge only the servers listed in **`bridged_mcp_servers`** (or include `"*"` in `bridged_mcp_servers` as an explicit wildcard).
+- Use **`extra_mcp_servers`** for small local stdio or unauthenticated HTTP MCP servers you want attached directly to `agy acp`. Servers listed in `extra_mcp_servers` are automatically excluded from the lazy bridge so they are never double-exposed. Note that Hermes `tools.include` / `tools.exclude` filters do not apply to directly attached `extra_mcp_servers`; keep servers on the lazy bridge when tool filtering is needed.
 
 ### Approval Policy
 - **Native `agy` tools** (`run_command`, `write_file`, `edit_file`, etc.) prompt via Hermes's approval gate under `default_mode: default` and `plan` — the plugin never auto-approves native tools. Hermes `/yolo` and `approvals.mode: off` work live per-tool-call through Hermes's own approval gate (so turning `/yolo` off takes effect immediately, even mid-turn). Setting `default_mode: accept-edits` or `default_mode: auto` enables `agy`'s own internal auto-approval for native edits or all native tools.
 - **Grant scopes:** Native shell/execute commands (`kind == "execute"`) are scoped per-command (keyed by raw title and input), while edit/write and MCP tools are scoped per-tool.
-- **Bridged Hermes MCP tools** auto-approve when `auto_approve_mcp: true`, except tools listed in `ask_tools` (default: `["computer_use", "browser_vault"]`).
+- **Bridged Hermes MCP tools** auto-approve when `auto_approve_mcp: true`, except tools listed in `ask_tools` (default: `["computer_use", "browser_vault", "manage_catalog", "discord_admin"]`).
 - **`extra_mcp_servers`** require approval unless their server name is explicitly added to `auto_approve_servers`.
 
 ### Environment Overrides

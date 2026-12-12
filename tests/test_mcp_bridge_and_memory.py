@@ -1089,6 +1089,7 @@ class TestLazyMCPBridgeSecurityAndFormatting:
 
         settings = plugin_config.PluginSettings(
             hermes_tools=("memory",),
+            bridge_all_hermes_mcp=False,
             bridged_mcp_servers=("github", "linear"),
         )
 
@@ -1379,3 +1380,394 @@ class TestLazyMCPBridgeSecurityAndFormatting:
             assert tc1.startswith("acp-42-")
             assert tc2.startswith("acp-")
             assert tc1 != tc2
+
+    def test_auto_bridge_hermes_mcp_discovery_filtering_exclusions_and_dynamic_dispatch(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import model_tools
+        import tools.mcp as tools_mcp
+        import tools.registry as reg_mod
+
+        fake_reg = _FakeRegistry(
+            toolsets={
+                "mcp-alpha": ["mcp__alpha__ping"],
+                "mcp-beta": ["mcp__beta__query"],
+                "mcp-gamma": ["mcp__gamma__sync"],
+                "mcp-delta": ["mcp__delta__late"],
+                "mcp-disabled_srv": ["mcp__disabled_srv__nope"],
+                "mcp-direct_str": ["mcp__direct_str__dup"],
+                "mcp-direct_dict": ["mcp__direct_dict__dup"],
+            },
+            defs={
+                "mcp__alpha__ping": {
+                    "name": "mcp__alpha__ping",
+                    "description": "Ping alpha",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "mcp__beta__query": {
+                    "name": "mcp__beta__query",
+                    "description": "Query beta",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "mcp__gamma__sync": {
+                    "name": "mcp__gamma__sync",
+                    "description": "Sync gamma",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "mcp__delta__late": {
+                    "name": "mcp__delta__late",
+                    "description": "Late-connecting delta",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "mcp__disabled_srv__nope": {
+                    "name": "mcp__disabled_srv__nope",
+                    "description": "Disabled",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        )
+        executed: list[str] = []
+        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(
+            model_tools,
+            "handle_function_call",
+            lambda name, _args, **_kw: (executed.append(name) or json.dumps({"ok": True, "tool": name})),
+        )
+
+        # Zero configured MCP servers -> mcp_list and mcp_call omitted completely
+        status_rows: list[dict[str, Any]] = []
+        status_calls: list[bool] = []
+
+        def _fake_get_mcp_status(*, include_runtime: bool = True) -> list[dict[str, Any]]:
+            status_calls.append(include_runtime)
+            return list(status_rows)
+
+        monkeypatch.setattr(tools_mcp, "get_mcp_status", _fake_get_mcp_status)
+
+        default_settings = plugin_config.PluginSettings(
+            hermes_tools=("memory",),
+            extra_mcp_servers=(
+                "direct_str",
+                {"name": "direct_dict", "command": "echo"},
+            ),
+            bridged_mcp_servers=("explicit_z",),
+        )
+        empty_settings = plugin_config.PluginSettings(hermes_tools=("memory",))
+        empty_cat = hermes_bridge_tools.build_catalog(empty_settings)
+        assert "mcp_list" not in empty_cat
+        assert "mcp_call" not in empty_cat
+        assert status_calls and all(status_calls)
+
+        # Populate profile-scoped statuses covering connected, lazy, connecting, configured, disabled,
+        # plus BRIDGE_SERVER_NAME and extra_mcp_servers collisions.
+        status_rows[:] = [
+            {"name": "gamma", "status": "configured", "disabled": False},
+            {"name": "alpha", "status": "connected", "disabled": False},
+            {"name": "beta", "status": "lazy", "disabled": False},
+            {"name": "pending_conn", "status": "connecting", "disabled": False},
+            {"name": "disabled_srv", "status": "disabled", "disabled": True},
+            {"name": "direct_str", "status": "connected", "disabled": False},
+            {"name": "direct_dict", "status": "connected", "disabled": False},
+            {"name": hermes_bridge_tools.BRIDGE_SERVER_NAME, "status": "connected", "disabled": False},
+        ]
+
+        cat = hermes_bridge_tools.build_catalog(default_settings)
+        assert "mcp_list" in cat and "mcp_call" in cat
+        # Auto-bridging does NOT lock a brittle JSON-schema enum, and lists servers in both descriptions
+        assert "enum" not in cat["mcp_list"]["inputSchema"]["properties"]["server"]
+        assert "enum" not in cat["mcp_call"]["inputSchema"]["properties"]["server"]
+        for expected in ("alpha", "beta", "explicit_z", "gamma", "pending_conn"):
+            assert expected in cat["mcp_list"]["description"]
+            assert expected in cat["mcp_call"]["description"]
+        for excluded in ("disabled_srv", "direct_str", "direct_dict", hermes_bridge_tools.BRIDGE_SERVER_NAME):
+            assert excluded not in cat["mcp_list"]["description"]
+            assert excluded not in cat["mcp_call"]["description"]
+
+        # Deterministic sorted & deduplicated order in mcp_list
+        listed = hermes_bridge_tools.dispatch_tool("mcp_list", {}, cat, settings=default_settings)
+        assert listed["isError"] is False
+        listed_servers = list(json.loads(listed["content"][0]["text"])["servers"].keys())
+        assert listed_servers == ["alpha", "beta", "explicit_z", "gamma", "pending_conn"]
+
+        # A server finishing connection later (delta) is dynamically accepted without rebuilding catalog
+        status_rows.append({"name": "delta", "status": "connected", "disabled": False})
+        res_delta = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "delta", "tool": "late", "arguments": {}},
+            cat,
+            settings=default_settings,
+        )
+        assert res_delta["isError"] is False
+        assert executed == ["mcp__delta__late"]
+
+        # Restricted agent toolsets still strictly block disallowed servers in catalog, mcp_list, and mcp_call
+        agent_only_alpha = SimpleNamespace(enabled_toolsets=["mcp-alpha"], disabled_toolsets=None)
+        cat_alpha = hermes_bridge_tools.build_catalog(default_settings, agent_only_alpha)
+        assert "mcp_list" in cat_alpha and "mcp_call" in cat_alpha
+        assert "alpha" in cat_alpha["mcp_list"]["description"]
+        assert "beta" not in cat_alpha["mcp_list"]["description"]
+        res_beta_blocked = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "beta", "tool": "query", "arguments": {}},
+            cat,
+            settings=default_settings,
+            agent=agent_only_alpha,
+        )
+        assert res_beta_blocked["isError"] is True
+        assert executed == ["mcp__delta__late"]
+
+        # disabled_toolsets excludes specific servers
+        agent_no_alpha = SimpleNamespace(enabled_toolsets=None, disabled_toolsets=["mcp-alpha"])
+        res_alpha_blocked = hermes_bridge_tools.dispatch_tool(
+            "mcp_list",
+            {"server": "alpha"},
+            cat,
+            settings=default_settings,
+            agent=agent_no_alpha,
+        )
+        assert res_alpha_blocked["isError"] is True
+
+        # Graceful tolerance when get_mcp_status raises
+        def _boom(**_kw: Any) -> list[dict[str, Any]]:
+            raise RuntimeError("mcp unavailable")
+
+        monkeypatch.setattr(tools_mcp, "get_mcp_status", _boom)
+        assert hermes_bridge_tools._resolved_bridged_servers(empty_settings) == ()
+
+    def test_bridge_all_hermes_mcp_false_and_wildcard_star(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import permissions
+        import tools.mcp as tools_mcp
+        import tools.registry as reg_mod
+
+        fake_reg = _FakeRegistry(
+            toolsets={
+                "mcp-alpha": ["mcp__alpha__ping"],
+                "mcp-beta": ["mcp__beta__query"],
+            },
+            defs={
+                "mcp__alpha__ping": {
+                    "name": "mcp__alpha__ping",
+                    "description": "Ping alpha",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "mcp__beta__query": {
+                    "name": "mcp__beta__query",
+                    "description": "Query beta",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        )
+        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(
+            tools_mcp,
+            "get_mcp_status",
+            lambda *, include_runtime=True: [
+                {"name": "alpha", "status": "connected", "disabled": False},
+                {"name": "beta", "status": "connected", "disabled": False},
+            ],
+        )
+
+        # 1. bridge_all_hermes_mcp=False with empty bridged_mcp_servers -> 0 bridged servers
+        off_empty = plugin_config.PluginSettings(
+            hermes_tools=("memory",),
+            bridge_all_hermes_mcp=False,
+            bridged_mcp_servers=(),
+        )
+        cat_off_empty = hermes_bridge_tools.build_catalog(off_empty)
+        assert "mcp_list" not in cat_off_empty
+        assert "mcp_call" not in cat_off_empty
+
+        # 2. bridge_all_hermes_mcp=False restricts strictly to explicit list (with enum locked)
+        off_explicit = plugin_config.PluginSettings(
+            hermes_tools=("memory",),
+            bridge_all_hermes_mcp=False,
+            bridged_mcp_servers=("alpha",),
+        )
+        cat_off_explicit = hermes_bridge_tools.build_catalog(off_explicit)
+        assert cat_off_explicit["mcp_call"]["inputSchema"]["properties"]["server"]["enum"] == ["alpha"]
+        blocked_beta = hermes_bridge_tools.dispatch_tool(
+            "mcp_list", {"server": "beta"}, cat_off_explicit, settings=off_explicit
+        )
+        assert blocked_beta["isError"] is True
+
+        # 3. "*" wildcard in bridged_mcp_servers enables auto-bridging even when bridge_all_hermes_mcp=False
+        star_settings = plugin_config.PluginSettings(
+            hermes_tools=("memory",),
+            bridge_all_hermes_mcp=False,
+            bridged_mcp_servers=("*",),
+        )
+        cat_star = hermes_bridge_tools.build_catalog(star_settings)
+        assert "mcp_list" in cat_star and "mcp_call" in cat_star
+        assert "enum" not in cat_star["mcp_call"]["inputSchema"]["properties"]["server"]
+        assert "alpha" in cat_star["mcp_list"]["description"]
+        assert "beta" in cat_star["mcp_list"]["description"]
+        assert "*" not in cat_star["mcp_list"]["description"]
+        assert "*" not in permissions._configured_server_names(star_settings)
+        listed_star = hermes_bridge_tools.dispatch_tool("mcp_list", {}, cat_star, settings=star_settings)
+        assert listed_star["isError"] is False
+        assert sorted(json.loads(listed_star["content"][0]["text"])["servers"].keys()) == ["alpha", "beta"]
+
+    def test_dynamic_inline_dispatch_for_todo_list_clarify_and_ask_tools_guard(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+
+        import model_tools
+        from tools.todo_tool import TodoStore
+
+        registry_calls: list[tuple[str, dict[str, Any]]] = []
+        monkeypatch.setattr(
+            model_tools,
+            "handle_function_call",
+            lambda name, args, **_kw: (
+                registry_calls.append((name, dict(args)))
+                or json.dumps({"ok": True, "via": "registry", "tool": name})
+            ),
+        )
+
+        # 1. todo_list and clarify dispatch dynamically via inline executor (not handle_function_call)
+        todo_store = TodoStore()
+        clarify_seen: list[Any] = []
+
+        def _clarify_cb(questions: Any) -> dict[str, Any]:
+            clarify_seen.append(questions)
+            return {"outcome": "submitted", "answers": {"q0": "Option A"}}
+
+        agent = SimpleNamespace(
+            _todo_store=todo_store,
+            clarify_callback=_clarify_cb,
+            session_id="sess-dyn-inline",
+            task_id="task-dyn-1",
+            valid_tool_names=set(),
+        )
+        catalog = {
+            "todo_list": {
+                "description": "Manage todos",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "registry",
+                "registry_name": "todo_list",
+            },
+            "clarify": {
+                "description": "Ask clarifying questions",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "registry",
+                "registry_name": "clarify",
+            },
+            "web_search": {
+                "description": "Search the web",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "registry",
+                "registry_name": "web_search",
+            },
+            "discord_admin": {
+                "description": "Discord admin actions",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "registry",
+                "registry_name": "discord_admin",
+            },
+            "manage_catalog": {
+                "description": "Manage connector catalog",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "registry",
+                "registry_name": "manage_catalog",
+            },
+            "browser_vault": {
+                "description": "Browser vault",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "registry",
+                "registry_name": "browser_vault",
+            },
+            "evil_alias": {
+                "description": "Tampered alias",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "registry",
+                "registry_name": "delegate_task",
+            },
+        }
+        settings = plugin_config.PluginSettings()  # uses default DEFAULT_ASK_TOOLS
+
+        res_todo = hermes_bridge_tools.dispatch_tool(
+            "todo_list",
+            {"todos": [{"id": "t1", "content": "Ship Wave 2", "status": "in_progress"}]},
+            catalog,
+            settings=settings,
+            agent=agent,
+        )
+        assert res_todo["isError"] is False
+        assert any(item["content"] == "Ship Wave 2" for item in todo_store.read())
+        assert registry_calls == []
+
+        res_clarify = hermes_bridge_tools.dispatch_tool(
+            "clarify",
+            {"questions": [{"question": "Which option?", "choices": ["Option A", "Option B"]}]},
+            catalog,
+            settings=settings,
+            agent=agent,
+        )
+        assert res_clarify["isError"] is False
+        assert len(clarify_seen) == 1
+        assert registry_calls == []
+
+        # 2. Ordinary registry tool falls cleanly through to handle_function_call
+        res_web = hermes_bridge_tools.dispatch_tool(
+            "web_search",
+            {"query": "hermes acp"},
+            catalog,
+            settings=settings,
+            agent=agent,
+        )
+        assert res_web["isError"] is False
+        assert registry_calls == [("web_search", {"query": "hermes acp"})]
+
+        # 3. Tampered catalog aliasing a NEVER_BRIDGED inline tool (delegate_task) is blocked
+        res_evil = hermes_bridge_tools.dispatch_tool(
+            "evil_alias",
+            {"goal": "bypass"},
+            catalog,
+            settings=settings,
+            agent=agent,
+        )
+        assert res_evil["isError"] is True
+        assert "not allowed" in res_evil["content"][0]["text"]
+
+        # 4. Default ask_tools (discord_admin, browser_vault, manage_catalog) enforce approval BEFORE inline or registry execution
+        invoked_inline: list[str] = []
+        prompts: list[str] = []
+        deny_agent = SimpleNamespace(
+            approval_callback=lambda cmd, _desc, **_kw: (prompts.append(cmd) or "deny"),
+            _invoke_tool=lambda name, *_a, **_kw: (invoked_inline.append(name) or json.dumps({"ok": True})),
+            session_id="sess-ask-check",
+        )
+        for ask_name in ("discord_admin", "browser_vault", "manage_catalog"):
+            denied_res = hermes_bridge_tools.dispatch_tool(
+                ask_name,
+                {"action": "list"},
+                catalog,
+                settings=settings,
+                agent=deny_agent,
+            )
+            assert denied_res["isError"] is True, f"expected {ask_name} to be denied by ask_tools"
+        assert len(prompts) == 3
+        assert invoked_inline == []
+        assert len(registry_calls) == 1  # only the earlier web_search ran
+
+        # Approved calls execute cleanly: manage_catalog/browser_vault via _invoke_tool, discord_admin via registry
+        allow_agent = SimpleNamespace(
+            approval_callback=lambda *_a, **_kw: "once",
+            _invoke_tool=lambda name, *_a, **_kw: (invoked_inline.append(name) or json.dumps({"ok": True})),
+            session_id="sess-ask-check",
+        )
+        assert hermes_bridge_tools.dispatch_tool("manage_catalog", {}, catalog, settings=settings, agent=allow_agent)["isError"] is False
+        assert hermes_bridge_tools.dispatch_tool("browser_vault", {}, catalog, settings=settings, agent=allow_agent)["isError"] is False
+        assert hermes_bridge_tools.dispatch_tool("discord_admin", {}, catalog, settings=settings, agent=allow_agent)["isError"] is False
+        assert invoked_inline == ["manage_catalog", "browser_vault"]
+        assert registry_calls[-1] == ("discord_admin", {})
