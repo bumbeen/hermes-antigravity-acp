@@ -959,8 +959,8 @@ class TestAuditHardeningRegressions:
     ) -> None:
         import config as plugin_config
 
-        # Changing default_mode or sync_yolo_to_auto_mode or persist_sessions MUST NOT
-        # invalidate _settings_session_fingerprint (modes switch live via set_mode()).
+        # Changing default_mode or persist_sessions MUST NOT invalidate
+        # _settings_session_fingerprint (modes switch live via set_mode()).
         fp_default = pool_mod._settings_session_fingerprint(
             plugin_config.PluginSettings(default_mode="default"),
             "/usr/bin/agy",
@@ -976,7 +976,6 @@ class TestAuditHardeningRegressions:
         fp_auto = pool_mod._settings_session_fingerprint(
             plugin_config.PluginSettings(
                 default_mode="auto",
-                sync_yolo_to_auto_mode=False,
                 persist_sessions=False,
             ),
             "/usr/bin/agy",
@@ -1460,167 +1459,47 @@ class TestAuditHardeningRegressions:
             process_supervisor.unregister_live_pid(fake_pid)
 
 
-class TestPersistentResumeAndLiveModeSync:
-    def test_yolo_and_approval_mode_off_switch_mode_live_while_plan_stays_pinned(
+class TestPersistentResumeAndLiveModeSwitch:
+    def test_yolo_does_not_promote_acp_mode_to_auto(
         self,
         make_fake_agy: Any,
         isolated_hermes_env: dict[str, Path],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        """Hermes /yolo and approvals.mode=off must NOT promote ACP mode to auto
+        so agy keeps sending per-tool-call permission requests to Hermes's live
+        approval gate (preserving instant mid-turn revocation when /yolo is turned off)."""
         from approval import context as approval_context
         from approval import gate as approval_gate
 
-        fake = make_fake_agy(name="agy-yolo-sync")
+        fake = make_fake_agy(name="agy-no-yolo-promote")
         hermes_home = isolated_hermes_env["hermes_home"]
-        key = (pool_mod.resolve_home_key(hermes_home), "sess-yolo-sync")
+        key = (pool_mod.resolve_home_key(hermes_home), "sess-no-yolo-promote")
 
-        yolo_state = {"on": False}
-        approval_mode_state = {"mode": "manual"}
-        monkeypatch.setattr(approval_gate, "_yolo_active", lambda: yolo_state["on"])
-        monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: approval_mode_state["mode"])
+        monkeypatch.setattr(approval_gate, "_yolo_active", lambda: True)
+        monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "off")
 
         pool = pool_mod.ACPSessionPool()
         try:
             client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
-
-            # Turn 1: default mode
             r1 = client.chat.completions.create(
                 model="gemini-4-neon",
-                messages=[{"role": "user", "content": "turn 1 normal"}],
+                messages=[{"role": "user", "content": "turn 1 with yolo on"}],
                 stream=False,
-                _acp_session_id="sess-yolo-sync",
+                _acp_session_id="sess-no-yolo-promote",
             )
             t1 = r1.choices[0].message.content
             assert "turn=1" in t1 and "mode=default" in t1
             with pool._lock:
-                first_pooled = pool._sessions[key]
+                pooled = pool._sessions[key]
+            assert pooled.acp.current_mode == "default"
 
-            # Turn 2: /yolo ON -> switches live to auto without recreating session
-            yolo_state["on"] = True
-            r2 = client.chat.completions.create(
-                model="gemini-4-neon",
-                messages=[
-                    {"role": "user", "content": "turn 1 normal"},
-                    {"role": "assistant", "content": t1},
-                    {"role": "user", "content": "turn 2 yolo on"},
-                ],
-                stream=False,
-                _acp_session_id="sess-yolo-sync",
-            )
-            t2 = r2.choices[0].message.content
-            assert "turn=2" in t2 and "mode=auto" in t2
-            with pool._lock:
-                assert pool._sessions[key] is first_pooled
-            assert first_pooled.acp.current_mode == "auto"
-
-            # Turn 3: /yolo OFF -> switches live back to default
-            yolo_state["on"] = False
-            r3 = client.chat.completions.create(
-                model="gemini-4-neon",
-                messages=[
-                    {"role": "user", "content": "turn 1 normal"},
-                    {"role": "assistant", "content": t1},
-                    {"role": "user", "content": "turn 2 yolo on"},
-                    {"role": "assistant", "content": t2},
-                    {"role": "user", "content": "turn 3 yolo off"},
-                ],
-                stream=False,
-                _acp_session_id="sess-yolo-sync",
-            )
-            t3 = r3.choices[0].message.content
-            assert "turn=3" in t3 and "mode=default" in t3
-            with pool._lock:
-                assert pool._sessions[key] is first_pooled
-
-            # Turn 4: approvals.mode: off -> switches live to auto
-            approval_mode_state["mode"] = "off"
-            r4 = client.chat.completions.create(
-                model="gemini-4-neon",
-                messages=[
-                    {"role": "user", "content": "turn 1 normal"},
-                    {"role": "assistant", "content": t1},
-                    {"role": "user", "content": "turn 2 yolo on"},
-                    {"role": "assistant", "content": t2},
-                    {"role": "user", "content": "turn 3 yolo off"},
-                    {"role": "assistant", "content": t3},
-                    {"role": "user", "content": "turn 4 approvals off"},
-                ],
-                stream=False,
-                _acp_session_id="sess-yolo-sync",
-            )
-            t4 = r4.choices[0].message.content
-            assert "turn=4" in t4 and "mode=auto" in t4
-
-            # Turn 5: default_mode: plan stays pinned even with /yolo ON and approvals.mode: off!
-            yolo_state["on"] = True
-            (hermes_home / "config.yaml").write_text(
-                "plugins:\n"
-                "  entries:\n"
-                "    antigravity-acp:\n"
-                "      settings:\n"
-                "        default_mode: plan\n",
-                encoding="utf-8",
-            )
-            r5 = client.chat.completions.create(
-                model="gemini-4-neon",
-                messages=[
-                    {"role": "user", "content": "turn 1 normal"},
-                    {"role": "assistant", "content": t1},
-                    {"role": "user", "content": "turn 2 yolo on"},
-                    {"role": "assistant", "content": t2},
-                    {"role": "user", "content": "turn 3 yolo off"},
-                    {"role": "assistant", "content": t3},
-                    {"role": "user", "content": "turn 4 approvals off"},
-                    {"role": "assistant", "content": t4},
-                    {"role": "user", "content": "turn 5 plan pinned"},
-                ],
-                stream=False,
-                _acp_session_id="sess-yolo-sync",
-            )
-            t5 = r5.choices[0].message.content
-            assert "turn=5" in t5 and "mode=plan" in t5
-
-            # Turn 6: sync_yolo_to_auto_mode: false keeps default_mode even with /yolo ON
-            (hermes_home / "config.yaml").write_text(
-                "plugins:\n"
-                "  entries:\n"
-                "    antigravity-acp:\n"
-                "      settings:\n"
-                "        default_mode: default\n"
-                "        sync_yolo_to_auto_mode: false\n",
-                encoding="utf-8",
-            )
-            r6 = client.chat.completions.create(
-                model="gemini-4-neon",
-                messages=[
-                    {"role": "user", "content": "turn 1 normal"},
-                    {"role": "assistant", "content": t1},
-                    {"role": "user", "content": "turn 2 yolo on"},
-                    {"role": "assistant", "content": t2},
-                    {"role": "user", "content": "turn 3 yolo off"},
-                    {"role": "assistant", "content": t3},
-                    {"role": "user", "content": "turn 4 approvals off"},
-                    {"role": "assistant", "content": t4},
-                    {"role": "user", "content": "turn 5 plan pinned"},
-                    {"role": "assistant", "content": t5},
-                    {"role": "user", "content": "turn 6 sync disabled"},
-                ],
-                stream=False,
-                _acp_session_id="sess-yolo-sync",
-            )
-            t6 = r6.choices[0].message.content
-            assert "turn=6" in t6 and "mode=default" in t6
-
-            # All 6 turns ran on the exact same ACP session with zero session/new rebuilds!
-            log = fake["read_log"]()
-            assert len([m for m in log if m.get("method") == "session/new"]) == 1
-            mode_values = [
-                m["params"]["value"]
-                for m in log
+            mode_sets = [
+                m for m in fake["read_log"]()
                 if m.get("method") == "session/set_config_option"
                 and m.get("params", {}).get("configId") == "mode"
             ]
-            assert mode_values == ["auto", "default", "auto", "plan", "default"]
+            assert mode_sets == []
         finally:
             pool.shutdown_all_sync()
 
@@ -1950,6 +1829,86 @@ class TestPersistentResumeAndLiveModeSync:
             assert "Turn 2 after pruned session" in t2
         finally:
             pool2.shutdown_all_sync()
+
+    @pytest.mark.parametrize("exc_cls", [TimeoutError, OSError])
+    def test_resume_timeout_and_oserror_delete_stale_row_and_fall_back_to_session_new(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+        exc_cls: type[Exception],
+    ) -> None:
+        import session_store
+
+        fake = make_fake_agy(name=f"agy-resume-{exc_cls.__name__.lower()}")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        home_key = pool_mod.resolve_home_key(hermes_home)
+        sid = f"sess-resume-{exc_cls.__name__.lower()}"
+        store = session_store.SessionStore(hermes_home)
+
+        pool1 = pool_mod.ACPSessionPool()
+        try:
+            c1 = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool1)
+            r1 = c1.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "Seed before hang"}],
+                stream=False,
+                _acp_session_id=sid,
+            )
+            t1 = r1.choices[0].message.content
+        finally:
+            pool1.shutdown_all_sync()
+
+        rec_before = store.load(home_key, sid)
+        assert rec_before is not None
+        assert rec_before.acp_session_id == "fake-sess-1"
+
+        deleted_keys: list[tuple[str, str]] = []
+        orig_delete = session_store.SessionStore.delete
+
+        def _spy_delete(self_store: Any, hk: str, s_id: str) -> None:
+            deleted_keys.append((hk, s_id))
+            orig_delete(self_store, hk, s_id)
+
+        start_calls: list[str | None] = []
+        orig_start = acp_protocol.ACPSession.start_session
+
+        async def _flaky_start(self_sess: Any, *args: Any, **kwargs: Any) -> Any:
+            resume_id = kwargs.get("resume_session_id")
+            start_calls.append(resume_id)
+            if resume_id is not None:
+                raise exc_cls(f"simulated {exc_cls.__name__} during session/resume")
+            return await orig_start(self_sess, *args, **kwargs)
+
+        monkeypatch.setattr(session_store.SessionStore, "delete", _spy_delete)
+        monkeypatch.setattr(acp_protocol.ACPSession, "start_session", _flaky_start)
+
+        pool2 = pool_mod.ACPSessionPool()
+        try:
+            c2 = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool2)
+            r2 = c2.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {"role": "user", "content": "Seed before hang"},
+                    {"role": "assistant", "content": t1},
+                    {"role": "user", "content": "Turn 2 after resume failure"},
+                ],
+                stream=False,
+                _acp_session_id=sid,
+            )
+            t2 = r2.choices[0].message.content
+            assert start_calls == ["fake-sess-1", None]
+            assert (home_key, sid) in deleted_keys
+            assert "<prior_conversation_context>" in t2
+            assert "Seed before hang" in t2
+            assert "Turn 2 after resume failure" in t2
+        finally:
+            pool2.shutdown_all_sync()
+
+        # After successful fallback commit, the row reflects the newly created session with 4 messages.
+        rec_after = store.load(home_key, sid)
+        assert rec_after is not None
+        assert rec_after.committed_history_count == 4
 
     def test_persist_sessions_false_skips_disk_store(
         self,

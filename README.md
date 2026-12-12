@@ -119,9 +119,8 @@ plugins:
         aux_model: ""
         allow_aux_calls: true
 
-        # Cross-restart session resume & live /yolo permission mode sync
+        # Cross-restart session resume (opaque session IDs under <hermes_home>/cache/)
         persist_sessions: true
-        sync_yolo_to_auto_mode: true
 ```
 
 ### Memory Providers
@@ -133,7 +132,7 @@ Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
 - Use **`bridged_mcp_servers`** for large MCP servers, OAuth-authenticated Hermes `mcp_servers` entries, or servers requiring `tools.include` / `tools.exclude` filtering. All listed servers share just **2 compact bridge tools** (`mcp_list` and `mcp_call`), keeping tool counts well below 127 while reusing Hermes's existing MCP connections and OAuth sessions.
 
 ### Approval Policy
-- **Native `agy` tools** (`run_command`, `write_file`, `edit_file`, etc.) prompt via Hermes's approval gate under `default_mode: default` and `plan` — the plugin never auto-approves native tools. Setting `default_mode: accept-edits` or `default_mode: auto` enables `agy`'s own internal auto-approval for native edits or all native tools.
+- **Native `agy` tools** (`run_command`, `write_file`, `edit_file`, etc.) prompt via Hermes's approval gate under `default_mode: default` and `plan` — the plugin never auto-approves native tools. Hermes `/yolo` and `approvals.mode: off` work live per-tool-call through Hermes's own approval gate (so turning `/yolo` off takes effect immediately, even mid-turn). Setting `default_mode: accept-edits` or `default_mode: auto` enables `agy`'s own internal auto-approval for native edits or all native tools.
 - **Grant scopes:** Native shell/execute commands (`kind == "execute"`) are scoped per-command (keyed by raw title and input), while edit/write and MCP tools are scoped per-tool.
 - **Bridged Hermes MCP tools** auto-approve when `auto_approve_mcp: true`, except tools listed in `ask_tools` (default: `["computer_use", "browser_vault"]`).
 - **`extra_mcp_servers`** require approval unless their server name is explicitly added to `auto_approve_servers`.

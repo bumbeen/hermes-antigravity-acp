@@ -613,8 +613,8 @@ class ACPSessionPool:
                         pooled.committed_transcript_fp = resume_record.committed_transcript_fp
                         pooled.system_prompt_fp = resume_record.system_prompt_fp
                         resumed = True
-                    except ACPError as exc:
-                        if exc.is_auth_required:
+                    except (ACPError, TimeoutError, OSError) as exc:
+                        if isinstance(exc, ACPError) and exc.is_auth_required:
                             raise
                         logger.debug(
                             "antigravity-acp: session/resume failed for %s (%s); "

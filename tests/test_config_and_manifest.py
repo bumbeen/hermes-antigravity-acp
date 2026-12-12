@@ -72,7 +72,6 @@ class TestPluginSettings:
         assert default_from_none.max_concurrent_sessions == 4
         assert default_from_none.allow_aux_calls is True
         assert default_from_none.persist_sessions is True
-        assert default_from_none.sync_yolo_to_auto_mode is True
 
     def test_clamping_choices_and_type_validation(self) -> None:
         parsed = plugin_config.parse_settings({
@@ -94,7 +93,6 @@ class TestPluginSettings:
             "ask_tools": ["browser_vault", "custom_ask"],
             "allow_aux_calls": False,
             "persist_sessions": False,
-            "sync_yolo_to_auto_mode": False,
         })
         assert parsed.binary == "/opt/bin/agy"
         assert parsed.default_model == "gemini-4-neon"
@@ -114,7 +112,6 @@ class TestPluginSettings:
         assert parsed.ask_tools == ("browser_vault", "custom_ask")
         assert parsed.allow_aux_calls is False
         assert parsed.persist_sessions is False
-        assert parsed.sync_yolo_to_auto_mode is False
 
     def test_invalid_choices_and_bool_as_int_rejected(self) -> None:
         parsed = plugin_config.parse_settings({
@@ -124,7 +121,6 @@ class TestPluginSettings:
             "session_idle_ttl_seconds": 0,
             "auto_approve_mcp": "yes",
             "persist_sessions": "no",
-            "sync_yolo_to_auto_mode": 0,
         })
         assert parsed.default_thinking == ""
         assert parsed.default_mode == "default"
@@ -132,7 +128,6 @@ class TestPluginSettings:
         assert parsed.session_idle_ttl_seconds == 30
         assert parsed.auto_approve_mcp is True
         assert parsed.persist_sessions is True
-        assert parsed.sync_yolo_to_auto_mode is True
 
     def test_load_settings_from_profile_config_yaml(self, isolated_hermes_env: dict[str, Path]) -> None:
         hermes_home = isolated_hermes_env["hermes_home"]

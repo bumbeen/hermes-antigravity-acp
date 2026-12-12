@@ -481,37 +481,6 @@ def _get_active_agent() -> Any:
         return None
 
 
-def _resolve_effective_mode(settings: _config.PluginSettings) -> str:
-    """Resolve the effective ACP permission mode for the current turn.
-
-    - Never overrides explicit read-only ``plan`` mode.
-    - When ``sync_yolo_to_auto_mode`` is enabled and Hermes ``/yolo`` or
-      ``approvals.mode: off`` is active, returns ``"auto"``.
-    - Otherwise returns ``settings.default_mode``.
-    """
-    if settings.default_mode == "plan":
-        return "plan"
-    if settings.sync_yolo_to_auto_mode:
-        yolo_active = False
-        try:
-            from approval import gate as approval_gate
-            yolo_active = bool(approval_gate._yolo_active())
-        except Exception:
-            yolo_active = False
-        if yolo_active:
-            return "auto"
-
-        approval_off = False
-        try:
-            from approval import context as approval_context
-            approval_off = str(approval_context._get_approval_mode() or "").strip().lower() == "off"
-        except Exception:
-            approval_off = False
-        if approval_off:
-            return "auto"
-    return settings.default_mode
-
-
 def _extract_requested_thinking(
     kwargs: Mapping[str, Any],
     default_thinking: str,
@@ -994,7 +963,6 @@ class AntigravityACPClient:
         display_model = effective_model or requested_model or "antigravity-acp"
 
         thinking = _extract_requested_thinking(kwargs, settings.default_thinking)
-        effective_mode = _resolve_effective_mode(settings)
         messages = kwargs.get("messages") or []
         system_prompt, prior_messages, current_msg = _split_messages(messages)
 
@@ -1199,7 +1167,7 @@ class AntigravityACPClient:
                         prior_messages=prior_messages,
                         model=effective_model,
                         thinking=None,  # Clamped below against live configOptions.
-                        mode=effective_mode,
+                        mode=settings.default_mode,
                         extra_args=self._extra_args,
                         agent=agent,
                         hermes_home=hermes_home,
@@ -1289,7 +1257,7 @@ class AntigravityACPClient:
                             if turn.cancelled.is_set() or pooled.acp._turn_cancelled:
                                 raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
 
-                            await pooled.acp.set_mode(effective_mode)
+                            await pooled.acp.set_mode(settings.default_mode)
 
                             if turn.cancelled.is_set() or pooled.acp._turn_cancelled:
                                 raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
