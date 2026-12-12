@@ -78,7 +78,7 @@ _PROBE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 _LOGIN_HINT = (
     "Antigravity CLI (`agy`) is installed but not signed in. "
-    "Run `agy login` in a terminal, then try again."
+    "Run `hermes auth login antigravity-acp` (or `agy login`) in a terminal, then try again."
 )
 
 
@@ -504,9 +504,10 @@ def antigravity_auth_handler(action: str, args: Any) -> bool:
         login_args = ["login"]
         if getattr(args, "no_browser", False):
             login_args.append("--no-browser")
-        cmd = _process_supervisor.prepare_subprocess_argv(binary, login_args)
+        cmd = _process_supervisor.prepare_subprocess_command(binary, login_args)
         proc = subprocess.run(
             cmd,
+            shell=False,
             env=_process_supervisor.build_clean_agy_env(),
             check=False,
         )
@@ -529,9 +530,10 @@ def antigravity_auth_handler(action: str, args: Any) -> bool:
                 f"Run `{binary} logout` in a terminal."
             )
             return True
-        cmd = _process_supervisor.prepare_subprocess_argv(binary, ["logout"])
+        cmd = _process_supervisor.prepare_subprocess_command(binary, ["logout"])
         proc = subprocess.run(
             cmd,
+            shell=False,
             env=_process_supervisor.build_clean_agy_env(),
             check=False,
         )
@@ -765,16 +767,17 @@ class AntigravityACPProfile(ProviderProfile):
                 "plan": "",
                 "detail": _client.INSTALL_HINT,
                 "login_command": None,
+                "login_hint": "",
             }
 
-        login_command = [binary, "login"]
         if not probe:
             return {
                 "available": True,
                 "logged_in": False,
                 "plan": "",
                 "detail": _LOGIN_HINT,
-                "login_command": login_command,
+                "login_command": None,
+                "login_hint": _LOGIN_HINT,
             }
 
         available = bool(probe.get("available"))
@@ -788,6 +791,7 @@ class AntigravityACPProfile(ProviderProfile):
                 "plan": "",
                 "detail": detail,
                 "login_command": None,
+                "login_hint": "",
             }
         if not logged_in:
             return {
@@ -795,14 +799,16 @@ class AntigravityACPProfile(ProviderProfile):
                 "logged_in": False,
                 "plan": plan,
                 "detail": _LOGIN_HINT,
-                "login_command": login_command,
+                "login_command": None,
+                "login_hint": _LOGIN_HINT,
             }
         return {
             "available": True,
             "logged_in": True,
             "plan": plan,
             "detail": "",
-            "login_command": login_command,
+            "login_command": None,
+            "login_hint": "",
         }
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:

@@ -153,11 +153,13 @@ config_schema:
       helpers). Leave empty to inherit the active session model.
   allow_aux_calls:
     type: bool
-    default: true
+    default: false
     label: Allow auxiliary model calls
     description: >-
-      Permit Hermes auxiliary tasks (such as session titling or summarization) to run through this
-      provider.
+      Opt-in: permit Hermes auxiliary tasks (such as session titling or summarization) to run
+      through this provider. Defaults to false so background auxiliary tasks fall back to Hermes's
+      configured auxiliary provider unless explicitly enabled (Google AI plan overage credits may
+      apply if enabled on your account).
   persist_sessions:
     type: bool
     default: true

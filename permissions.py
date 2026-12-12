@@ -26,11 +26,40 @@ logger = logging.getLogger(__name__)
 
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _RECOMMENDED_SUFFIX = "(Recommended)"
 _MAX_REASON_LEN = 160
+_MAX_COMMAND_PREVIEW_LEN = 96
+_MAX_CWD_PREVIEW_LEN = 64
 _MAX_CLARIFY_QUESTIONS = 5
 _MAX_CLARIFY_CHOICES = 4
+
+_COMMAND_KEYS: tuple[str, ...] = ("CommandLine", "command", "cmd", "Cmd")
+_CWD_KEYS: tuple[str, ...] = ("Cwd", "cwd", "WorkingDirectory", "working_directory", "workdir", "workingDirectory")
+_BEARER_REDACT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(Bearer\s+)(?:\[[^\]]+\]|[A-Za-z0-9._~+/-]{8,}=*|\S*\.\.\.\S*)",
+    re.IGNORECASE,
+)
+_FALLBACK_DISPLAY_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)(\S+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s+)(\S+)"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|"
+            r"sk-[A-Za-z0-9_.-]{10,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b((?:api[_-]?key|password|passwd|secret|access[_-]?token|auth[_-]?token)"
+            r"\s*[:=]\s*['\"]?)([^'\"\s&,;]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(https?://)([^/\s@:]+:[^/\s@]+@)"), r"\1[REDACTED]@"),
+)
 
 SENSITIVE_ELICITATION_RE = SECRET_FIELD_RE
 
@@ -250,29 +279,79 @@ def make_permission_policy(
 
 
 def _sanitize_display_fragment(value: Any) -> str:
-    text = _CONTROL_RE.sub(" ", str(value or ""))
+    raw = _ANSI_CSI_RE.sub(" ", str(value or ""))
+    text = _CONTROL_RE.sub(" ", raw)
     text = " ".join(text.split())
     if not text:
         return ""
+    used_hermes = False
     try:
         from agent.redact import redact_approval_display
+
         text = redact_approval_display(text, prose=True)
+        used_hermes = True
     except Exception:
         pass
+    if used_hermes:
+        if "earer" in text.lower():
+            text = _BEARER_REDACT_RE.sub(r"\1[REDACTED]", text)
+    else:
+        for pattern, repl in _FALLBACK_DISPLAY_SECRET_PATTERNS:
+            text = pattern.sub(repl, text)
     return " ".join(str(text).split())
+
+
+def _extract_command_preview(call_map: Mapping[str, Any]) -> str:
+    for container_key in ("rawInput", "args"):
+        container = call_map.get(container_key)
+        if not isinstance(container, Mapping):
+            continue
+        for key in _COMMAND_KEYS:
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                parts = [str(item).strip() for item in val if str(item).strip()]
+                if parts:
+                    return " ".join(parts)
+    return ""
+
+
+def _extract_effective_cwd(call_map: Mapping[str, Any], explicit_cwd: Any = None) -> str:
+    for container_key in ("rawInput", "args"):
+        container = call_map.get(container_key)
+        if not isinstance(container, Mapping):
+            continue
+        for key in _CWD_KEYS:
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for key in _CWD_KEYS:
+        val = call_map.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if explicit_cwd is not None:
+        cleaned = str(explicit_cwd).strip()
+        if cleaned:
+            return cleaned
+    return ""
 
 
 def sanitize_tool_label(
     call: Mapping[str, Any],
     allowed_servers: Iterable[str] | None = None,
+    *,
+    cwd: Any = None,
 ) -> tuple[str, str, str]:
-    """Return ``(tool_name, rule_key, safe_reason)`` without exposing ``rawInput``."""
+    """Return ``(tool_name, rule_key, safe_reason)`` with redacted command/cwd visibility."""
     call_map = call if isinstance(call, Mapping) else {}
     mcp = extract_mcp_call(call_map, allowed_servers=allowed_servers)
     is_unknown = False
     raw_kind = str(call_map.get("kind") or "").strip().lower()
     raw_title = call_map.get("title")
     raw_input = call_map.get("rawInput")
+    raw_args = call_map.get("args")
+    effective_cwd = _extract_effective_cwd(call_map, cwd)
 
     if mcp is not None:
         server, tool = mcp
@@ -285,7 +364,11 @@ def sanitize_tool_label(
             tool_name = cleaned
             if raw_kind == "execute":
                 digest = hashlib.sha256(
-                    json.dumps([raw_title, raw_input], sort_keys=True, default=str).encode("utf-8")
+                    json.dumps(
+                        [raw_title, raw_input, raw_args, effective_cwd],
+                        sort_keys=True,
+                        default=str,
+                    ).encode("utf-8")
                 ).hexdigest()[:12]
                 rule_key = f"agy:{tool_name}:{digest}"
             else:
@@ -303,18 +386,38 @@ def sanitize_tool_label(
         parts.append(title)
     else:
         parts.append(f"Run {tool_name}")
+
+    if mcp is None:
+        raw_cmd = _extract_command_preview(call_map)
+        if raw_cmd:
+            cmd_preview = _sanitize_display_fragment(raw_cmd)
+            if len(cmd_preview) > _MAX_COMMAND_PREVIEW_LEN:
+                cmd_preview = cmd_preview[: _MAX_COMMAND_PREVIEW_LEN - 1].rstrip() + "…"
+            if cmd_preview and cmd_preview not in parts[0]:
+                parts.append(f": {cmd_preview}")
+        if effective_cwd and (raw_kind == "execute" or raw_cmd):
+            safe_cwd = _sanitize_display_fragment(effective_cwd)
+            if len(safe_cwd) > _MAX_CWD_PREVIEW_LEN:
+                safe_cwd = "…" + safe_cwd[-(_MAX_CWD_PREVIEW_LEN - 1):]
+            if safe_cwd and safe_cwd not in " ".join(parts):
+                parts.append(f"(in {safe_cwd})")
+
     if kind and kind.lower() not in (title or "").lower():
         parts.append(f"[{kind}]")
     if mcp is not None and tool_name not in parts[0]:
         parts.append(f"({tool_name})")
 
-    safe_reason = " ".join(parts).strip() or f"Run {tool_name}"
+    safe_reason = " ".join(parts).replace(" : ", ": ").strip() or f"Run {tool_name}"
     if len(safe_reason) > _MAX_REASON_LEN:
         safe_reason = safe_reason[: _MAX_REASON_LEN - 1].rstrip() + "…"
     if is_unknown:
         if raw_kind == "execute":
             digest = hashlib.sha256(
-                json.dumps([raw_title, raw_input], sort_keys=True, default=str).encode("utf-8")
+                json.dumps(
+                    [raw_title, raw_input, raw_args, effective_cwd],
+                    sort_keys=True,
+                    default=str,
+                ).encode("utf-8")
             ).hexdigest()[:12]
         else:
             digest = hashlib.sha256(safe_reason.encode("utf-8")).hexdigest()[:12]
@@ -326,18 +429,12 @@ def _pick_allow_option(options: list[dict[str, Any]]) -> str | None:
     for opt in options:
         if opt.get("kind") == "allow_once" and isinstance(opt.get("optionId"), str):
             return opt["optionId"]
-    for opt in options:
-        if str(opt.get("kind") or "").startswith("allow") and isinstance(opt.get("optionId"), str):
-            return opt["optionId"]
     return None
 
 
 def _pick_reject_option(options: list[dict[str, Any]]) -> str | None:
     for opt in options:
         if opt.get("kind") == "reject_once" and isinstance(opt.get("optionId"), str):
-            return opt["optionId"]
-    for opt in options:
-        if str(opt.get("kind") or "").startswith("reject") and isinstance(opt.get("optionId"), str):
             return opt["optionId"]
     return None
 
@@ -348,16 +445,18 @@ def escalate_permission_sync(
     agent: Any = None,
     *,
     allowed_servers: Iterable[str] | None = None,
+    cwd: Any = None,
 ) -> str | None:
     """Escalate an ACP permission request through Hermes's human-approval gate.
 
-    Returns the selected ACP ``optionId`` (``allow_once`` when approved,
-    ``reject_once`` when denied, or ``None`` if no matching option is offered).
+    Returns the selected ACP ``optionId`` (strictly ``allow_once`` when approved,
+    ``reject_once`` when denied, or ``None`` if no matching one-time option is offered).
     Fails closed on any error or unattended denial.
     """
     tool_name, rule_key, safe_reason = sanitize_tool_label(
         call,
         allowed_servers=allowed_servers,
+        cwd=cwd,
     )
     flat_options = _flatten_options(options)
     approval_callback = getattr(agent, "approval_callback", None) if agent is not None else None

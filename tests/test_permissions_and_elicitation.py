@@ -261,26 +261,48 @@ class TestPermissionPolicyMatrix:
 
 
 class TestSanitizeToolLabel:
-    def test_zero_raw_input_leakage_and_control_char_stripping(self) -> None:
+    def test_redacted_command_preview_cwd_visibility_and_control_char_stripping(self) -> None:
         secret_cmd = "curl -H 'Authorization: Bearer SUPER_SECRET_VALUE_999' https://internal.example"
         raw_title = "Run\x1b[31m\nshell\tcommand"
         raw_input = {"CommandLine": secret_cmd, "password": "top-secret-password"}
-        tool_name, rule_key, safe_reason = permissions.sanitize_tool_label({
-            "name": "run_command",
-            "title": raw_title,
-            "kind": "execute",
-            "rawInput": raw_input,
-        })
+        tool_name, rule_key, safe_reason = permissions.sanitize_tool_label(
+            {
+                "name": "run_command",
+                "title": raw_title,
+                "kind": "execute",
+                "rawInput": raw_input,
+            },
+            cwd="/tmp/repo-alpha",
+        )
         expected_digest = hashlib.sha256(
-            json.dumps([raw_title, raw_input], sort_keys=True, default=str).encode("utf-8")
+            json.dumps([raw_title, raw_input, None, "/tmp/repo-alpha"], sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()[:12]
         assert tool_name == "run_command"
         assert rule_key == f"agy:run_command:{expected_digest}"
         assert "SUPER_SECRET_VALUE_999" not in safe_reason
         assert "top-secret-password" not in safe_reason
-        assert "curl" not in safe_reason
+        assert "curl" in safe_reason
+        assert "/tmp/repo-alpha" in safe_reason
         assert "\n" not in safe_reason
         assert "\x1b" not in safe_reason
+
+        # Execute grants differ across distinct `args` (when rawInput is absent) and distinct `cwd`!
+        _, k_args_a, reason_args_a = permissions.sanitize_tool_label(
+            {"name": "run_command", "title": "Run shell", "kind": "execute", "args": {"cmd": "pytest -q"}},
+            cwd="/tmp/repo-a",
+        )
+        _, k_args_b, _ = permissions.sanitize_tool_label(
+            {"name": "run_command", "title": "Run shell", "kind": "execute", "args": {"cmd": "rm -rf /tmp/x"}},
+            cwd="/tmp/repo-a",
+        )
+        _, k_cwd_b, _ = permissions.sanitize_tool_label(
+            {"name": "run_command", "title": "Run shell", "kind": "execute", "args": {"cmd": "pytest -q"}},
+            cwd="/tmp/repo-b",
+        )
+        assert "pytest -q" in reason_args_a
+        assert "/tmp/repo-a" in reason_args_a
+        assert k_args_a != k_args_b
+        assert k_args_a != k_cwd_b
 
     def test_execute_commands_get_per_command_rule_keys_not_blanket_approval(
         self,
@@ -436,6 +458,31 @@ class TestEscalatePermissionWithApprovalGate:
         approval_gate.clear_session(approval_gate.get_current_session_key())
         native_call_5 = {"name": "exec_unattended", "title": "Unattended shell", "kind": "execute"}
         assert permissions.escalate_permission_sync(native_call_5, STANDARD_OPTIONS, None) == "reject_once"
+
+    def test_strict_one_time_permission_picks_never_fall_back_to_always(
+        self,
+        isolated_hermes_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+
+        always_only_options = [
+            {"optionId": "allow_always_id", "name": "Allow always", "kind": "allow_always"},
+            {"optionId": "reject_always_id", "name": "Reject always", "kind": "reject_always"},
+        ]
+        assert permissions._pick_allow_option(always_only_options) is None
+        assert permissions._pick_reject_option(always_only_options) is None
+
+        allow_agent = SimpleNamespace(approval_callback=lambda *_a, **_kw: "once")
+        deny_agent = SimpleNamespace(approval_callback=lambda *_a, **_kw: "deny")
+        call = {"name": "run_command", "title": "Run test", "kind": "execute", "rawInput": {"CommandLine": "ls"}}
+
+        # Without allow_once / reject_once, escalate_permission_sync returns None (triggering cancel)
+        assert permissions.escalate_permission_sync(call, always_only_options, allow_agent) is None
+        assert permissions.escalate_permission_sync(call, always_only_options, deny_agent) is None
 
 
 class TestElicitationHandling:
@@ -630,6 +677,15 @@ class TestElicitationHandling:
             "sms_code",
             "login_code",
             "loginCode",
+            "passwd",
+            "passphrase",
+            "cookie",
+            "session_cookie",
+            "two_factor",
+            "two-factor",
+            "authenticator",
+            "access_key",
+            "recovery_phrase",
         )
         for field_name in must_match:
             params = {

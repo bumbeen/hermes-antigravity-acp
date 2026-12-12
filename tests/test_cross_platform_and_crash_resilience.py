@@ -164,56 +164,113 @@ class TestCrossPlatformBinaryAndPaths:
 
 
 class TestWindowsSubprocessTreeKillEnvShimAndUri:
-    def test_prepare_subprocess_argv_wraps_cmd_and_bat_on_windows(
+    def test_build_windows_cmd_command_line_quotes_spaces_and_metachars(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
-        cmd_argv = process_supervisor.prepare_subprocess_argv(
-            r"C:\Users\dev\AppData\Roaming\npm\agy.cmd",
-            ["acp", "--include-default-customizations=false"],
-            platform_name="nt",
+        cmdline = process_supervisor.build_windows_cmd_command_line(
+            r"C:\Users\John Smith\AppData\Roaming\npm\agy.cmd",
+            ["acp", "--gemini-dir", r"C:\R&D\gem", "--include-default-customizations=false"],
         )
-        assert cmd_argv == [
-            r"C:\Windows\System32\cmd.exe",
-            "/d",
-            "/s",
-            "/c",
-            r"C:\Users\dev\AppData\Roaming\npm\agy.cmd",
-            "acp",
-            "--include-default-customizations=false",
-        ]
+        assert cmdline.startswith(r'"C:\Windows\System32\cmd.exe" /d /s /c "')
+        assert cmdline.endswith('"')
+        inner = cmdline[len(r'"C:\Windows\System32\cmd.exe" /d /s /c "') : -1]
+        assert inner.startswith(r'"C:\Users\John Smith\AppData\Roaming\npm\agy.cmd" acp ')
+        assert r'--gemini-dir "C:\R&D\gem"' in inner
+        assert '"--include-default-customizations=false"' in inner
 
-        bat_argv = process_supervisor.prepare_subprocess_argv(
+        # Percent signs are caret-escaped outside quotes so cmd.exe cannot expand %VAR%.
+        pct_cmd = process_supervisor.build_windows_cmd_command_line(
             r"C:\tools\AGY.BAT",
-            ["login"],
-            platform_name="nt",
+            ["--gemini-dir", r"C:\100%real\gem"],
         )
-        assert bat_argv[:4] == [r"C:\Windows\System32\cmd.exe", "/d", "/s", "/c"]
-        assert bat_argv[4:] == [r"C:\tools\AGY.BAT", "login"]
+        assert "^%" in pct_cmd
+        assert r'"C:\tools\AGY.BAT"' in pct_cmd
 
-        # .exe on Windows and any binary on POSIX pass straight through
-        exe_argv = process_supervisor.prepare_subprocess_argv(
+        # prepare_subprocess_command returns str for Windows .cmd/.bat and list[str] for .exe / POSIX
+        assert isinstance(
+            process_supervisor.prepare_subprocess_command(
+                r"C:\Users\John Smith\AppData\Roaming\npm\agy.cmd",
+                ["acp"],
+                platform_name="nt",
+            ),
+            str,
+        )
+        assert process_supervisor.prepare_subprocess_command(
             r"C:\tools\agy.exe",
             ["acp"],
             platform_name="nt",
-        )
-        assert exe_argv == [r"C:\tools\agy.exe", "acp"]
-
-        posix_argv = process_supervisor.prepare_subprocess_argv(
+        ) == [r"C:\tools\agy.exe", "acp"]
+        assert process_supervisor.prepare_subprocess_command(
             "/usr/local/bin/agy.cmd",
             ["acp"],
             platform_name="posix",
-        )
-        assert posix_argv == ["/usr/local/bin/agy.cmd", "acp"]
+        ) == ["/usr/local/bin/agy.cmd", "acp"]
 
-    def test_auth_handler_uses_prepare_subprocess_argv_for_windows_cmd(
+    def test_spawn_agy_process_dispatches_windows_cmd_via_shell_string_and_exe_via_exec(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(process_supervisor, "_is_windows", lambda: True)
+        monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+
+        shell_calls: list[str] = []
+        exec_calls: list[tuple[str, ...]] = []
+
+        async def _fake_shell(cmdline: str, **_kw: Any) -> SimpleNamespace:
+            shell_calls.append(cmdline)
+            return SimpleNamespace(pid=9101)
+
+        async def _fake_exec(*args: str, **_kw: Any) -> SimpleNamespace:
+            exec_calls.append(tuple(args))
+            return SimpleNamespace(pid=9102)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", _fake_shell)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+        try:
+            asyncio.run(
+                process_supervisor.spawn_agy_process(
+                    [
+                        r"C:\Users\John Smith\AppData\Roaming\npm\agy.cmd",
+                        "acp",
+                        "--gemini-dir",
+                        r"C:\R&D\gem",
+                    ],
+                    cwd=tmp_path,
+                    env={"PATH": r"C:\Windows\System32"},
+                )
+            )
+            assert len(shell_calls) == 1
+            assert exec_calls == []
+            assert shell_calls[0].startswith(r'"C:\Windows\System32\cmd.exe" /d /s /c "')
+            assert r'"C:\Users\John Smith\AppData\Roaming\npm\agy.cmd"' in shell_calls[0]
+            assert r'"C:\R&D\gem"' in shell_calls[0]
+
+            # Windows .exe still uses direct create_subprocess_exec
+            asyncio.run(
+                process_supervisor.spawn_agy_process(
+                    [r"C:\tools\agy.exe", "acp"],
+                    cwd=tmp_path,
+                    env={"PATH": r"C:\Windows\System32"},
+                )
+            )
+            assert exec_calls == [(r"C:\tools\agy.exe", "acp")]
+        finally:
+            process_supervisor.unregister_live_pid(9101)
+            process_supervisor.unregister_live_pid(9102)
+
+    def test_auth_handler_uses_outer_quoted_cmd_string_with_shell_false_on_windows(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         plugin_mod = _load_plugin_init()
-        win_cmd = tmp_path / "agy.cmd"
+        spaced_dir = tmp_path / "John Smith" / "npm"
+        spaced_dir.mkdir(parents=True)
+        win_cmd = spaced_dir / "agy.cmd"
         win_cmd.write_text("@echo off\r\n", encoding="utf-8")
 
         monkeypatch.setattr(plugin_mod._process_supervisor, "_is_windows", lambda: True)
@@ -221,10 +278,10 @@ class TestWindowsSubprocessTreeKillEnvShimAndUri:
         monkeypatch.setattr(plugin_mod, "_is_interactive_tty", lambda: True)
         monkeypatch.setattr(plugin_mod._config, "resolve_agy_binary", lambda _s: str(win_cmd))
 
-        recorded_cmds: list[list[str]] = []
+        recorded_calls: list[tuple[Any, Any]] = []
 
-        def _fake_run(cmd: list[str], **_kw: Any) -> SimpleNamespace:
-            recorded_cmds.append(list(cmd))
+        def _fake_run(cmd: Any, **kw: Any) -> SimpleNamespace:
+            recorded_calls.append((cmd, kw.get("shell")))
             return SimpleNamespace(returncode=0)
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
@@ -232,23 +289,19 @@ class TestWindowsSubprocessTreeKillEnvShimAndUri:
         assert plugin_mod.antigravity_auth_handler("login", SimpleNamespace(no_browser=True)) is True
         assert plugin_mod.antigravity_auth_handler("logout", SimpleNamespace()) is True
 
-        assert recorded_cmds[0] == [
-            r"C:\Windows\System32\cmd.exe",
-            "/d",
-            "/s",
-            "/c",
-            str(win_cmd),
-            "login",
-            "--no-browser",
-        ]
-        assert recorded_cmds[1] == [
-            r"C:\Windows\System32\cmd.exe",
-            "/d",
-            "/s",
-            "/c",
-            str(win_cmd),
-            "logout",
-        ]
+        assert len(recorded_calls) == 2
+        login_cmd, login_shell = recorded_calls[0]
+        logout_cmd, logout_shell = recorded_calls[1]
+        assert login_shell is False
+        assert logout_shell is False
+        assert isinstance(login_cmd, str)
+        assert isinstance(logout_cmd, str)
+        assert login_cmd == (
+            f'"C:\\Windows\\System32\\cmd.exe" /d /s /c ""{win_cmd}" login --no-browser"'
+        )
+        assert logout_cmd == (
+            f'"C:\\Windows\\System32\\cmd.exe" /d /s /c ""{win_cmd}" logout"'
+        )
 
     def test_windows_tree_kill_calls_taskkill_before_fallback_kill(
         self,

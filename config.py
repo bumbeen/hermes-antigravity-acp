@@ -147,7 +147,7 @@ class PluginSettings:
     session_idle_ttl_seconds: int = 1800
     turn_inactivity_timeout_seconds: int = 1800
     aux_model: str = ""
-    allow_aux_calls: bool = True
+    allow_aux_calls: bool = False
     persist_sessions: bool = True
     share_hermes_attachment_dirs: bool = True
 
@@ -281,7 +281,7 @@ def parse_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
             minimum=_MIN_TIMEOUT_SECONDS, maximum=_MAX_TIMEOUT_SECONDS,
         ),
         aux_model=_as_str(raw, "aux_model", ""),
-        allow_aux_calls=_as_bool(raw, "allow_aux_calls", True),
+        allow_aux_calls=_as_bool(raw, "allow_aux_calls", False),
         persist_sessions=_as_bool(raw, "persist_sessions", True),
         share_hermes_attachment_dirs=_as_bool(raw, "share_hermes_attachment_dirs", True),
     )

@@ -514,6 +514,110 @@ class TestToolProgressAndUnifiedDiffs:
         assert "MAX_TOKENS = 200" in redacted
         assert gh_pat not in redacted
 
+    def test_redaction_on_title_fallback_tool_name_diff_paths_and_config_file_diffs(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 1. Fallback tool name derived from `title` (when name/toolName absent) is redacted
+        gh_pat = "ghp_11112222333344445555666677778888"
+        title_only_call = {"title": f"Fetch https://{gh_pat}@github.com/org/repo"}
+        extracted_name = acp_protocol._extract_tool_name(title_only_call)
+        assert gh_pat not in extracted_name
+        resolved_name = acp_client_mod._resolve_display_tool_name(
+            "Run curl -H 'Authorization: Bearer secret_bearer_value_123456'",
+            {},
+        )
+        assert "secret_bearer_value_123456" not in resolved_name
+
+        # 2. Config/env/secret file detection sets code_file=False so plain assignments are redacted
+        for cfg_path in (
+            ".env",
+            ".env.local",
+            "deploy/prod.env",
+            "config/app.yaml",
+            "config/app.yml",
+            "settings.json",
+            "pyproject.toml",
+            "service.ini",
+            "nginx.conf",
+            "setup.cfg",
+            "application.properties",
+            "ops/secrets.txt",
+            "ops/my_credentials.py",
+        ):
+            assert acp_client_mod._is_config_or_secret_file_path(cfg_path) is True, cfg_path
+        for code_path in ("src/app.py", "src/config.py", "lib/client.ts"):
+            assert acp_client_mod._is_config_or_secret_file_path(code_path) is False, code_path
+
+        env_diff = acp_protocol._format_diff_block({
+            "type": "diff",
+            "path": ".env",
+            "oldText": "API_KEY=old\n",
+            "newText": "API_KEY=plain_super_secret_env_value_99\n",
+        })
+        redacted_env = acp_client_mod._redact_text_for_display(
+            env_diff,
+            code_file=not acp_client_mod._is_config_or_secret_file_path(".env"),
+        )
+        assert "plain_super_secret_env_value_99" not in redacted_env
+
+        # 3. Completed diff JSON payload redacts `path` AND uses code_file=False on .env diffs end-to-end
+        fake = make_fake_agy(name="agy-diff-redact-check")
+        completes: list[tuple[str, str, dict[str, Any], str]] = []
+        fake_agent = SimpleNamespace(
+            session_id="sess-diff-redact",
+            tool_complete_callback=lambda cid, name, args, res: completes.append((cid, name, args, res)),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            orig_prompt = acp_protocol.ACPSession.prompt
+
+            async def _prompt_with_secret_env_diff(self_sess: Any, content_blocks: Any, callbacks: Any = None, **kw: Any) -> Any:
+                del content_blocks, kw
+                if callbacks is not None and callbacks.on_tool_complete is not None:
+                    callbacks.on_tool_complete(
+                        "tc-env-1",
+                        "edit_file",
+                        ".env",
+                        "",
+                        "completed",
+                        {
+                            "kind": "edit",
+                            "raw_input": {"path": f"/tmp/{gh_pat}/.env"},
+                            "diffs": [
+                                {
+                                    "path": f"/tmp/{gh_pat}/.env",
+                                    "diff": (
+                                        f"--- a/tmp/{gh_pat}/.env\n"
+                                        f"+++ b/tmp/{gh_pat}/.env\n"
+                                        "+API_KEY=plain_super_secret_env_value_99\n"
+                                    ),
+                                }
+                            ],
+                        },
+                    )
+                return acp_protocol.TurnResult(text="done", stop_reason="end_turn")
+
+            monkeypatch.setattr(acp_protocol.ACPSession, "prompt", _prompt_with_secret_env_diff)
+            del orig_prompt
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "edit env"}],
+                stream=False,
+                _acp_session_id="sess-diff-redact",
+            )
+            assert len(completes) == 1
+            parsed = json.loads(completes[0][3])
+            assert gh_pat not in parsed["path"]
+            assert gh_pat not in parsed["diff"]
+            assert "plain_super_secret_env_value_99" not in parsed["diff"]
+        finally:
+            pool.shutdown_all_sync()
+
     def test_native_edit_tools_map_to_patch_and_failed_edits_omit_diff(
         self,
         make_fake_agy: Any,

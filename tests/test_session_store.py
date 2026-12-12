@@ -166,6 +166,49 @@ class TestSessionStorePersistence:
         corrupt_store.save(_make_record())
         corrupt_store.delete("home-a", "sess-1")
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX file permission semantics")
+    def test_enforces_0700_0600_on_preexisting_db_and_refuses_when_chmod_fails(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        hermes_home = tmp_path / "preexisting-home"
+        store = session_store.SessionStore(hermes_home)
+        store.save(_make_record(acp_session_id="acp-pre-1"))
+
+        # Simulate loose pre-existing permissions (0755 dir, 0644 file)
+        store.db_dir.chmod(0o755)
+        store.db_path.chmod(0o644)
+        assert (store.db_dir.stat().st_mode & 0o777) == 0o755
+        assert (store.db_path.stat().st_mode & 0o777) == 0o644
+
+        # Subsequent save AND load tighten pre-existing permissions back to 0700 / 0600
+        store.save(_make_record(acp_session_id="acp-pre-2"))
+        assert (store.db_dir.stat().st_mode & 0o777) == 0o700
+        assert (store.db_path.stat().st_mode & 0o777) == 0o600
+
+        store.db_path.chmod(0o644)
+        loaded = store.load("home-a", "sess-1")
+        assert loaded is not None and loaded.acp_session_id == "acp-pre-2"
+        assert (store.db_path.stat().st_mode & 0o777) == 0o600
+
+        # If chmod raises PermissionError on sessions.sqlite3, log warning and REFUSE to persist
+        orig_chmod = Path.chmod
+
+        def _fail_db_chmod(self_path: Path, mode: int, *args: object, **kwargs: object) -> None:
+            if self_path == store.db_path:
+                raise PermissionError("simulated chmod denied")
+            orig_chmod(self_path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "chmod", _fail_db_chmod)
+        with caplog.at_level("WARNING"):
+            store.save(_make_record(session_id="sess-refused", acp_session_id="acp-refused"))
+        assert any("0600" in rec.message for rec in caplog.records)
+
+        monkeypatch.setattr(Path, "chmod", orig_chmod)
+        assert store.load("home-a", "sess-refused") is None
+
 
 class TestTranscriptFingerprint:
     def test_stability_and_mutation_detection(self) -> None:
@@ -243,7 +286,7 @@ class TestTranscriptFingerprint:
         assert session_store.transcript_fingerprint(detour) != fp_base
         assert session_store.transcript_fingerprint(detour) != session_store.transcript_fingerprint(detour_changed_arg)
 
-        # Multimodal images hash deterministically and detect image changes
+        # Multimodal images, input_image, audio/input_audio, and file/input_file all hash deterministically
         img_a = [
             {
                 "role": "user",
@@ -263,6 +306,23 @@ class TestTranscriptFingerprint:
             }
         ]
         assert session_store.transcript_fingerprint(img_a) != session_store.transcript_fingerprint(img_b)
+
+        in_img_a = [{"role": "user", "content": [{"type": "input_image", "image_url": "/tmp/a.png"}]}]
+        in_img_b = [{"role": "user", "content": [{"type": "input_image", "image_url": "/tmp/b.png"}]}]
+        assert session_store.transcript_fingerprint(in_img_a) != ""
+        assert session_store.transcript_fingerprint(in_img_a) != session_store.transcript_fingerprint(in_img_b)
+
+        audio_a = [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AAA", "format": "wav"}}]}]
+        audio_b = [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "BBB", "format": "wav"}}]}]
+        audio_c = [{"role": "user", "content": [{"type": "audio", "data": "AAA", "mimeType": "audio/ogg"}]}]
+        assert session_store.transcript_fingerprint(audio_a) != session_store.transcript_fingerprint(audio_b)
+        assert session_store.transcript_fingerprint(audio_a) != session_store.transcript_fingerprint(audio_c)
+
+        file_a = [{"role": "user", "content": [{"type": "file", "file": {"filename": "a.pdf", "file_data": "AAA"}}]}]
+        file_b = [{"role": "user", "content": [{"type": "file", "file": {"filename": "a.pdf", "file_data": "BBB"}}]}]
+        file_c = [{"role": "user", "content": [{"type": "input_file", "filename": "b.pdf", "file_id": "f-1"}]}]
+        assert session_store.transcript_fingerprint(file_a) != session_store.transcript_fingerprint(file_b)
+        assert session_store.transcript_fingerprint(file_a) != session_store.transcript_fingerprint(file_c)
 
         # Framing prevents boundary collisions
         split_one = [{"role": "user", "content": "a\nb"}]

@@ -38,9 +38,35 @@ PermissionHandler = Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[s
 ElicitationHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]]
 
 SECRET_FIELD_RE = re.compile(
-    r"password|passphrase|passcode|(?:(?<![a-z])pin|(?-i:(?<=[a-z])(?:Pin|PIN)))(?=[^a-z]|code|num|$)|secret|secret.?key|token|api.?key|private.?key|"
-    r"credit.?card|2fa|otp|totp|cvc|cvv|ssn|recovery.?code|backup.?code|seed.?phrase|mnemonic|"
+    r"password|passwd|passphrase|passcode|cookie|(?:(?<![a-z])pin|(?-i:(?<=[a-z])(?:Pin|PIN)))(?=[^a-z]|code|num|$)|"
+    r"secret|secret.?key|token|api.?key|access[ _-]?key|private.?key|"
+    r"credit.?card|2fa|two[ _-]?factor|authenticator|otp|totp|cvc|cvv|ssn|"
+    r"recovery[ _-]?code|recovery[ _-]?phrase|backup.?code|seed.?phrase|mnemonic|"
     r"(?:verification|one.?time|security|auth(?:entication)?|mfa|sms|login)[ _-]?code",
+    re.IGNORECASE,
+)
+
+_FALLBACK_TITLE_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)(\S+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s+)([A-Za-z0-9._~+/-]{12,}=*)"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|"
+            r"sk-[A-Za-z0-9_.-]{10,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b((?:api[_-]?key|password|passwd|secret|access[_-]?token|auth[_-]?token)"
+            r"\s*[:=]\s*['\"]?)([^'\"\s&,;]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(https?://)([^/\s@:]+:[^/\s@]+@)"), r"\1[REDACTED]@"),
+)
+_STANDALONE_BEARER_RE = re.compile(
+    r"(?<![A-Za-z0-9_])Bearer\s+(?:\[[^\]]+\]|[A-Za-z0-9._~+/-]{12,}=*)",
     re.IGNORECASE,
 )
 
@@ -283,6 +309,25 @@ def is_secret_elicitation(params: Mapping[str, Any]) -> bool:
     return bool(SECRET_FIELD_RE.search(json.dumps(payload, default=str)))
 
 
+def _redact_title_fallback(text: str) -> str:
+    redacted = text
+    used_hermes = False
+    try:
+        from agent.redact import redact_sensitive_text
+
+        redacted = redact_sensitive_text(text, force=True)
+        used_hermes = True
+    except Exception:
+        pass
+    if used_hermes:
+        if "earer" in redacted.lower():
+            redacted = _STANDALONE_BEARER_RE.sub("Bearer [REDACTED]", redacted)
+        return redacted
+    for pattern, repl in _FALLBACK_TITLE_SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
+
+
 def _extract_tool_name(call: Mapping[str, Any]) -> str:
     meta = call.get("_meta") if isinstance(call.get("_meta"), Mapping) else {}
     candidates: list[Any] = [call.get("name"), call.get("toolName")]
@@ -290,10 +335,12 @@ def _extract_tool_name(call: Mapping[str, Any]) -> str:
         if isinstance(value, Mapping):
             candidates.append(value.get("toolName"))
             candidates.append(value.get("name"))
-    candidates.append(call.get("title"))
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
             return " ".join(candidate.split())[:120]
+    title = call.get("title")
+    if isinstance(title, str) and title.strip():
+        return " ".join(_redact_title_fallback(title).split())[:120]
     return "tool"
 
 
@@ -1351,6 +1398,10 @@ class ACPSession:
             return {"outcome": {"outcome": "cancelled"}}
 
         call = dict(params.get("toolCall") or {}) if isinstance(params.get("toolCall"), Mapping) else {}
+        if self.cwd and not any(
+            isinstance(call.get(k), str) and call[k].strip() for k in ("cwd", "Cwd")
+        ):
+            call["cwd"] = self.cwd
         raw_options = params.get("options")
         options = [dict(o) for o in raw_options if isinstance(o, Mapping)] if isinstance(raw_options, list) else []
         valid_ids = {o.get("optionId") for o in options if isinstance(o.get("optionId"), str)}

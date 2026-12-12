@@ -100,6 +100,7 @@ class TestStockHermesPluginIntegration:
         assert status["available"] is True
         assert status["logged_in"] is True
         assert status["plan"] == "Antigravity Pro"
+        assert status["login_command"] is None
 
         discovered = profile.discover_models(force_refresh=True)
         assert discovered is not None
@@ -556,6 +557,9 @@ class TestStockHermesPluginIntegration:
         out_probe = profile.setup_status(force_refresh=True)
         assert out_probe["available"] is True
         assert out_probe["logged_in"] is False
+        assert out_probe["login_command"] is None
+        assert "hermes auth login antigravity-acp" in out_probe["login_hint"]
+        assert "hermes auth login antigravity-acp" in out_probe["detail"]
         assert profile.external_auth_evidence() == (False, None)
         assert _resolve_provider_status("antigravity-acp", profile.account_status)["logged_in"] is False
 

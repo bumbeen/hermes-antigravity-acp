@@ -391,7 +391,11 @@ class TestCostContextWindowAndAccountUsage:
             config_mod,
             "load_settings",
             lambda *a, **kw: plugin_config.PluginSettings(
-                **{**vars(orig_load_settings(*a, **kw)), "aux_model": "claude-opus-5-5"}
+                **{
+                    **vars(orig_load_settings(*a, **kw)),
+                    "aux_model": "claude-opus-5-5",
+                    "allow_aux_calls": True,
+                }
             ),
         )
         client.chat.completions.create(

@@ -197,11 +197,49 @@ def _guess_image_mime(path_str: str) -> str | None:
     return None
 
 
+def _is_unc_or_network_path(path_str: str) -> bool:
+    """Return True if *path_str* looks like a Windows UNC or network share path."""
+    cleaned = str(path_str or "").strip()
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    return (
+        cleaned.startswith("\\\\")
+        or cleaned.startswith("//")
+        or lower.startswith(("\\\\?\\unc\\", "//?/unc/"))
+    )
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    """Validate actual image file magic bytes (PNG, JPEG, GIF, WebP)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _sanitize_remote_url_for_prompt(url: str) -> str:
+    """Strip userinfo, query string, and fragment from a remote URL for safe prompt fallback."""
+    parsed = urllib_parse.urlsplit(url)
+    if not parsed.scheme or not parsed.netloc:
+        stripped = url.split("?", 1)[0].split("#", 1)[0]
+        return _redact_text_for_display(stripped)
+    host_port = parsed.netloc.rsplit("@", 1)[-1]
+    sanitized = urllib_parse.urlunsplit((parsed.scheme, host_port, parsed.path, "", ""))
+    return _redact_text_for_display(sanitized)
+
+
 def _extract_local_path_from_url(url: str) -> tuple[str | None, bool]:
     """Return ``(local_path, is_local_candidate)`` for an image URL/path string.
 
     Distinguishes ``file://`` URIs and local filesystem paths from remote URLs
-    (``http://``, ``https://``, etc.). Remote ``file://otherhost/...`` URIs are
+    (``http://``, ``https://``, etc.). Remote ``file://otherhost/...`` URIs and
+    Windows UNC/network paths (``\\\\server\\share``, ``//server/share``) are
     rejected as unsafe local candidates (returns ``(None, True)``).
     """
     lower = url.lower()
@@ -219,7 +257,12 @@ def _extract_local_path_from_url(url: str) -> tuple[str | None, bool]:
             and raw_path[2] == ":"
         ):
             raw_path = raw_path[1:]
-        return (raw_path if raw_path else None), True
+        if not raw_path or _is_unc_or_network_path(raw_path):
+            return None, True
+        return raw_path, True
+
+    if _is_unc_or_network_path(url):
+        return None, True
 
     # Any other URI scheme (http://, https://, data:, s3://, etc.) is not a local path.
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url) or lower.startswith("data:"):
@@ -230,28 +273,46 @@ def _extract_local_path_from_url(url: str) -> tuple[str | None, bool]:
 
 def _load_local_image_block(url: str, *, supports_images: bool) -> dict[str, Any]:
     """Safely convert a local image path or ``file://`` URI into an ACP image block."""
-    raw_path, _ = _extract_local_path_from_url(url)
-    if not raw_path:
+    if _is_unc_or_network_path(url):
         return {
             "type": "text",
-            "text": f"[Image omitted: invalid local file URI ({url})]",
+            "text": "[Image omitted: network/UNC image paths are not allowed]",
+        }
+    raw_path, _ = _extract_local_path_from_url(url)
+    if not raw_path or _is_unc_or_network_path(raw_path):
+        return {
+            "type": "text",
+            "text": "[Image omitted: invalid or network local file URI]",
         }
 
-    label = Path(raw_path).name or raw_path
+    label = _redact_text_for_display(Path(raw_path).name or raw_path)
 
     # Check Hermes's file-safety guard on the raw path BEFORE any resolve/stat/open.
+    # Always fail CLOSED if agent.file_safety cannot be imported or raises unexpectedly.
     try:
         from agent.file_safety import raise_if_read_blocked
-    except ImportError:
-        raise_if_read_blocked = None
-    if callable(raise_if_read_blocked):
-        try:
-            raise_if_read_blocked(raw_path)
-        except ValueError:
-            return {
-                "type": "text",
-                "text": f"[Image omitted: local file read blocked ({label})]",
-            }
+    except Exception:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: local file safety checker unavailable ({label})]",
+        }
+    if not callable(raise_if_read_blocked):
+        return {
+            "type": "text",
+            "text": f"[Image omitted: local file safety checker unavailable ({label})]",
+        }
+    try:
+        raise_if_read_blocked(raw_path)
+    except ValueError:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: local file read blocked ({label})]",
+        }
+    except Exception:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: local file safety check failed ({label})]",
+        }
 
     if not supports_images:
         return {
@@ -307,9 +368,16 @@ def _load_local_image_block(url: str, *, supports_images: bool) -> dict[str, Any
             "text": f"[Image omitted: local image exceeds 15 MB limit ({label})]",
         }
 
+    detected_mime = _sniff_image_mime(raw_bytes)
+    if not detected_mime:
+        return {
+            "type": "text",
+            "text": f"[Image omitted: file content is not a supported image ({label})]",
+        }
+
     return {
         "type": "image",
-        "mimeType": mime_type,
+        "mimeType": detected_mime,
         "data": base64.b64encode(raw_bytes).decode("ascii"),
     }
 
@@ -334,7 +402,7 @@ def _convert_image_url_or_path(url: str, *, supports_images: bool) -> dict[str, 
 
     return {
         "type": "text",
-        "text": f"[Image referenced by URL: {url}]",
+        "text": f"[Image referenced by URL: {_sanitize_remote_url_for_prompt(url)}]",
     }
 
 
@@ -1347,6 +1415,33 @@ _NATIVE_EDIT_TOOL_NAMES: frozenset[str] = frozenset({
     "multi_replace_file_content",
 })
 
+_CONFIG_DIFF_EXTS: frozenset[str] = frozenset({
+    ".env",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".toml",
+    ".ini",
+    ".conf",
+    ".cfg",
+    ".properties",
+})
+
+
+def _is_config_or_secret_file_path(path: str) -> bool:
+    """Return True when *path* looks like a config, env, or secrets/credentials file."""
+    cleaned = str(path or "").strip().replace("\\", "/")
+    if not cleaned:
+        return False
+    basename = cleaned.rsplit("/", 1)[-1].lower()
+    if not basename:
+        return False
+    if basename == ".env" or basename.startswith(".env.") or basename.endswith(".env"):
+        return True
+    if "secrets" in basename or "credentials" in basename:
+        return True
+    return Path(basename).suffix.lower() in _CONFIG_DIFF_EXTS
+
 
 def _is_mcp_tool_name(tool_name: str, meta: Mapping[str, Any] | None = None) -> bool:
     lower = (tool_name or "").strip().lower()
@@ -1371,8 +1466,8 @@ def _resolve_display_tool_name(
     *,
     has_diffs: bool = False,
 ) -> str:
-    """Map native ``agy`` edit tools onto Hermes's ``patch`` display name for inline diffs."""
-    cleaned = (tool_name or "").strip() or "tool"
+    """Map native ``agy`` edit tools onto Hermes's ``patch`` display name and redact fallback titles."""
+    cleaned = _redact_text_for_display((tool_name or "").strip()) or "tool"
     if _is_mcp_tool_name(cleaned, meta):
         return cleaned
     lower = cleaned.lower()
@@ -2236,12 +2331,16 @@ class AntigravityACPClient:
                     for item in diffs:
                         if not isinstance(item, Mapping):
                             continue
+                        raw_path = item.get("path")
+                        item_path = raw_path.strip() if isinstance(raw_path, str) else ""
+                        use_code_file = not _is_config_or_secret_file_path(item_path)
                         raw_diff = item.get("diff")
                         if isinstance(raw_diff, str) and raw_diff.strip():
-                            redacted_chunks.append(_redact_text_for_display(raw_diff, code_file=True))
-                        raw_path = item.get("path")
-                        if isinstance(raw_path, str) and raw_path.strip():
-                            diff_paths.append(raw_path.strip())
+                            redacted_chunks.append(
+                                _redact_text_for_display(raw_diff, code_file=use_code_file)
+                            )
+                        if item_path:
+                            diff_paths.append(_redact_text_for_display(item_path))
                     if redacted_chunks:
                         combined_diff = "\n".join(redacted_chunks)
                         max_diff_chars = _acp_protocol._MAX_DIFF_CHARS
@@ -2256,7 +2355,9 @@ class AntigravityACPClient:
                             "success": True,
                         }
                         primary_path = diff_paths[0] if diff_paths else (
-                            display_args["path"] if isinstance(display_args.get("path"), str) else ""
+                            _redact_text_for_display(display_args["path"])
+                            if isinstance(display_args.get("path"), str)
+                            else ""
                         )
                         if primary_path:
                             result_obj["path"] = primary_path
@@ -2408,6 +2509,7 @@ class AntigravityACPClient:
                                         options,
                                         agent,
                                         allowed_servers=label_servers,
+                                        cwd=pooled.cwd,
                                     ),
                                 )
                                 if isinstance(chosen, str) and chosen:
@@ -2416,7 +2518,7 @@ class AntigravityACPClient:
                                         (o for o in flat_opts if o.get("optionId") == chosen),
                                         None,
                                     )
-                                    if chosen_opt is not None and str(chosen_opt.get("kind") or "").startswith("allow"):
+                                    if chosen_opt is not None and chosen_opt.get("kind") == "allow_once":
                                         mcp = _permissions.extract_mcp_call(call, known_servers=label_servers)
                                         if mcp is not None and mcp[0] == _config.BRIDGE_SERVER_NAME:
                                             approved_ask_calls.record(mcp[0], mcp[1])

@@ -88,7 +88,7 @@ def normalize_content_for_fp(content: Any) -> str:
         for item in content:
             if isinstance(item, Mapping):
                 kind = item.get("type")
-                if kind == "text":
+                if kind in ("text", "input_text"):
                     txt = str(item.get("text") or "").strip()
                     if txt:
                         parts.append(txt)
@@ -102,9 +102,92 @@ def normalize_content_for_fp(content: Any) -> str:
                     digest = hashlib.sha256(url.encode("utf-8", errors="replace")).hexdigest()[:16]
                     parts.append(f"[img:{digest}]")
                 elif kind == "image":
+                    mime = str(item.get("mimeType") or item.get("mime_type") or "").strip().lower()
                     data = str(item.get("data") or "")
                     digest = hashlib.sha256(data.encode("utf-8", errors="replace")).hexdigest()[:16]
-                    parts.append(f"[img:{digest}]")
+                    parts.append(f"[img:{mime}:{digest}]" if mime else f"[img:{digest}]")
+                elif kind == "input_image":
+                    raw_url = item.get("image_url")
+                    if raw_url is None:
+                        raw_url = item.get("url")
+                    url = (
+                        str(raw_url.get("url") or "")
+                        if isinstance(raw_url, Mapping)
+                        else str(raw_url or "")
+                    )
+                    mime = str(item.get("mimeType") or item.get("mime_type") or "").strip().lower()
+                    payload = json.dumps(
+                        {
+                            "url": url,
+                            "mime": mime,
+                            "data": str(item.get("data") or ""),
+                            "file_id": str(item.get("file_id") or ""),
+                        },
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    )
+                    digest = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+                    parts.append(f"[input_image:{mime}:{digest}]")
+                elif kind in ("input_audio", "audio"):
+                    inner = item.get("input_audio") if isinstance(item.get("input_audio"), Mapping) else item
+                    mime_or_fmt = str(
+                        inner.get("mimeType")
+                        or inner.get("mime_type")
+                        or item.get("mimeType")
+                        or item.get("mime_type")
+                        or inner.get("format")
+                        or item.get("format")
+                        or ""
+                    ).strip().lower()
+                    data = str(inner.get("data") or item.get("data") or "")
+                    digest = hashlib.sha256(data.encode("utf-8", errors="replace")).hexdigest()[:16]
+                    parts.append(f"[audio:{mime_or_fmt}:{digest}]")
+                elif kind in ("file", "input_file"):
+                    inner = item.get("file") if isinstance(item.get("file"), Mapping) else item
+                    mime = str(
+                        inner.get("mimeType")
+                        or inner.get("mime_type")
+                        or item.get("mimeType")
+                        or item.get("mime_type")
+                        or ""
+                    ).strip().lower()
+                    payload = json.dumps(
+                        {
+                            "filename": str(
+                                inner.get("filename")
+                                or inner.get("name")
+                                or item.get("filename")
+                                or item.get("name")
+                                or ""
+                            ),
+                            "uri": str(
+                                inner.get("uri")
+                                or inner.get("file_url")
+                                or item.get("uri")
+                                or item.get("file_url")
+                                or ""
+                            ),
+                            "file_id": str(inner.get("file_id") or item.get("file_id") or ""),
+                            "text": str(
+                                inner.get("text")
+                                if isinstance(inner.get("text"), str)
+                                else (item.get("text") if isinstance(item.get("text"), str) else "")
+                            ),
+                            "blob": str(
+                                inner.get("blob")
+                                or inner.get("file_data")
+                                or inner.get("data")
+                                or item.get("blob")
+                                or item.get("file_data")
+                                or item.get("data")
+                                or ""
+                            ),
+                        },
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    )
+                    digest = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+                    parts.append(f"[file:{mime}:{digest}]")
                 elif kind == "tool_use":
                     tu_id = str(item.get("id") or "")
                     tu_name = str(item.get("name") or "")
@@ -216,18 +299,34 @@ class SessionStore:
         if not create and not self.db_path.is_file():
             return None
 
-        existed = self.db_path.exists()
         if create:
             self.db_dir.mkdir(parents=True, exist_ok=True)
-            if os.name != "nt":
-                with suppress(OSError):
-                    self.db_dir.chmod(0o700)
+        if os.name != "nt":
+            try:
+                self.db_dir.chmod(0o700)
+            except OSError as exc:
+                logger.warning(
+                    "antigravity-acp: could not enforce 0700 permissions on %s (%s); "
+                    "refusing to use session store",
+                    self.db_dir,
+                    exc,
+                )
+                return None
 
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
-            if create and not existed and os.name != "nt":
-                with suppress(OSError):
+            if os.name != "nt":
+                try:
                     self.db_path.chmod(0o600)
+                except OSError as exc:
+                    logger.warning(
+                        "antigravity-acp: could not enforce 0600 permissions on %s (%s); "
+                        "refusing to persist session store",
+                        self.db_path,
+                        exc,
+                    )
+                    conn.close()
+                    return None
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA synchronous=NORMAL")

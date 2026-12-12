@@ -267,9 +267,28 @@ class TestAuxCallsPoolLimitsProfileIsolationAndReaper:
         isolated_hermes_env: dict[str, Path],
     ) -> None:
         fake = make_fake_agy(name="agy-aux")
+        hermes_home = isolated_hermes_env["hermes_home"]
         pool = pool_mod.ACPSessionPool()
         try:
             client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            # Default allow_aux_calls is False (opt-in) -> raises AntigravityAuxDisabled
+            with pytest.raises(acp_client_mod.AntigravityAuxDisabled):
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen",
+                    messages=[{"role": "user", "content": "Default aux blocked"}],
+                    stream=False,
+                    _acp_is_aux=True,
+                )
+
+            # Opt in via config.yaml -> runs ephemeral no-MCP turn
+            (hermes_home / "config.yaml").write_text(
+                "plugins:\n"
+                "  entries:\n"
+                "    antigravity-acp:\n"
+                "      settings:\n"
+                "        allow_aux_calls: true\n",
+                encoding="utf-8",
+            )
             resp = client.chat.completions.create(
                 model="gemini-4-hydrogen",
                 messages=[{"role": "user", "content": "Generate a 3-word title"}],
@@ -283,8 +302,7 @@ class TestAuxCallsPoolLimitsProfileIsolationAndReaper:
             assert len(session_news) == 1
             assert session_news[0]["params"]["mcpServers"] == []
 
-            # Now disable aux calls in config.yaml and confirm AntigravityAuxDisabled is raised
-            hermes_home = isolated_hermes_env["hermes_home"]
+            # Explicitly disabling aux calls in config.yaml refuses again
             (hermes_home / "config.yaml").write_text(
                 "plugins:\n"
                 "  entries:\n"
@@ -1167,20 +1185,38 @@ class TestAuditHardeningRegressions:
         isolated_hermes_env: dict[str, Path],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        import hermes_bridge_tools
+
         hermes_home = isolated_hermes_env["hermes_home"]
-        monkeypatch.setenv("TEST_ACP_MCP_SECRET", "expanded-val-77")
+        monkeypatch.setenv("TEST_ACP_MCP_WORKSPACE", "/srv/mcp-workspace-77")
         (hermes_home / "config.yaml").write_text(
             "mcp_servers:\n"
             "  local_demo:\n"
             "    command: echo\n"
             "    env:\n"
-            "      API_TOKEN: ${TEST_ACP_MCP_SECRET}\n",
+            "      MCP_WORKSPACE: ${TEST_ACP_MCP_WORKSPACE}\n"
+            "  authed_http:\n"
+            "    url: https://mcp.example.com/rpc\n"
+            "    headers:\n"
+            "      Authorization: Bearer super-secret-token\n"
+            "  provider_env_stdio:\n"
+            "    command: echo\n"
+            "    env:\n"
+            "      OPENAI_API_KEY: sk-test-1234567890\n",
             encoding="utf-8",
         )
 
         # Passing active hermes_home explicitly (just like client.py does) MUST still use load_config_readonly()
         active_cfg = pool_mod._load_hermes_config(hermes_home)
-        assert active_cfg["mcp_servers"]["local_demo"]["env"]["API_TOKEN"] == "expanded-val-77"
+        assert active_cfg["mcp_servers"]["local_demo"]["env"]["MCP_WORKSPACE"] == "/srv/mcp-workspace-77"
+
+        # Non-secret env passes build_extra_mcp_servers; Authorization header and OPENAI_API_KEY env are refused!
+        built = hermes_bridge_tools.build_extra_mcp_servers(
+            active_cfg,
+            ["local_demo", "authed_http", "provider_env_stdio"],
+        )
+        assert [entry["name"] for entry in built] == ["local_demo"]
+        assert built[0]["env"] == [{"name": "MCP_WORKSPACE", "value": "/srv/mcp-workspace-77"}]
 
         # Passing a distinct foreign hermes_home reads that foreign config.yaml directly
         other_home = isolated_hermes_env["tmp_path"] / "other_hermes"
@@ -2287,3 +2323,67 @@ class TestMultimodalAndAttachmentParity:
         fp_on = pool_mod._settings_session_fingerprint(s_on, "/usr/bin/agy", hermes_home, ())
         fp_off = pool_mod._settings_session_fingerprint(s_off, "/usr/bin/agy", hermes_home, ())
         assert fp_on != fp_off
+
+    def test_local_image_loading_hardening_unc_fail_closed_magic_bytes_and_remote_url_sanitization(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import sys
+
+        tmp_path = isolated_hermes_env["tmp_path"]
+
+        # 1. Remote image URL strips userinfo, query string, and fragment
+        remote_block = acp_client_mod._convert_image_url_or_path(
+            "https://alice:topsecret@cdn.example.com:8443/assets/pic.png?token=signed_secret_123&sig=xyz#frag",
+            supports_images=True,
+        )
+        assert remote_block == {
+            "type": "text",
+            "text": "[Image referenced by URL: https://cdn.example.com:8443/assets/pic.png]",
+        }
+
+        # 2. UNC / network paths are rejected BEFORE any filesystem stat/open
+        for unc in (
+            r"\\fileserver\share\secret.png",
+            "//fileserver/share/secret.png",
+            "file://fileserver/share/secret.png",
+            "file:////fileserver/share/secret.png",
+        ):
+            blk = acp_client_mod._convert_image_url_or_path(unc, supports_images=True)
+            assert blk["type"] == "text"
+            assert "Image omitted" in blk["text"]
+
+        # 3. Magic-byte validation: fake .png containing text is rejected; valid JPEG/GIF/WebP accepted
+        fake_png = tmp_path / "spoofed.png"
+        fake_png.write_bytes(b"API_KEY=not-really-an-image\n")
+        spoof_blk = acp_client_mod._load_local_image_block(str(fake_png), supports_images=True)
+        assert spoof_blk["type"] == "text"
+        assert "not a supported image" in spoof_blk["text"]
+
+        valid_jpg = tmp_path / "real.jpg"
+        valid_jpg.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 16)
+        assert acp_client_mod._load_local_image_block(str(valid_jpg), supports_images=True)["mimeType"] == "image/jpeg"
+
+        valid_gif = tmp_path / "real.gif"
+        valid_gif.write_bytes(b"GIF89a" + b"\x00" * 16)
+        assert acp_client_mod._load_local_image_block(str(valid_gif), supports_images=True)["mimeType"] == "image/gif"
+
+        valid_webp = tmp_path / "real.webp"
+        valid_webp.write_bytes(b"RIFF\x10\x00\x00\x00WEBP" + b"\x00" * 16)
+        assert acp_client_mod._load_local_image_block(str(valid_webp), supports_images=True)["mimeType"] == "image/webp"
+
+        # 4. Fails CLOSED if agent.file_safety cannot be imported or raises an unexpected exception
+        real_png = tmp_path / "safe.png"
+        real_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+        monkeypatch.setitem(sys.modules, "agent.file_safety", None)
+        no_guard_blk = acp_client_mod._load_local_image_block(str(real_png), supports_images=True)
+        assert no_guard_blk["type"] == "text"
+        assert "safety checker unavailable" in no_guard_blk["text"]
+
+        broken_guard = SimpleNamespace(raise_if_read_blocked=lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+        monkeypatch.setitem(sys.modules, "agent.file_safety", broken_guard)
+        err_guard_blk = acp_client_mod._load_local_image_block(str(real_png), supports_images=True)
+        assert err_guard_blk["type"] == "text"
+        assert "safety check failed" in err_guard_blk["text"]

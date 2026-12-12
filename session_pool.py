@@ -1058,9 +1058,24 @@ class ACPSessionPool:
         with suppress(Exception):
             await pooled.arefresh_catalog(agent, turn_ctx)
 
+        safe_extra_mcp_entries: list[dict[str, Any]] = []
+        for entry in extra_mcp_entries:
+            if not isinstance(entry, Mapping):
+                continue
+            violation = _bridge_tools.find_extra_mcp_credential_violation(entry)
+            if violation:
+                logger.warning(
+                    "antigravity-acp: refusing to forward credential-bearing extra_mcp_servers "
+                    "entry %r (%s); move it to bridged_mcp_servers instead.",
+                    entry.get("name"),
+                    violation,
+                )
+                continue
+            safe_extra_mcp_entries.append(dict(entry))
+
         mcp_servers = [
             bridge.mcp_server_entry(_config.BRIDGE_SERVER_NAME),
-            *extra_mcp_entries,
+            *safe_extra_mcp_entries,
         ]
         try:
             await acp.open(cwd=cwd)

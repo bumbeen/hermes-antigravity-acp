@@ -52,6 +52,7 @@ class TestManifestV2:
             for key, spec in manifest.config_schema.items()
             if isinstance(spec, dict)
         }
+        assert defaults["allow_aux_calls"] is False
         assert validate_config_schema("antigravity-acp", manifest.config_schema, defaults) == []
 
         errors = validate_config_schema(
@@ -83,7 +84,7 @@ class TestPluginSettings:
             "discord_admin",
         )
         assert default_from_none.max_concurrent_sessions == 4
-        assert default_from_none.allow_aux_calls is True
+        assert default_from_none.allow_aux_calls is False
         assert default_from_none.persist_sessions is True
         assert default_from_none.share_hermes_attachment_dirs is True
 
@@ -137,7 +138,7 @@ class TestPluginSettings:
                 42,
             ],
             "ask_tools": ["browser_vault", "custom_ask"],
-            "allow_aux_calls": False,
+            "allow_aux_calls": True,
             "persist_sessions": False,
             "share_hermes_attachment_dirs": False,
         })
@@ -158,7 +159,7 @@ class TestPluginSettings:
             "local-srv",
         )
         assert parsed.ask_tools == ("browser_vault", "custom_ask")
-        assert parsed.allow_aux_calls is False
+        assert parsed.allow_aux_calls is True
         assert parsed.persist_sessions is False
         assert parsed.share_hermes_attachment_dirs is False
 

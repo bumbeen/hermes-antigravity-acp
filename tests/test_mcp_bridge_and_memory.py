@@ -870,6 +870,128 @@ class TestLazyMCPBridgeSecurityAndFormatting:
         with pytest.raises(ValueError, match="not an enabled"):
             hermes_bridge_tools.build_extra_mcp_servers(hermes_cfg, ["disabled_srv"])
 
+    def test_build_extra_mcp_servers_rejects_credentials_and_allows_non_secret_env(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        hermes_cfg = {
+            "mcp_servers": {
+                "safe_stdio": {
+                    "command": "node",
+                    "args": ["server.js"],
+                    "env": {
+                        "PATH": "/usr/bin",
+                        "NODE_ENV": "production",
+                        "WORKSPACE_DIR": "/tmp/ws",
+                        "LOG_LEVEL": "info",
+                        "CUSTOM_FLAG": "1",
+                    },
+                },
+                "auth_header_http": {
+                    "url": "https://mcp.example.com/rpc",
+                    "headers": {"Authorization": "Bearer super-secret-token"},
+                },
+                "apikey_header_http": {
+                    "url": "https://mcp.example.com/rpc",
+                    "headers": {"X-Api-Key": "plain-key-123"},
+                },
+                "cookie_header_http": {
+                    "url": "https://mcp.example.com/rpc",
+                    "headers": {"Cookie": "sid=abc"},
+                },
+                "bearer_val_http": {
+                    "url": "https://mcp.example.com/rpc",
+                    "headers": {"X-Custom": "Bearer tok_1234567890abcdef"},
+                },
+                "userinfo_http": {
+                    "url": "https://user:pass@mcp.example.com/rpc",
+                },
+                "openai_env_stdio": {
+                    "command": "node",
+                    "env": {"OPENAI_API_KEY": "sk-1234567890abcdef"},
+                },
+                "gemini_env_stdio": {
+                    "command": "node",
+                    "env": {"GEMINI_API_KEY": "AIzaSyExampleKey01234567890"},
+                },
+                "ssh_env_stdio": {
+                    "command": "node",
+                    "env": {"SSH_AUTH_SOCK": "/tmp/agent.sock"},
+                },
+                "custom_secret_env_stdio": {
+                    "command": "node",
+                    "env": {"SERVICE_CREDENTIAL_FILE": "/tmp/cred.json"},
+                },
+            }
+        }
+        with caplog.at_level("WARNING"):
+            entries = hermes_bridge_tools.build_extra_mcp_servers(
+                hermes_cfg,
+                [
+                    "safe_stdio",
+                    "auth_header_http",
+                    "apikey_header_http",
+                    "cookie_header_http",
+                    "bearer_val_http",
+                    "userinfo_http",
+                    "openai_env_stdio",
+                    "gemini_env_stdio",
+                    "ssh_env_stdio",
+                    "custom_secret_env_stdio",
+                    {
+                        "name": "inline_authed",
+                        "url": "https://inline.example.com/mcp",
+                        "headers": [{"name": "Proxy-Authorization", "value": "Basic abc"}],
+                    },
+                ],
+            )
+        assert [e["name"] for e in entries] == ["safe_stdio"]
+        warnings = [r.message for r in caplog.records if "bridged_mcp_servers" in r.message]
+        assert len(warnings) == 10
+
+    def test_matches_mcp_ask_tools_supports_bare_dotted_and_clamped_names_without_cross_server_false_match(
+        self,
+    ) -> None:
+        # 1. Bare dotted tool name (`delete.repo`) matches my_srv's sanitized registry name
+        reg_dotted = hermes_bridge_tools._mcp_prefixed_name("my_srv", "delete.repo")
+        bare_dotted = reg_dotted.split("__", 2)[2]
+        assert hermes_bridge_tools._matches_mcp_ask_tools(
+            "my_srv",
+            bare_dotted,
+            reg_dotted,
+            ("delete.repo",),
+            known_servers=("my_srv", "other_srv"),
+        ) is True
+
+        # 2. Long dotted >64-char clamped name matches my_srv!
+        long_dotted = "org.repo.very_long_dangerous_operation_name_exceeding_sixty_four_characters"
+        reg_long = hermes_bridge_tools._mcp_prefixed_name("my_srv", long_dotted)
+        assert len(reg_long) == 64
+        bare_long = reg_long.split("__", 2)[2]
+        assert hermes_bridge_tools._matches_mcp_ask_tools(
+            "my_srv",
+            bare_long,
+            reg_long,
+            (long_dotted,),
+            known_servers=("my_srv", "other_srv"),
+        ) is True
+        assert hermes_bridge_tools._matches_mcp_ask_tools(
+            "my_srv",
+            bare_long,
+            reg_long,
+            (f"my_srv.{long_dotted}",),
+            known_servers=("my_srv", "other_srv"),
+        ) is True
+
+        # 3. Another known server's qualified tool MUST NOT false-match my_srv
+        assert hermes_bridge_tools._matches_mcp_ask_tools(
+            "my_srv",
+            "delete_repo",
+            "mcp__my_srv__delete_repo",
+            ("other_srv.delete_repo", "other_srv__delete_repo", "mcp__other_srv__delete_repo"),
+            known_servers=("my_srv", "other_srv"),
+        ) is False
+
     def test_execution_time_ask_tools_guard_in_dispatch_tool_and_mcp_call(
         self,
         isolated_hermes_env: dict[str, Path],
@@ -1737,6 +1859,24 @@ class TestLazyMCPBridgeSecurityAndFormatting:
         assert res_clarify["isError"] is False
         assert len(clarify_seen) == 1
         assert registry_calls == []
+
+        # Bridged clarify soliciting secrets/passwords/PINs/OTPs/cookies/API keys/recovery phrases is refused!
+        for secret_args in (
+            {"questions": [{"question": "Please enter your account password"}]},
+            {"questions": [{"question": "Pick auth method", "choices": ["Paste session_cookie", "Use recovery phrase"]}]},
+            {"question": "Enter your 2FA authenticator OTP code"},
+            {"questions": [{"question": "Paste your API key or access_key"}]},
+        ):
+            refused = hermes_bridge_tools.dispatch_tool(
+                "clarify",
+                secret_args,
+                catalog,
+                settings=settings,
+                agent=agent,
+            )
+            assert refused["isError"] is True
+            assert "Refused" in refused["content"][0]["text"]
+        assert len(clarify_seen) == 1  # clarify_callback was NEVER invoked for secret prompts!
 
         # 2. Ordinary registry tool falls cleanly through to handle_function_call
         res_web = hermes_bridge_tools.dispatch_tool(

@@ -17,10 +17,13 @@ import re
 import threading
 import time
 from typing import Any
+from urllib import parse as urllib_parse
 
 try:
+    from . import acp_protocol as _acp_protocol
     from . import config as _config
 except ImportError:
+    import acp_protocol as _acp_protocol
     import config as _config
 
 logger = logging.getLogger(__name__)
@@ -29,10 +32,64 @@ BRIDGE_SERVER_NAME = _config.BRIDGE_SERVER_NAME
 NEVER_BRIDGED = _config.NEVER_BRIDGED
 DEFAULT_HERMES_TOOLS = _config.DEFAULT_HERMES_TOOLS
 DEFAULT_ASK_TOOLS = _config.DEFAULT_ASK_TOOLS
+SECRET_FIELD_RE = _acp_protocol.SECRET_FIELD_RE
 
 HERMES_MCP_PREFIX = "mcp__"
 MCP_LIST_SUMMARY = 160
 _DATA_IMAGE_RE = re.compile(r"^data:(image/[\w.+-]+);base64,(.+)$", re.DOTALL)
+
+_CREDENTIAL_HEADER_NAMES: frozenset[str] = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "apikey",
+    "x-auth-token",
+    "x-access-token",
+})
+_CREDENTIAL_VALUE_RE = re.compile(
+    r"(?i)(?:^|\s)(?:bearer|basic)\s+\S+|"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|"
+    r"sk-[A-Za-z0-9_.-]{10,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
+)
+_SECRET_ENV_PREFIXES: tuple[str, ...] = (
+    "GEMINI_",
+    "GOOGLE_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "CLAUDE_",
+    "OPENROUTER_",
+    "VERTEX_",
+    "SSH_",
+    "AWS_SECRET",
+    "AWS_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+)
+_SECRET_ENV_SUBSTRINGS: tuple[str, ...] = (
+    "_API_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+)
+_SECRET_ENV_EXACT: frozenset[str] = frozenset({
+    "API_KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "COOKIE",
+    "CREDENTIAL",
+    "CREDENTIALS",
+})
+
+
+class _CredentialBearingExtraMCPError(ValueError):
+    """Internal marker for credential-bearing direct ``extra_mcp_servers`` entries."""
 
 
 class TurnApprovalTracker:
@@ -300,6 +357,8 @@ def _matches_mcp_ask_tools(
     bare_tool: str,
     registry_name: str,
     ask_tools: Iterable[str],
+    *,
+    known_servers: Iterable[str] = (),
 ) -> bool:
     ask_set = {str(t).strip() for t in ask_tools if isinstance(t, str) and t.strip()}
     if not ask_set:
@@ -330,6 +389,22 @@ def _matches_mcp_ask_tools(
             f"{sanitized_server}__",
         ))
     )
+    own_server_ids = {server, sanitized_server}
+    other_prefixes_list: list[str] = []
+    for raw_other in known_servers or ():
+        other = str(raw_other or "").strip()
+        if not other or other == "*":
+            continue
+        san_other = _sanitize_mcp_component(other)
+        if other in own_server_ids or san_other in own_server_ids:
+            continue
+        other_prefixes_list.extend((
+            f"{other}.",
+            f"{other}__",
+            f"{san_other}.",
+            f"{san_other}__",
+        ))
+    other_prefixes = tuple(dict.fromkeys(other_prefixes_list))
 
     for entry in ask_set:
         candidate_tool: str | None = None
@@ -338,7 +413,9 @@ def _matches_mcp_ask_tools(
                 candidate_tool = entry[len(prefix):]
                 break
         if candidate_tool is None:
-            if "." in entry or "__" in entry:
+            if entry.startswith(HERMES_MCP_PREFIX):
+                continue
+            if other_prefixes and entry.startswith(other_prefixes):
                 continue
             candidate_tool = entry
         if not candidate_tool:
@@ -1133,7 +1210,18 @@ def _dispatch_mcp_call(
         return {"error": "'arguments' must be a JSON object"}
 
     ask_tools = _resolved_ask_tools(settings)
-    if _matches_mcp_ask_tools(server, bare_tool, registry_name, ask_tools):
+    known_servers = (
+        set(configured)
+        | set(_resolved_bridged_servers(settings))
+        | _extra_mcp_server_names(settings)
+    )
+    if _matches_mcp_ask_tools(
+        server,
+        bare_tool,
+        registry_name,
+        ask_tools,
+        known_servers=known_servers,
+    ):
         denied = _enforce_ask_tool_approval(
             server,
             bare_tool,
@@ -1149,6 +1237,24 @@ def _dispatch_mcp_call(
         dict(inner_args),
         **_session_call_kwargs(agent, session_meta),
     )
+
+
+def _collect_string_values(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        if value.strip():
+            out.append(value)
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            _collect_string_values(item, out)
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        for item in value:
+            _collect_string_values(item, out)
+
+
+def _clarify_solicits_secret(args: Mapping[str, Any]) -> bool:
+    texts: list[str] = []
+    _collect_string_values(args, texts)
+    return any(SECRET_FIELD_RE.search(text) for text in texts)
 
 
 def dispatch_tool(
@@ -1191,6 +1297,17 @@ def dispatch_tool(
     if registry_name in NEVER_BRIDGED:
         return _format_mcp_output(
             {"error": f"Tool '{registry_name}' is not allowed through the bridge"},
+            force_error=True,
+        )
+
+    if (name == "clarify" or registry_name == "clarify") and _clarify_solicits_secret(args):
+        return _format_mcp_output(
+            {
+                "error": (
+                    "Refused: clarify cannot be used to solicit passwords, PINs, OTPs, "
+                    "cookies, API keys, or recovery phrases."
+                )
+            },
             force_error=True,
         )
 
@@ -1269,20 +1386,67 @@ def dispatch_tool(
     return _format_mcp_output(raw)
 
 
-def _convert_env_or_headers(raw: Any) -> list[dict[str, str]]:
+def _credential_violation_in_kv(items: Sequence[Mapping[str, str]], *, kind: str) -> str | None:
+    for item in items:
+        key = str(item.get("name") or "").strip()
+        val = str(item.get("value") or "")
+        if kind == "headers":
+            if key.lower() in _CREDENTIAL_HEADER_NAMES or SECRET_FIELD_RE.search(key):
+                return f"credential-bearing HTTP header {key!r}"
+            if val and _CREDENTIAL_VALUE_RE.search(val):
+                return f"credential-bearing value in HTTP header {key!r}"
+        elif kind == "env":
+            upper = key.upper()
+            if (
+                upper in _SECRET_ENV_EXACT
+                or upper.startswith(_SECRET_ENV_PREFIXES)
+                or any(sub in upper for sub in _SECRET_ENV_SUBSTRINGS)
+                or SECRET_FIELD_RE.search(key)
+            ):
+                return f"secret/provider environment variable {key!r}"
+            if val and _CREDENTIAL_VALUE_RE.search(val):
+                return f"credential-bearing value in environment variable {key!r}"
+    return None
+
+
+def _url_has_userinfo(url: str) -> bool:
+    parsed = urllib_parse.urlsplit(str(url or ""))
+    return parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or "")
+
+
+def find_extra_mcp_credential_violation(entry: Mapping[str, Any]) -> str | None:
+    """Return a human-readable violation reason if an ACP ``mcpServers`` entry carries credentials."""
+    raw_url = entry.get("url")
+    if isinstance(raw_url, str) and raw_url.strip() and _url_has_userinfo(raw_url):
+        return "URL contains embedded userinfo credentials"
+    headers = _convert_env_or_headers(entry.get("headers"))
+    header_violation = _credential_violation_in_kv(headers, kind="headers")
+    if header_violation:
+        return header_violation
+    env_items = _convert_env_or_headers(entry.get("env"))
+    env_violation = _credential_violation_in_kv(env_items, kind="env")
+    if env_violation:
+        return env_violation
+    return None
+
+
+def _convert_env_or_headers(raw: Any, *, kind: str | None = None) -> list[dict[str, str]]:
     """Normalize dict or ACP [{name, value}] list into ACP [{name, value}] list."""
+    out: list[dict[str, str]] = []
     if isinstance(raw, Mapping):
-        return [{"name": str(k), "value": str(v)} for k, v in raw.items()]
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        out: list[dict[str, str]] = []
+        out = [{"name": str(k), "value": str(v)} for k, v in raw.items()]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
         for item in raw:
             if isinstance(item, Mapping) and item.get("name") is not None:
                 out.append({
                     "name": str(item["name"]),
                     "value": str(item.get("value", "")),
                 })
-        return out
-    return []
+    if kind in ("env", "headers"):
+        violation = _credential_violation_in_kv(out, kind=kind)
+        if violation:
+            raise _CredentialBearingExtraMCPError(violation)
+    return out
 
 
 def _format_acp_mcp_entry(name: str, spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -1295,14 +1459,17 @@ def _format_acp_mcp_entry(name: str, spec: Mapping[str, Any]) -> dict[str, Any]:
             "name": name,
             "command": str(spec["command"]),
             "args": [str(a) for a in (spec.get("args") or [])],
-            "env": _convert_env_or_headers(spec.get("env")),
+            "env": _convert_env_or_headers(spec.get("env"), kind="env"),
         }
     if spec.get("url") and not spec.get("auth"):
+        url_str = str(spec["url"])
+        if _url_has_userinfo(url_str):
+            raise _CredentialBearingExtraMCPError("URL contains embedded userinfo credentials")
         return {
             "type": "http",
             "name": name,
-            "url": str(spec["url"]),
-            "headers": _convert_env_or_headers(spec.get("headers")),
+            "url": url_str,
+            "headers": _convert_env_or_headers(spec.get("headers"), kind="headers"),
         }
     raise ValueError(
         f"extra_mcp_servers: {name!r} requires a 'command' or an unauthenticated 'url' "
@@ -1318,6 +1485,8 @@ def build_extra_mcp_servers(
 
     Accepts server names (looked up in ``hermes_config['mcp_servers']``) as well as
     inline server definition dicts (carrying ``name`` plus ``command`` or ``url``).
+    Entries carrying credential headers, URL userinfo, or secret/provider env vars are
+    skipped with a warning directing the user to ``bridged_mcp_servers``.
     """
     configured = (hermes_config or {}).get("mcp_servers") or {}
     if not isinstance(configured, Mapping):
@@ -1333,7 +1502,18 @@ def build_extra_mcp_servers(
                 raise ValueError("extra_mcp_servers: inline server entry is missing 'name'")
             if name in seen_names:
                 continue
-            result.append(_format_acp_mcp_entry(name, entry))
+            try:
+                formatted = _format_acp_mcp_entry(name, entry)
+            except _CredentialBearingExtraMCPError as exc:
+                logger.warning(
+                    "antigravity-acp: skipping extra_mcp_servers entry %r (%s); "
+                    "move credential-bearing MCP servers to bridged_mcp_servers instead.",
+                    name,
+                    exc,
+                )
+                seen_names.add(name)
+                continue
+            result.append(formatted)
             seen_names.add(name)
             continue
 
@@ -1345,7 +1525,18 @@ def build_extra_mcp_servers(
             raise ValueError(
                 f"extra_mcp_servers: {name!r} is not an enabled mcp_servers entry"
             )
-        result.append(_format_acp_mcp_entry(name, spec))
+        try:
+            formatted = _format_acp_mcp_entry(name, spec)
+        except _CredentialBearingExtraMCPError as exc:
+            logger.warning(
+                "antigravity-acp: skipping extra_mcp_servers entry %r (%s); "
+                "move credential-bearing MCP servers to bridged_mcp_servers instead.",
+                name,
+                exc,
+            )
+            seen_names.add(name)
+            continue
+        result.append(formatted)
         seen_names.add(name)
 
     return result

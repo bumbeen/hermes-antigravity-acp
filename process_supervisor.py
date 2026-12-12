@@ -194,23 +194,91 @@ def _has_flag(args: Sequence[str], flag: str) -> bool:
     return any(a == flag or a.startswith(prefix) for a in args)
 
 
+_WINDOWS_CMD_META_CHARS: frozenset[str] = frozenset('&|^<>%()!";,= \t')
+
+
 def _is_windows() -> bool:
     return os.name == "nt"
 
 
-def prepare_subprocess_argv(
+def is_windows_cmd_shim(binary: str, *, platform_name: str | None = None) -> bool:
+    """Return True when *binary* is a Windows ``.cmd``/``.bat`` shim requiring ``cmd.exe``."""
+    is_win = _is_windows() if platform_name is None else (platform_name == "nt")
+    return is_win and str(binary).lower().endswith((".cmd", ".bat"))
+
+
+def _quote_windows_cmd_arg(arg: str, *, always_quote: bool = False) -> str:
+    """Quote one argument safely for execution inside ``cmd.exe /d /s /c "..."``."""
+    text = str(arg)
+    if any(ch in text for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Windows command argument cannot contain NUL or newline characters")
+    needs_quote = always_quote or not text or any(ch in _WINDOWS_CMD_META_CHARS for ch in text)
+    if not needs_quote:
+        return text
+
+    out: list[str] = ['"']
+    bs_count = 0
+    for ch in text:
+        if ch == "\\":
+            bs_count += 1
+        elif ch == '"':
+            out.append("\\" * (bs_count * 2 + 1))
+            out.append('"')
+            bs_count = 0
+        elif ch == "%":
+            if bs_count:
+                out.append("\\" * (bs_count * 2))
+                bs_count = 0
+            # Close quote, emit caret-escaped %, reopen quote so cmd.exe cannot expand %VAR%.
+            out.append('"^%"')
+        else:
+            if bs_count:
+                out.append("\\" * bs_count)
+                bs_count = 0
+            out.append(ch)
+    if bs_count:
+        out.append("\\" * (bs_count * 2))
+    out.append('"')
+    quoted = "".join(out)
+    if quoted.startswith('""^%'):
+        quoted = quoted[2:]
+    if quoted.endswith('^%""'):
+        quoted = quoted[:-2]
+    return quoted
+
+
+def build_windows_cmd_command_line(
+    binary: str,
+    args: Sequence[str],
+    *,
+    comspec: str | None = None,
+) -> str:
+    """Build an outer-quoted ``cmd.exe /d /s /c "..."`` command string for Windows ``.cmd``/``.bat`` shims."""
+    resolved_comspec = (
+        comspec.strip()
+        if isinstance(comspec, str) and comspec.strip()
+        else (os.environ.get("COMSPEC", "").strip() or "cmd.exe")
+    )
+    resolved_comspec = resolved_comspec.strip('"')
+    if any(ch in resolved_comspec for ch in ("\r", "\n", "\x00")):
+        raise ValueError("COMSPEC cannot contain NUL or newline characters")
+    inner_parts = [_quote_windows_cmd_arg(str(binary), always_quote=True)]
+    inner_parts.extend(_quote_windows_cmd_arg(str(a)) for a in args)
+    inner = " ".join(inner_parts)
+    return f'"{resolved_comspec}" /d /s /c "{inner}"'
+
+
+def prepare_subprocess_command(
     binary: str,
     args: Sequence[str],
     *,
     platform_name: str | None = None,
-) -> list[str]:
-    """Prepare argv for direct subprocess execution, wrapping Windows ``.cmd``/``.bat`` shims."""
-    is_win = _is_windows() if platform_name is None else (platform_name == "nt")
+) -> str | list[str]:
+    """Return an outer-quoted ``cmd.exe`` string for Windows ``.cmd``/``.bat``, else a direct argv list."""
     bin_str = str(binary)
     arg_list = [str(a) for a in args]
-    if is_win and bin_str.lower().endswith((".cmd", ".bat")):
-        comspec = os.environ.get("COMSPEC", "").strip() or "cmd.exe"
-        return [comspec, "/d", "/s", "/c", bin_str, *arg_list]
+    if is_windows_cmd_shim(bin_str, platform_name=platform_name):
+        return build_windows_cmd_command_line(bin_str, arg_list)
     return [bin_str, *arg_list]
 
 
@@ -268,7 +336,7 @@ async def spawn_agy_process(
         "limit": ACP_STREAM_LIMIT,
     }
 
-    if os.name == "nt":
+    if _is_windows():
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
         kwargs["creationflags"] = flags
@@ -278,8 +346,11 @@ async def spawn_agy_process(
         if preexec is not None:
             kwargs["preexec_fn"] = preexec
 
-    exec_argv = prepare_subprocess_argv(str(argv[0]), argv[1:])
-    proc = await asyncio.create_subprocess_exec(*exec_argv, **kwargs)
+    if is_windows_cmd_shim(str(argv[0])):
+        cmdline = build_windows_cmd_command_line(str(argv[0]), argv[1:])
+        proc = await asyncio.create_subprocess_shell(cmdline, **kwargs)
+    else:
+        proc = await asyncio.create_subprocess_exec(*(str(a) for a in argv), **kwargs)
     register_live_pid(proc.pid)
     return proc
 
