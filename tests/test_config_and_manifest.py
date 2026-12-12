@@ -39,13 +39,13 @@ class TestManifestV2:
         assert manifest.name == "antigravity-acp"
         assert manifest.kind == "model-provider"
         assert manifest.manifest_version == SUPPORTED_MANIFEST_VERSION == 2
-        assert manifest.version == "0.3.0"
+        assert manifest.version == "0.3.1"
         assert manifest.requires_hermes == ">=1.0.0"
 
         import mcp_stdio_shim
 
-        assert plugin_config.PLUGIN_VERSION == "0.3.0"
-        assert mcp_stdio_shim.SHIM_VERSION == "0.3.0"
+        assert plugin_config.PLUGIN_VERSION == "0.3.1"
+        assert mcp_stdio_shim.SHIM_VERSION == "0.3.1"
 
         defaults = {
             key: spec.get("default")

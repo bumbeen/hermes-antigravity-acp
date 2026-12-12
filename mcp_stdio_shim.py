@@ -19,7 +19,7 @@ WIRE_LIMIT = 8 * 1024 * 1024  # 8 MiB wire limit
 BRIDGE_TIMEOUT_SECONDS = 900  # Long-running browser / media tools
 DEFAULT_SERVER_NAME = "hermes-antigravity-acp"
 PROTOCOL_VERSION_DEFAULT = "2024-11-05"
-SHIM_VERSION = "0.3.0"
+SHIM_VERSION = "0.3.1"
 
 _NO_PROXY_OPENER = urllib_request.build_opener(urllib_request.ProxyHandler({}))
 

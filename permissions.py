@@ -32,6 +32,10 @@ _RECOMMENDED_SUFFIX = "(Recommended)"
 _MAX_REASON_LEN = 160
 _MAX_COMMAND_PREVIEW_LEN = 96
 _MAX_CWD_PREVIEW_LEN = 64
+# Approval prompts for native ``execute`` calls show the FULL redacted command and cwd. A
+# reason longer than this is refused outright instead of being truncated, so the approver
+# never signs off on a command tail they cannot see.
+_MAX_EXECUTE_APPROVAL_LEN = 4096
 _MAX_CLARIFY_QUESTIONS = 5
 _MAX_CLARIFY_CHOICES = 4
 
@@ -301,7 +305,9 @@ def _sanitize_display_fragment(value: Any) -> str:
     return " ".join(str(text).split())
 
 
-def _extract_command_preview(call_map: Mapping[str, Any]) -> str:
+def _extract_command_candidates(call_map: Mapping[str, Any]) -> list[str]:
+    """Every command string under a known command key in ``rawInput`` / ``args``, in lookup order."""
+    found: list[str] = []
     for container_key in ("rawInput", "args"):
         container = call_map.get(container_key)
         if not isinstance(container, Mapping):
@@ -309,12 +315,17 @@ def _extract_command_preview(call_map: Mapping[str, Any]) -> str:
         for key in _COMMAND_KEYS:
             val = container.get(key)
             if isinstance(val, str) and val.strip():
-                return val.strip()
-            if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                found.append(val.strip())
+            elif isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
                 parts = [str(item).strip() for item in val if str(item).strip()]
                 if parts:
-                    return " ".join(parts)
-    return ""
+                    found.append(" ".join(parts))
+    return found
+
+
+def _extract_command_preview(call_map: Mapping[str, Any]) -> str:
+    candidates = _extract_command_candidates(call_map)
+    return candidates[0] if candidates else ""
 
 
 def _extract_effective_cwd(call_map: Mapping[str, Any], explicit_cwd: Any = None) -> str:
@@ -342,8 +353,14 @@ def sanitize_tool_label(
     allowed_servers: Iterable[str] | None = None,
     *,
     cwd: Any = None,
+    full_execute: bool = False,
 ) -> tuple[str, str, str]:
-    """Return ``(tool_name, rule_key, safe_reason)`` with redacted command/cwd visibility."""
+    """Return ``(tool_name, rule_key, safe_reason)`` with redacted command/cwd visibility.
+
+    By default the reason is a compact label (command, cwd and reason capped). With
+    ``full_execute=True`` a native ``execute`` call keeps its full redacted command, cwd and
+    reason untruncated for the approval prompt; the caller bounds its length.
+    """
     call_map = call if isinstance(call, Mapping) else {}
     mcp = extract_mcp_call(call_map, allowed_servers=allowed_servers)
     is_unknown = False
@@ -387,17 +404,18 @@ def sanitize_tool_label(
     else:
         parts.append(f"Run {tool_name}")
 
+    untruncated = full_execute and mcp is None and raw_kind == "execute"
     if mcp is None:
         raw_cmd = _extract_command_preview(call_map)
         if raw_cmd:
             cmd_preview = _sanitize_display_fragment(raw_cmd)
-            if len(cmd_preview) > _MAX_COMMAND_PREVIEW_LEN:
+            if not untruncated and len(cmd_preview) > _MAX_COMMAND_PREVIEW_LEN:
                 cmd_preview = cmd_preview[: _MAX_COMMAND_PREVIEW_LEN - 1].rstrip() + "…"
             if cmd_preview and cmd_preview not in parts[0]:
                 parts.append(f": {cmd_preview}")
         if effective_cwd and (raw_kind == "execute" or raw_cmd):
             safe_cwd = _sanitize_display_fragment(effective_cwd)
-            if len(safe_cwd) > _MAX_CWD_PREVIEW_LEN:
+            if not untruncated and len(safe_cwd) > _MAX_CWD_PREVIEW_LEN:
                 safe_cwd = "…" + safe_cwd[-(_MAX_CWD_PREVIEW_LEN - 1):]
             if safe_cwd and safe_cwd not in " ".join(parts):
                 parts.append(f"(in {safe_cwd})")
@@ -408,7 +426,7 @@ def sanitize_tool_label(
         parts.append(f"({tool_name})")
 
     safe_reason = " ".join(parts).replace(" : ", ": ").strip() or f"Run {tool_name}"
-    if len(safe_reason) > _MAX_REASON_LEN:
+    if not untruncated and len(safe_reason) > _MAX_REASON_LEN:
         safe_reason = safe_reason[: _MAX_REASON_LEN - 1].rstrip() + "…"
     if is_unknown:
         if raw_kind == "execute":
@@ -439,6 +457,40 @@ def _pick_reject_option(options: list[dict[str, Any]]) -> str | None:
     return None
 
 
+def _command_guards_allow(commands: Sequence[str]) -> bool:
+    """Run Hermes's pre-confirmed command guards (the floor no approval setting can lift) on
+    each command. True only if every verdict is exactly approved; any error fails closed."""
+    try:
+        from approval.gate import check_preconfirmed_command_guards
+
+        for command in commands:
+            verdict = check_preconfirmed_command_guards(command, "local")
+            if not (isinstance(verdict, Mapping) and verdict.get("approved") is True):
+                logger.warning(
+                    "antigravity-acp: Hermes command guard blocked execute request: %s",
+                    (verdict.get("message") if isinstance(verdict, Mapping) else None) or "blocked",
+                )
+                return False
+    except Exception as exc:
+        logger.warning("antigravity-acp: Hermes command guard failed; failing closed: %s", exc)
+        return False
+    return True
+
+
+def _approval_bypass_active_or_unknown() -> bool:
+    """Whether Hermes approvals are bypassed (``/yolo``, ``--yolo``, ``approvals.mode: off``, or
+    an unattended ``hermes -z`` turn, which the approval gate also auto-approves); True if that
+    cannot be determined."""
+    try:
+        from approval.gate import is_approval_bypass_active
+        from gateway.session_finite import unattended_turn
+
+        return bool(is_approval_bypass_active() or unattended_turn())
+    except Exception as exc:
+        logger.warning("antigravity-acp: could not read Hermes approval bypass state: %s", exc)
+        return True
+
+
 def escalate_permission_sync(
     call: Mapping[str, Any],
     options: Sequence[Mapping[str, Any]],
@@ -452,13 +504,47 @@ def escalate_permission_sync(
     Returns the selected ACP ``optionId`` (strictly ``allow_once`` when approved,
     ``reject_once`` when denied, or ``None`` if no matching one-time option is offered).
     Fails closed on any error or unattended denial.
+
+    For ``execute`` calls, Hermes's non-bypassable command floor (hardline blocks, the
+    ``sudo -S`` guard, ``approvals.deny`` rules) runs first on every command string the call
+    carries, so ``/yolo`` and ``approvals.mode: off`` cannot wave a blocked command through.
+    A native ``execute`` call whose command cannot be read is refused while approvals are
+    bypassed (no human would see it), and one whose full redacted command would not fit the
+    approval prompt is refused instead of truncated.
     """
+    call_map = call if isinstance(call, Mapping) else {}
+    flat_options = _flatten_options(options)
+    is_execute = str(call_map.get("kind") or "").strip().lower() == "execute"
+    is_native = extract_mcp_call(call_map, allowed_servers=allowed_servers) is None
+
+    if is_execute:
+        commands = _extract_command_candidates(call_map)
+        if commands:
+            if not _command_guards_allow(commands):
+                return _pick_reject_option(flat_options)
+        elif is_native and _approval_bypass_active_or_unknown():
+            logger.warning(
+                "antigravity-acp: execute request with no readable command while approvals are "
+                "bypassed; refusing"
+            )
+            return _pick_reject_option(flat_options)
+
     tool_name, rule_key, safe_reason = sanitize_tool_label(
-        call,
+        call_map,
         allowed_servers=allowed_servers,
         cwd=cwd,
+        full_execute=True,
     )
-    flat_options = _flatten_options(options)
+    if is_execute and is_native and len(safe_reason) > _MAX_EXECUTE_APPROVAL_LEN:
+        logger.warning(
+            "antigravity-acp: %s execute request is %d chars, over the %d-char approval display "
+            "bound; refusing instead of truncating",
+            tool_name,
+            len(safe_reason),
+            _MAX_EXECUTE_APPROVAL_LEN,
+        )
+        return _pick_reject_option(flat_options)
+
     approval_callback = getattr(agent, "approval_callback", None) if agent is not None else None
 
     try:

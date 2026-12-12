@@ -536,7 +536,9 @@ class TestMemoryAndSessionSearchBridging:
 
         ext_provider.handle_tool_call = _spy_ext_call  # type: ignore[method-assign]
 
-        preview_cb = lambda *a, **kw: {"ok": True}
+        def preview_cb(*_a: Any, **_kw: Any) -> dict[str, bool]:
+            return {"ok": True}
+
         agent = SimpleNamespace(
             _memory_store=store,
             _memory_manager=manager,
