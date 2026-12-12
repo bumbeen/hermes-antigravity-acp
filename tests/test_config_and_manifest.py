@@ -307,7 +307,7 @@ class TestBinaryAndWorkspaceDiscovery:
         if os.name != "nt":
             assert (expected.stat().st_mode & 0o777) == 0o700
 
-    def test_resolve_attachment_dirs_collects_deduplicates_and_excludes_cwd(
+    def test_resolve_attachment_dirs_collects_creates_legacy_and_excludes_cwd(
         self,
         isolated_hermes_env: dict[str, Path],
     ) -> None:
@@ -316,29 +316,80 @@ class TestBinaryAndWorkspaceDiscovery:
         cwd = tmp_path / "workspace"
         cwd.mkdir()
 
-        # None exist yet -> empty tuple
         enabled = plugin_config.PluginSettings(share_hermes_attachment_dirs=True)
-        assert plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd) == ()
+        disabled = plugin_config.PluginSettings(share_hermes_attachment_dirs=False)
 
+        # Disabled setting returns () and creates nothing
+        assert plugin_config.resolve_attachment_dirs(disabled, hermes_home, cwd) == ()
+        assert not (hermes_home / "cache").exists()
+
+        # ensure_exists=False does not create directories on a fresh home
+        assert plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd, ensure_exists=False) == ()
+        assert not (hermes_home / "cache").exists()
+
+        # Default (ensure_exists=True) auto-creates cache/documents, cache/images, cache/audio at 0700
+        fresh_resolved = plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd)
+        docs = hermes_home / "cache" / "documents"
+        images = hermes_home / "cache" / "images"
+        audio = hermes_home / "cache" / "audio"
+        assert fresh_resolved == (
+            str(docs.resolve()),
+            str(images.resolve()),
+            str(audio.resolve()),
+        )
+        for cache_dir in (docs, images, audio):
+            assert cache_dir.is_dir()
+            if os.name != "nt":
+                assert (cache_dir.stat().st_mode & 0o777) == 0o700
+
+        # Existing <hermes_home>/attachments is included first; symlinked dirs deduplicate
         attachments = hermes_home / "attachments"
         attachments.mkdir()
-        docs = hermes_home / "cache" / "documents"
-        docs.mkdir(parents=True)
-        # Symlink `images` -> `attachments` should deduplicate to one real path
-        (hermes_home / "images").symlink_to(attachments)
+        with_attachments = plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd)
+        assert with_attachments == (
+            str(attachments.resolve()),
+            str(docs.resolve()),
+            str(images.resolve()),
+            str(audio.resolve()),
+        )
 
-        resolved = plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd)
-        assert resolved == (str(attachments.resolve()), str(docs.resolve()))
+        # Populated legacy dirs are honored via get_hermes_dir(home=other_home),
+        # while an empty legacy dir stub does NOT shadow cache/<name>
+        legacy_home = tmp_path / "other-hermes-home"
+        legacy_home.mkdir()
+        legacy_docs = legacy_home / "document_cache"
+        legacy_docs.mkdir()
+        (legacy_docs / "paper.pdf").write_bytes(b"%PDF-1.4\n")
+        empty_legacy_images = legacy_home / "image_cache"
+        empty_legacy_images.mkdir()  # Empty stub must NOT shadow cache/images
+        legacy_audio = legacy_home / "audio_cache"
+        legacy_audio.mkdir()
+        (legacy_audio / "clip.ogg").write_bytes(b"OggS")
 
-        # Disabled setting returns ()
-        disabled = plugin_config.PluginSettings(share_hermes_attachment_dirs=False)
-        assert plugin_config.resolve_attachment_dirs(disabled, hermes_home, cwd) == ()
+        legacy_resolved = plugin_config.resolve_attachment_dirs(enabled, legacy_home, cwd)
+        assert legacy_resolved == (
+            str(legacy_docs.resolve()),
+            str((legacy_home / "cache" / "images").resolve()),
+            str(legacy_audio.resolve()),
+        )
 
         # Excludes cwd itself and paths already inside cwd
         assert plugin_config.resolve_attachment_dirs(enabled, hermes_home, attachments) == (
             str(docs.resolve()),
+            str(images.resolve()),
+            str(audio.resolve()),
         )
         assert plugin_config.resolve_attachment_dirs(enabled, hermes_home, hermes_home) == ()
+
+        # Read-only hermes_home fails open without raising OSError
+        if os.name != "nt" and os.geteuid() != 0:
+            ro_home = tmp_path / "readonly-hermes"
+            ro_home.mkdir()
+            ro_home.chmod(0o555)
+            try:
+                assert plugin_config.resolve_attachment_dirs(enabled, ro_home, cwd) == ()
+            finally:
+                ro_home.chmod(0o755)
 
 
 class TestCleanAgyEnvAndArgv:

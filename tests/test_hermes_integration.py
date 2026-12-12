@@ -467,9 +467,19 @@ class TestStockHermesPluginIntegration:
         assert acct_out["logged_in"] is False
         assert acct_out["source"] == "antigravity_cli"
 
-        # Local ~/.gemini/antigravity-cli state produces positive evidence without spawning agy
-        agy_cli_dir = home / ".gemini" / "antigravity-cli"
-        agy_cli_dir.mkdir(parents=True)
+        # Gemini CLI files and empty/log-only antigravity-cli dirs MUST NOT false-positive!
+        gemini_root = home / ".gemini"
+        gemini_root.mkdir(parents=True, exist_ok=True)
+        (gemini_root / "oauth_creds.json").write_text("{}", encoding="utf-8")
+        (gemini_root / "google_accounts.json").write_text("{}", encoding="utf-8")
+        (gemini_root / "settings.json").write_text("{}", encoding="utf-8")
+        agy_cli_dir = gemini_root / "antigravity-cli"
+        (agy_cli_dir / "log").mkdir(parents=True)
+        (agy_cli_dir / "settings.json").write_text("{}", encoding="utf-8")
+        assert profile.external_auth_evidence() == (False, None)
+        assert _resolve_provider_status("antigravity-acp", profile.account_status)["logged_in"] is False
+
+        # Positive Antigravity-specific marker produces evidence without spawning agy
         (agy_cli_dir / "installation_id").write_text("test-install-id\n", encoding="utf-8")
         verified, source = profile.external_auth_evidence()
         assert verified is True
@@ -524,6 +534,34 @@ class TestStockHermesPluginIntegration:
             [str(fake["binary"]), "login", "--no-browser"],
             [str(fake["binary"]), "logout"],
         ]
+
+        # Immediately after logout, BOTH external_auth_evidence() and account_status() MUST report
+        # logged out even though antigravity-cli/installation_id is still on disk!
+        assert profile.external_auth_evidence() == (False, None)
+        assert _resolve_provider_status("antigravity-acp", profile.account_status)["logged_in"] is False
+
+        # setup_status() still probes live after a negative cache entry (so `hermes model` observes
+        # a fresh sign-in right after `agy login` without needing force_refresh=True!)
+        rechecked = profile.setup_status()
+        assert rechecked["logged_in"] is True
+        assert profile.external_auth_evidence() == (True, "antigravity (Antigravity Pro)")
+
+        # A live probe returning logged_in=False caches the short-lived negative entry so
+        # external_auth_evidence() and account_status() immediately agree with `hermes auth status`!
+        fake_logged_out = make_fake_agy(
+            name="agy-logged-out",
+            extra_flags=("--auth-fail-session-new",),
+        )
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake_logged_out["binary"]))
+        out_probe = profile.setup_status(force_refresh=True)
+        assert out_probe["available"] is True
+        assert out_probe["logged_in"] is False
+        assert profile.external_auth_evidence() == (False, None)
+        assert _resolve_provider_status("antigravity-acp", profile.account_status)["logged_in"] is False
+
+        # `refresh` clears the negative cache entry
+        assert dispatch_plugin_auth("refresh", SimpleNamespace(provider="antigravity-acp"), "antigravity-acp") is True
+        assert profile.external_auth_evidence()[0] is True
 
         # Unknown binary fails cleanly in external_auth_evidence and account_status
         monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", "/nonexistent/agy-missing")

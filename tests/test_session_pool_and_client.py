@@ -2154,11 +2154,11 @@ class TestMultimodalAndAttachmentParity:
 
         hermes_home = isolated_hermes_env["hermes_home"]
         attachments_dir = hermes_home / "attachments"
-        images_dir = hermes_home / "images"
-        docs_dir = hermes_home / "cache" / "documents"
         attachments_dir.mkdir(parents=True)
-        images_dir.mkdir(parents=True)
-        docs_dir.mkdir(parents=True)
+        # Do NOT pre-create cache/documents, cache/images, cache/audio — Turn 1 should auto-create them!
+        docs_dir = hermes_home / "cache" / "documents"
+        images_dir = hermes_home / "cache" / "images"
+        audio_dir = hermes_home / "cache" / "audio"
 
         # 1. Full capabilities advertised: additionalDirectories passed on session/new AND session/resume,
         # and audio + embedded file resource forwarded natively on live turns.
@@ -2190,8 +2190,9 @@ class TestMultimodalAndAttachmentParity:
         sess_new = next(m for m in log_full if m.get("method") == "session/new")
         expected_dirs = [
             str(attachments_dir.resolve()),
-            str(images_dir.resolve()),
             str(docs_dir.resolve()),
+            str(images_dir.resolve()),
+            str(audio_dir.resolve()),
         ]
         assert sess_new["params"]["additionalDirectories"] == expected_dirs
 

@@ -136,8 +136,8 @@ plugins:
         # Cross-restart session resume (opaque session IDs under <hermes_home>/cache/)
         persist_sessions: true
 
-        # Share existing Hermes attachment dirs (`attachments`, `images`,
-        # `cache/documents`) via ACP `additionalDirectories` when supported
+        # Share Hermes attachment & media cache dirs (`attachments`, `cache/documents`,
+        # `cache/images`, `cache/audio`) via ACP `additionalDirectories` when supported
         share_hermes_attachment_dirs: true
 ```
 
@@ -149,7 +149,7 @@ plugins:
 - **Images (`image_url`, `input_image`, `image`):** Base64 data URLs and safe local image paths or `file://` URIs (checked against Hermes's file-safety rules, image MIME type, and a 15 MB size limit) are sent as native ACP image blocks whenever the active session advertises image input; remote HTTP/HTTPS URLs and blocked/oversized paths fall back cleanly to safe text references.
 - **Audio (`input_audio`, `audio`):** OpenAI `input_audio` (`wav`, `mp3`, `ogg`, `flac`, `m4a`, etc.) and ACP audio blocks forward natively when `agy` advertises `promptCapabilities.audio`, falling back cleanly to text otherwise.
 - **Files (`file`, `input_file`):** Inline text and base64 files forward as ACP embedded-context `resource` blocks when `agy` advertises `promptCapabilities.embeddedContext`, with safe filename/URI text fallbacks otherwise.
-- **Hermes attachment directories (`share_hermes_attachment_dirs: true`):** Existing `attachments`, `images`, and `cache/documents` directories under `<hermes_home>` are passed via ACP `additionalDirectories` (when supported by `agy`) on both `session/new` and `session/resume` so Antigravity can read attached files directly.
+- **Hermes attachment directories (`share_hermes_attachment_dirs: true`):** Hermes's attachment and media cache directories (`attachments`, `cache/documents`, `cache/images`, `cache/audio` — honoring populated legacy `document_cache`, `image_cache`, `audio_cache` layouts under `<hermes_home>`) are passed via ACP `additionalDirectories` (when supported by `agy`) on both `session/new` and `session/resume` so Antigravity can read attached files directly without restarting the session.
 
 ### Memory Providers
 Built-in Hermes `memory` (both `memory` and `user` targets), `session_search`, and active external **Memory Providers** (e.g., Honcho, Mem0, Hindsight) are discovered dynamically per turn and bridged automatically through the local loopback MCP server. Writes to built-in `memory` mirror to active external memory providers identically to stock Hermes.

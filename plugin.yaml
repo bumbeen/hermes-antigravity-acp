@@ -171,6 +171,7 @@ config_schema:
     default: true
     label: Share Hermes attachment directories
     description: >-
-      When true (default), pass existing Hermes media and document directories (`attachments`,
-      `images`, `cache/documents` under `<hermes_home>`) via ACP `additionalDirectories` when
+      When true (default), share Hermes media and document directories (`attachments`,
+      `cache/documents`, `cache/images`, `cache/audio` — or populated legacy `document_cache`,
+      `image_cache`, `audio_cache` — under `<hermes_home>`) via ACP `additionalDirectories` when
       supported by `agy`, allowing Antigravity to read attached files directly.

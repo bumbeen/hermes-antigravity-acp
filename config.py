@@ -17,10 +17,10 @@ PROVIDER_ID = "antigravity-acp"
 BRIDGE_SERVER_NAME = "hermes-antigravity-acp"
 PLUGIN_VERSION = "0.2.0"
 
-HERMES_ATTACHMENT_SUBDIRS: tuple[str, ...] = (
-    "attachments",
-    "images",
-    "cache/documents",
+HERMES_ATTACHMENT_CACHE_SPECS: tuple[tuple[str, str], ...] = (
+    ("cache/documents", "document_cache"),
+    ("cache/images", "image_cache"),
+    ("cache/audio", "audio_cache"),
 )
 
 NEVER_BRIDGED: frozenset[str] = frozenset({
@@ -443,15 +443,46 @@ def resolve_workspace_dir(
     return default_dir.resolve()
 
 
+def _resolve_hermes_cache_dir(home_path: Path, new_subpath: str, old_name: str) -> Path:
+    """Resolve a Hermes cache directory via ``hermes_constants.get_hermes_dir`` scoped to *home_path*."""
+    try:
+        from hermes_constants import get_hermes_dir
+
+        return Path(get_hermes_dir(new_subpath, old_name, home=home_path))
+    except Exception:
+        old_path = home_path / old_name
+        with suppress(OSError):
+            if old_path.is_dir() and any(old_path.iterdir()):
+                return old_path
+        return home_path / new_subpath
+
+
+def _is_within_or_equal(path: Path, root: Path) -> bool:
+    if path == root:
+        return True
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def resolve_attachment_dirs(
     settings: PluginSettings,
     hermes_home: Path | str,
     cwd: Path | str,
+    *,
+    ensure_exists: bool = True,
 ) -> tuple[str, ...]:
-    """Collect existing Hermes attachment directories to share via ACP ``additionalDirectories``.
+    """Collect Hermes attachment & media cache directories to share via ACP ``additionalDirectories``.
 
-    Checks ``("attachments", "images", "cache/documents")`` under *hermes_home*, resolves
-    real paths, deduplicates, and excludes *cwd* itself or directories already inside *cwd*.
+    Includes ``<hermes_home>/attachments`` (when present) and Hermes's three canonical media
+    cache directories resolved via ``hermes_constants.get_hermes_dir`` scoped to *hermes_home*:
+    ``cache/documents`` (legacy ``document_cache``), ``cache/images`` (legacy ``image_cache``),
+    and ``cache/audio`` (legacy ``audio_cache``). When *ensure_exists* is True, creates missing
+    cache directories at ``0o700`` (ignoring ``OSError`` on read-only homes) so first-turn
+    attachments arriving mid-session work without recreating the ACP session. Always deduplicates
+    real paths and excludes *cwd* itself or directories already inside *cwd*.
     """
     if not settings.share_hermes_attachment_dirs:
         return ()
@@ -462,23 +493,34 @@ def resolve_attachment_dirs(
     except OSError:
         resolved_cwd = Path(cwd).expanduser()
 
+    candidates: list[tuple[Path, bool]] = [(home_path / "attachments", False)]
+    for new_subpath, old_name in HERMES_ATTACHMENT_CACHE_SPECS:
+        candidates.append((_resolve_hermes_cache_dir(home_path, new_subpath, old_name), ensure_exists))
+
     out: list[str] = []
     seen: set[str] = set()
-    for rel in HERMES_ATTACHMENT_SUBDIRS:
-        candidate = home_path / rel
+    for candidate, should_create in candidates:
+        try:
+            lexical = candidate.resolve(strict=False)
+        except OSError:
+            lexical = candidate
+        if _is_within_or_equal(lexical, resolved_cwd):
+            continue
+
+        if should_create and not candidate.exists():
+            with suppress(OSError):
+                candidate.mkdir(parents=True, exist_ok=True)
+                if os.name != "nt":
+                    candidate.chmod(0o700)
+
         try:
             if not candidate.is_dir():
                 continue
             resolved = candidate.resolve()
         except OSError:
             continue
-        if resolved == resolved_cwd:
+        if _is_within_or_equal(resolved, resolved_cwd):
             continue
-        try:
-            resolved.relative_to(resolved_cwd)
-            continue
-        except ValueError:
-            pass
         key = str(resolved)
         if key not in seen:
             seen.add(key)

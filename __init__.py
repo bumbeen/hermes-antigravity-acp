@@ -70,6 +70,7 @@ MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
 }
 
 _PROBE_TTL_SECONDS = 300.0
+_PROBE_NEGATIVE_TTL_SECONDS = 60.0
 _PROBE_LOCK = threading.Lock()
 _PROBE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
@@ -105,7 +106,11 @@ def _probe_metadata_cached(
     if not force_refresh:
         with _PROBE_LOCK:
             cached = _PROBE_CACHE.get(cache_key)
-            if cached is not None and (now - cached[0]) < _PROBE_TTL_SECONDS:
+            if (
+                cached is not None
+                and cached[1].get("logged_in")
+                and (now - cached[0]) < _PROBE_TTL_SECONDS
+            ):
                 return binary, dict(cached[1])
 
     pool = _session_pool.get_session_pool()
@@ -128,13 +133,36 @@ def _probe_metadata_cached(
             "error": str(exc),
         }
 
-    # Only cache authenticated probes so an immediate re-check right after
-    # `agy login` inside `hermes model` observes the new login state.
-    if isinstance(probe, Mapping) and probe.get("logged_in"):
+    # Cache authenticated probes (300s) and short-lived explicit logged-out probes (60s).
+    # Note: _probe_metadata_cached itself only reuses logged_in=True entries so an immediate
+    # re-check right after `agy login` inside `hermes model` observes the new login state,
+    # while subprocess-free readers (external_auth_evidence / account_status) honor the 60s
+    # negative cache instead of falling back to filesystem heuristics.
+    if isinstance(probe, Mapping) and (probe.get("logged_in") or probe.get("available")):
         with _PROBE_LOCK:
             _PROBE_CACHE[cache_key] = (time.monotonic(), dict(probe))
 
     return binary, dict(probe) if isinstance(probe, Mapping) else None
+
+
+def _record_logged_out_probe(binary: str, gemini_dir: str) -> None:
+    """Record a short-lived explicit ``logged_in=False`` entry in the probe cache."""
+    cache_key = (binary, gemini_dir)
+    with _PROBE_LOCK:
+        _PROBE_CACHE[cache_key] = (
+            time.monotonic(),
+            {
+                "available": True,
+                "logged_in": False,
+                "agent_version": "",
+                "tier": None,
+                "models": [],
+                "available_models": [],
+                "config_options": [],
+                "thinking_levels": [],
+                "error": "logged out",
+            },
+        )
 
 
 def clear_probe_cache() -> None:
@@ -233,7 +261,9 @@ def _resolve_gemini_dir(settings: _config.PluginSettings) -> Path:
 def _local_gemini_auth_evidence(settings: _config.PluginSettings) -> tuple[bool, str | None]:
     """Subprocess-free, read-only existence check for local Antigravity CLI state.
 
-    Never reads credential/token contents — only inspects directory/file presence.
+    Never reads credential/token contents and never treats Gemini CLI files
+    (``oauth_creds.json``, ``google_accounts.json``, ``settings.json``) or an
+    empty/log-only directory as Antigravity login evidence.
     """
     gemini_dir = _resolve_gemini_dir(settings)
     agy_cli_dir = gemini_dir / "antigravity-cli"
@@ -241,21 +271,12 @@ def _local_gemini_auth_evidence(settings: _config.PluginSettings) -> tuple[bool,
         if agy_cli_dir.is_dir():
             markers = (
                 "installation_id",
-                "settings.json",
                 "jetski_state.pbtxt",
                 "conversations",
                 "history.jsonl",
             )
-            if any((agy_cli_dir / name).exists() for name in markers) or any(agy_cli_dir.iterdir()):
+            if any((agy_cli_dir / name).exists() for name in markers):
                 return True, f"gemini_dir: {agy_cli_dir}"
-
-    with suppress(OSError):
-        if gemini_dir.is_dir():
-            if any(
-                (gemini_dir / name).is_file()
-                for name in ("oauth_creds.json", "google_accounts.json", "settings.json")
-            ):
-                return True, f"gemini_dir: {gemini_dir}"
 
     return False, None
 
@@ -265,7 +286,10 @@ def _get_cached_probe(binary: str, gemini_dir: str) -> dict[str, Any] | None:
     now = time.monotonic()
     with _PROBE_LOCK:
         cached = _PROBE_CACHE.get(cache_key)
-        if cached is not None and (now - cached[0]) < _PROBE_TTL_SECONDS:
+        if cached is None:
+            return None
+        ttl = _PROBE_TTL_SECONDS if cached[1].get("logged_in") else _PROBE_NEGATIVE_TTL_SECONDS
+        if (now - cached[0]) < ttl:
             return dict(cached[1])
     return None
 
@@ -493,6 +517,7 @@ def antigravity_auth_handler(action: str, args: Any) -> bool:
             raise SystemExit(
                 f"{_config.PROVIDER_ID}: `{binary} logout` exited with status {proc.returncode}."
             )
+        _record_logged_out_probe(binary, settings.gemini_dir)
         print(f"Logged out of {_config.PROVIDER_ID}.")
         return True
 
