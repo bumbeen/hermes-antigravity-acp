@@ -83,6 +83,8 @@ class PluginSettings:
     turn_inactivity_timeout_seconds: int = 1800
     aux_model: str = ""
     allow_aux_calls: bool = True
+    persist_sessions: bool = True
+    sync_yolo_to_auto_mode: bool = True
 
     def resolved_hermes_tools(self) -> tuple[str, ...]:
         """Return effective bridged Hermes tool names with ``NEVER_BRIDGED`` excluded."""
@@ -214,6 +216,8 @@ def parse_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
         ),
         aux_model=_as_str(raw, "aux_model", ""),
         allow_aux_calls=_as_bool(raw, "allow_aux_calls", True),
+        persist_sessions=_as_bool(raw, "persist_sessions", True),
+        sync_yolo_to_auto_mode=_as_bool(raw, "sync_yolo_to_auto_mode", True),
     )
 
 

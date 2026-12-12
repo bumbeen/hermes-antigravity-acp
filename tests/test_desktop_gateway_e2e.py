@@ -919,3 +919,100 @@ class TestLiveAgyRealInferenceE2E:
             time.sleep(0.1)
         still_alive = [pid for pid in all_pids if _pid_is_alive(pid)]
         assert still_alive == [], f"leaked agy subprocess PID(s) after shutdown: {still_alive}"
+
+    def test_live_agy_cross_restart_session_resume_recalls_token(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if not shutil.which("agy"):
+            pytest.skip("`agy` CLI is not installed on PATH")
+
+        monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_USE_ENV_HOME", raising=False)
+
+        import acp_protocol
+        import client as acp_client_mod
+        import session_pool
+
+        work_dir = isolated_hermes_env["tmp_path"] / "live-resume-workspace"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        # Spy on start_session to prove Turn 2 passes resume_session_id and never falls back to session/new.
+        start_calls: list[str | None] = []
+        orig_start = acp_protocol.ACPSession.start_session
+
+        async def _spy_start(self_sess: Any, *args: Any, **kwargs: Any) -> Any:
+            start_calls.append(kwargs.get("resume_session_id"))
+            return await orig_start(self_sess, *args, **kwargs)
+
+        monkeypatch.setattr(acp_protocol.ACPSession, "start_session", _spy_start)
+
+        agent = self._make_bridge_agent("live-e2e-resume")
+        pids_t1: list[int] = []
+        pids_t2: list[int] = []
+
+        # Turn 1: create fresh ACP session, remember token CEDAR-94, then tear down pool completely!
+        try:
+            client1 = acp_client_mod.AntigravityACPClient()
+            stream1 = client1.chat.completions.create(
+                model="gemini-4-hydrogen",
+                messages=[{"role": "user", "content": "Remember the code word CEDAR-94 and reply OK."}],
+                stream=True,
+                _acp_session_id="live-e2e-resume",
+                _acp_cwd=str(work_dir),
+                _acp_reasoning_config={"effort": "low"},
+                _acp_agent=agent,
+            )
+            chunks1 = list(stream1)
+            text1 = "".join((ch.choices[0].delta.content or "") for ch in chunks1 if ch.choices).strip()
+            assert text1, "Turn 1 returned empty text"
+
+            pool1 = session_pool.get_session_pool()
+            pooled1 = list(pool1._sessions.values())
+            assert len(pooled1) == 1
+            acp_sid_t1 = pooled1[0].acp_session_id
+            assert acp_sid_t1
+            pids_t1 = _collect_pool_agy_pids(pool1)
+            assert len(pids_t1) == 1
+        finally:
+            session_pool.shutdown_all_sync()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and any(_pid_is_alive(pid) for pid in pids_t1):
+            time.sleep(0.1)
+        assert [pid for pid in pids_t1 if _pid_is_alive(pid)] == []
+
+        # Turn 2: brand-new client after full pool shutdown MUST resume the exact same agy session and recall CEDAR-94!
+        try:
+            client2 = acp_client_mod.AntigravityACPClient()
+            stream2 = client2.chat.completions.create(
+                model="gemini-4-hydrogen",
+                messages=[
+                    {"role": "user", "content": "Remember the code word CEDAR-94 and reply OK."},
+                    {"role": "assistant", "content": text1},
+                    {"role": "user", "content": "What was the code word? Reply with just the code word."},
+                ],
+                stream=True,
+                _acp_session_id="live-e2e-resume",
+                _acp_cwd=str(work_dir),
+                _acp_reasoning_config={"effort": "low"},
+                _acp_agent=agent,
+            )
+            chunks2 = list(stream2)
+            text2 = "".join((ch.choices[0].delta.content or "") for ch in chunks2 if ch.choices).strip()
+            assert "CEDAR-94" in text2.upper(), f"expected CEDAR-94 recall after resume, got {text2!r}"
+
+            pool2 = session_pool.get_session_pool()
+            pooled2 = list(pool2._sessions.values())
+            assert len(pooled2) == 1
+            assert pooled2[0].acp_session_id == acp_sid_t1
+            assert start_calls == [None, acp_sid_t1]
+            pids_t2 = _collect_pool_agy_pids(pool2)
+            assert len(pids_t2) == 1 and pids_t2[0] != pids_t1[0]
+        finally:
+            session_pool.shutdown_all_sync()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and any(_pid_is_alive(pid) for pid in pids_t2):
+            time.sleep(0.1)
+        assert [pid for pid in pids_t2 if _pid_is_alive(pid)] == []

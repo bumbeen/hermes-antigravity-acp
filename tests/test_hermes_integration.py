@@ -334,6 +334,71 @@ class TestStockHermesPluginIntegration:
         assert "<prior_conversation_context>" not in prompt2_text
         assert len(ext_mem.sync_calls) == 2  # Exactly once per turn, zero double-sync
 
+    def test_real_aiagent_two_turn_cross_restart_resumes_persisted_session(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify predicted next_transcript_fp from Turn 1 matches real AIAgent Turn 2 prior_messages (including prefetch)."""
+        hermes_home = isolated_hermes_env["hermes_home"]
+        fake = make_fake_agy(name="agy-aiagent-resume")
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake["binary"]))
+
+        _install_plugin_symlink(hermes_home)
+
+        ext_mem = _RecordingMemoryProvider()
+        mem_manager = MemoryManager()
+        mem_manager.add_provider(ext_mem)
+
+        agent1 = AIAgent(
+            provider="antigravity-acp",
+            model="gemini-4-neon",
+            session_id="sess-aiagent-restart",
+            quiet_mode=True,
+            skip_memory=True,
+            skip_context_files=True,
+            skip_background_review=True,
+            memory_manager=mem_manager,
+        )
+        res1 = agent1.run_conversation("Remember secret token COMPASS-88")
+        mem_manager.flush_pending()
+        assert "COMPASS-88" in (res1.get("final_response") or "")
+        assert "sid=fake-sess-1" in (res1.get("final_response") or "")
+
+        # Tear down all live pooled sessions (simulates Hermes restart / idle eviction).
+        import sys
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is not None and (mod_name == "session_pool" or mod_name.endswith(".session_pool")):
+                if hasattr(mod, "shutdown_all_sync"):
+                    mod.shutdown_all_sync()
+
+        # Turn 2 on a brand-new AIAgent with Turn 1's conversation_history MUST resume fake-sess-1 via session/resume!
+        agent2 = AIAgent(
+            provider="antigravity-acp",
+            model="gemini-4-neon",
+            session_id="sess-aiagent-restart",
+            quiet_mode=True,
+            skip_memory=True,
+            skip_context_files=True,
+            skip_background_review=True,
+            memory_manager=mem_manager,
+        )
+        res2 = agent2.run_conversation(
+            "What token did I give you?",
+            conversation_history=res1.get("messages"),
+        )
+        mem_manager.flush_pending()
+        final2 = res2.get("final_response") or ""
+        assert "sid=fake-sess-1" in final2
+        assert "<prior_conversation_context>" not in final2
+        assert "COMPASS-88" not in final2  # Only Turn 2 delta was sent!
+
+        log2 = fake["read_log"]()
+        methods2 = [m.get("method") for m in log2 if "method" in m]
+        assert "session/resume" in methods2
+        assert "session/new" not in methods2
+
 
 @pytest.mark.live_agy
 class TestLiveAgyZeroInferenceProbe:

@@ -146,3 +146,19 @@ config_schema:
     description: >-
       Permit Hermes auxiliary tasks (such as session titling or summarization) to run through this
       provider.
+  persist_sessions:
+    type: bool
+    default: true
+    label: Persist ACP sessions across restarts
+    description: >-
+      Persist opaque Antigravity session IDs under `<hermes_home>/cache/antigravity-acp/` so
+      restarting Hermes or reopening a chat resumes the existing Antigravity session and prompt
+      cache.
+  sync_yolo_to_auto_mode:
+    type: bool
+    default: true
+    label: Sync Hermes /yolo to ACP auto mode
+    description: >-
+      When Hermes `/yolo` or `approvals.mode: off` is active (and `default_mode` is not `plan`),
+      temporarily switch the live Antigravity session to `auto` mode without rebuilding the
+      session, switching back when turned off.

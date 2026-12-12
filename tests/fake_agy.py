@@ -86,6 +86,7 @@ class FakeAgyServer:
         self.argv = list(argv)
         self.log_path: str | None = os.environ.get("FAKE_AGY_LOG") or None
         self.auth_fail_session_new = False
+        self.fail_resume = False
         self.no_system_append = False
         self.no_images = False
         self.legacy_models = False
@@ -101,6 +102,8 @@ class FakeAgyServer:
                 self.log_path = arg.split("=", 1)[1]
             elif arg == "--auth-fail-session-new":
                 self.auth_fail_session_new = True
+            elif arg == "--fail-resume":
+                self.fail_resume = True
             elif arg == "--no-system-append":
                 self.no_system_append = True
             elif arg == "--no-images":
@@ -589,7 +592,7 @@ class FakeAgyServer:
         })
         summary_tag = (
             f"ECHO[sid={sid},turn={turn_num},model={sess['current_model']},"
-            f"thinking={sess['current_thinking']},images={len(images)}"
+            f"thinking={sess['current_thinking']},mode={sess['current_mode']},images={len(images)}"
         )
         if images:
             summary_tag += f",mime={images[0]['mimeType']}"
@@ -670,6 +673,12 @@ class FakeAgyServer:
 
         if method == "session/resume":
             sid = str(params.get("sessionId") or f"fake-resumed-{self._session_counter + 1}")
+            if self.fail_resume:
+                await self.send({
+                    "id": rid,
+                    "error": {"code": -32602, "message": f"Session not found: {sid}"},
+                })
+                return
             sess = self._sessions.get(sid)
             if sess is None:
                 sess = self._make_session_state(sid, params)

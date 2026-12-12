@@ -31,12 +31,14 @@ try:
     from . import hermes_bridge_tools as _bridge_tools
     from . import permissions as _permissions
     from . import session_pool as _session_pool
+    from . import session_store as _session_store
 except ImportError:
     import acp_protocol as _acp_protocol
     import config as _config
     import hermes_bridge_tools as _bridge_tools
     import permissions as _permissions
     import session_pool as _session_pool
+    import session_store as _session_store
 
 ACPError = _acp_protocol.ACPError
 ACPSession = _acp_protocol.ACPSession
@@ -477,6 +479,37 @@ def _get_active_agent() -> Any:
         return None
     except Exception:
         return None
+
+
+def _resolve_effective_mode(settings: _config.PluginSettings) -> str:
+    """Resolve the effective ACP permission mode for the current turn.
+
+    - Never overrides explicit read-only ``plan`` mode.
+    - When ``sync_yolo_to_auto_mode`` is enabled and Hermes ``/yolo`` or
+      ``approvals.mode: off`` is active, returns ``"auto"``.
+    - Otherwise returns ``settings.default_mode``.
+    """
+    if settings.default_mode == "plan":
+        return "plan"
+    if settings.sync_yolo_to_auto_mode:
+        yolo_active = False
+        try:
+            from approval import gate as approval_gate
+            yolo_active = bool(approval_gate._yolo_active())
+        except Exception:
+            yolo_active = False
+        if yolo_active:
+            return "auto"
+
+        approval_off = False
+        try:
+            from approval import context as approval_context
+            approval_off = str(approval_context._get_approval_mode() or "").strip().lower() == "off"
+        except Exception:
+            approval_off = False
+        if approval_off:
+            return "auto"
+    return settings.default_mode
 
 
 def _extract_requested_thinking(
@@ -961,6 +994,7 @@ class AntigravityACPClient:
         display_model = effective_model or requested_model or "antigravity-acp"
 
         thinking = _extract_requested_thinking(kwargs, settings.default_thinking)
+        effective_mode = _resolve_effective_mode(settings)
         messages = kwargs.get("messages") or []
         system_prompt, prior_messages, current_msg = _split_messages(messages)
 
@@ -1165,7 +1199,7 @@ class AntigravityACPClient:
                         prior_messages=prior_messages,
                         model=effective_model,
                         thinking=None,  # Clamped below against live configOptions.
-                        mode=settings.default_mode,
+                        mode=effective_mode,
                         extra_args=self._extra_args,
                         agent=agent,
                         hermes_home=hermes_home,
@@ -1252,7 +1286,12 @@ class AntigravityACPClient:
                         prompt_dispatched = False
                         committed = False
                         try:
-                            if turn.cancelled.is_set():
+                            if turn.cancelled.is_set() or pooled.acp._turn_cancelled:
+                                raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
+
+                            await pooled.acp.set_mode(effective_mode)
+
+                            if turn.cancelled.is_set() or pooled.acp._turn_cancelled:
                                 raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
 
                             clamped_thinking = _clamp_thinking_for_session(pooled.acp, thinking)
@@ -1288,12 +1327,58 @@ class AntigravityACPClient:
                             )
                             if not turn.cancelled.is_set() and not turn_result.interrupted:
                                 full_text = "".join(emitted_text_parts) or turn_result.text
-                                pooled.mark_committed(len(prior_messages), full_text)
+                                committed_user_msg: dict[str, Any] = {
+                                    "role": current_msg.get("role") or "user",
+                                    "content": current_msg.get("content"),
+                                }
+                                if current_msg.get("tool_calls"):
+                                    committed_user_msg["tool_calls"] = current_msg["tool_calls"]
+                                if current_msg.get("name"):
+                                    committed_user_msg["name"] = current_msg["name"]
+                                if current_msg.get("tool_call_id"):
+                                    committed_user_msg["tool_call_id"] = current_msg["tool_call_id"]
+                                next_transcript_fp = _session_store.transcript_fingerprint([
+                                    *prior_messages,
+                                    committed_user_msg,
+                                    {"role": "assistant", "content": full_text},
+                                ])
+                                pooled.mark_committed(
+                                    len(prior_messages),
+                                    full_text,
+                                    transcript_fp=next_transcript_fp,
+                                )
                                 pooled.needs_reset = False
                                 committed = True
+                                if settings.persist_sessions and pooled.acp_session_id:
+                                    now = time.time()
+                                    record = _session_store.SessionRecord(
+                                        home_key=home_key,
+                                        session_id=session_id,
+                                        acp_session_id=pooled.acp_session_id,
+                                        binary=pooled.binary,
+                                        gemini_dir=settings.gemini_dir,
+                                        cwd=str(pooled.cwd),
+                                        config_fp=pooled.config_fp,
+                                        system_prompt_fp=pooled.system_prompt_fp,
+                                        committed_history_count=pooled.committed_history_count,
+                                        committed_transcript_fp=pooled.committed_transcript_fp,
+                                        committed_last_assistant_fp=pooled.committed_last_assistant_fp,
+                                        created_at=now,
+                                        last_used_at=now,
+                                    )
+                                    await asyncio.to_thread(
+                                        _session_store.SessionStore(hermes_home).save,
+                                        record,
+                                    )
                         finally:
                             if prompt_dispatched and not committed:
                                 pooled.needs_reset = True
+                                if settings.persist_sessions:
+                                    await asyncio.to_thread(
+                                        _session_store.SessionStore(hermes_home).delete,
+                                        home_key,
+                                        session_id,
+                                    )
                             pooled.clear_turn_handlers()
                             pooled.bridge.clear_turn_context()
                             pooled.in_use = False

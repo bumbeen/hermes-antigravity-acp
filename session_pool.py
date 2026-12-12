@@ -31,11 +31,13 @@ try:
     from . import config as _config
     from . import hermes_bridge_tools as _bridge_tools
     from . import mcp_bridge as _mcp_bridge
+    from . import session_store as _session_store
 except ImportError:
     import acp_protocol as _acp_protocol
     import config as _config
     import hermes_bridge_tools as _bridge_tools
     import mcp_bridge as _mcp_bridge
+    import session_store as _session_store
 
 ACPError = _acp_protocol.ACPError
 ACPSession = _acp_protocol.ACPSession
@@ -69,29 +71,7 @@ def fingerprint_text(text: str | None) -> str:
 
 
 def _normalize_content_for_fp(content: Any) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content.strip()
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, Mapping):
-                kind = item.get("type")
-                if kind == "text":
-                    txt = str(item.get("text") or "").strip()
-                    if txt:
-                        parts.append(txt)
-                elif kind == "image_url":
-                    url = str((item.get("image_url") or {}).get("url") or "")
-                    parts.append(f"[img:{hashlib.sha256(url.encode('utf-8', errors='replace')).hexdigest()[:16]}]")
-                elif kind == "image":
-                    data = str(item.get("data") or "")
-                    parts.append(f"[img:{hashlib.sha256(data.encode('utf-8', errors='replace')).hexdigest()[:16]}]")
-            elif isinstance(item, str) and item.strip():
-                parts.append(item.strip())
-        return "\n".join(parts).strip()
-    return str(content).strip()
+    return _session_store.normalize_content_for_fp(content)
 
 
 def fingerprint_assistant_text(content: Any) -> str:
@@ -119,7 +99,6 @@ def _settings_session_fingerprint(
     payload = {
         "binary": str(binary),
         "cwd": str(cwd),
-        "default_mode": settings.default_mode,
         "gemini_dir": settings.gemini_dir,
         "include_default_customizations": settings.include_default_customizations,
         "hermes_tools": list(settings.resolved_hermes_tools()),
@@ -254,6 +233,7 @@ class PooledACPSession:
     binary: str = ""
     committed_history_count: int = 0
     committed_last_assistant_fp: str = ""
+    committed_transcript_fp: str = ""
     last_used_monotonic: float = field(default_factory=time.monotonic)
     acp_session_id: str | None = None
     catalog_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -312,7 +292,13 @@ class PooledACPSession:
         self._interactive_permission_fn = None
         self._elicitation_fn = None
 
-    def mark_committed(self, prior_message_count: int, assistant_text: str) -> None:
+    def mark_committed(
+        self,
+        prior_message_count: int,
+        assistant_text: str,
+        *,
+        transcript_fp: str = "",
+    ) -> None:
         """Advance delta tracking after a successful turn completes.
 
         Records the history size Hermes will pass on the *next* turn (all prior
@@ -320,6 +306,8 @@ class PooledACPSession:
         """
         self.committed_history_count = prior_message_count + 2
         self.committed_last_assistant_fp = fingerprint_assistant_text(assistant_text)
+        if transcript_fp:
+            self.committed_transcript_fp = transcript_fp
         self.touch()
 
     async def close(self) -> None:
@@ -441,6 +429,9 @@ class ACPSessionPool:
         if pooled.committed_last_assistant_fp:
             if last_assistant_fingerprint(prior_messages) != pooled.committed_last_assistant_fp:
                 return False
+        if pooled.committed_transcript_fp:
+            if _session_store.transcript_fingerprint(prior_messages) != pooled.committed_transcript_fp:
+                return False
         return True
 
     async def _reserve_creation_slot(
@@ -543,6 +534,8 @@ class ACPSessionPool:
                 existing.touch()
                 return existing, False
 
+            had_needs_reset = bool(existing is not None and existing.needs_reset)
+
             # Replace dead or diverged session cleanly.
             if existing is not None:
                 async with existing.turn_lock:
@@ -551,26 +544,107 @@ class ACPSessionPool:
                             self._sessions.pop(key, None)
                     await existing.close()
 
+            store: _session_store.SessionStore | None = None
+            resume_record: _session_store.SessionRecord | None = None
+            if settings.persist_sessions:
+                resolved_home = _config.resolve_hermes_home(hermes_home)
+                store = _session_store.SessionStore(resolved_home)
+                if had_needs_reset or not prior_messages:
+                    await asyncio.to_thread(store.delete, home_key, session_id)
+                else:
+                    candidate = await asyncio.to_thread(store.load, home_key, session_id)
+                    if candidate is not None:
+                        prior_count = len(prior_messages)
+                        prior_transcript_fp = _session_store.transcript_fingerprint(prior_messages)
+                        matches = (
+                            bool(candidate.acp_session_id)
+                            and candidate.binary == str(binary)
+                            and candidate.gemini_dir == settings.gemini_dir
+                            and candidate.cwd == str(cwd)
+                            and candidate.config_fp == config_fp
+                            and candidate.system_prompt_fp == system_fp
+                            and candidate.committed_history_count > 0
+                            and candidate.committed_history_count == prior_count
+                            and bool(candidate.committed_transcript_fp)
+                            and candidate.committed_transcript_fp == prior_transcript_fp
+                            and (
+                                not candidate.committed_last_assistant_fp
+                                or last_assistant_fingerprint(prior_messages)
+                                == candidate.committed_last_assistant_fp
+                            )
+                        )
+                        if matches:
+                            resume_record = candidate
+                        else:
+                            logger.debug(
+                                "antigravity-acp: persisted session %s diverged from history/settings; "
+                                "deleting stale row and starting fresh",
+                                key,
+                            )
+                            await asyncio.to_thread(store.delete, home_key, session_id)
+
             await self._reserve_creation_slot(settings.max_concurrent_sessions, key=key)
             displaced: PooledACPSession | None = None
+            resumed = False
             try:
-                pooled = await self._create_session(
-                    key=key,
-                    settings=settings,
-                    binary=binary,
-                    cwd=cwd,
-                    system_prompt=system_prompt,
-                    system_prompt_fp=system_fp,
-                    config_fp=config_fp,
-                    extra_mcp_entries=extra_mcp_entries,
-                    extra_server_names=extra_server_names,
-                    model=model,
-                    thinking=thinking,
-                    mode=mode,
-                    extra_args=extra_args,
-                    agent=agent,
-                    turn_ctx=turn_ctx,
-                )
+                pooled: PooledACPSession | None = None
+                if resume_record is not None:
+                    try:
+                        pooled = await self._create_session(
+                            key=key,
+                            settings=settings,
+                            binary=binary,
+                            cwd=cwd,
+                            system_prompt=system_prompt,
+                            system_prompt_fp=system_fp,
+                            config_fp=config_fp,
+                            extra_mcp_entries=extra_mcp_entries,
+                            extra_server_names=extra_server_names,
+                            model=model,
+                            thinking=thinking,
+                            mode=mode,
+                            extra_args=extra_args,
+                            agent=agent,
+                            turn_ctx=turn_ctx,
+                            resume_session_id=resume_record.acp_session_id,
+                        )
+                        pooled.committed_history_count = resume_record.committed_history_count
+                        pooled.committed_last_assistant_fp = resume_record.committed_last_assistant_fp
+                        pooled.committed_transcript_fp = resume_record.committed_transcript_fp
+                        pooled.system_prompt_fp = resume_record.system_prompt_fp
+                        resumed = True
+                    except ACPError as exc:
+                        if exc.is_auth_required:
+                            raise
+                        logger.debug(
+                            "antigravity-acp: session/resume failed for %s (%s); "
+                            "falling back to fresh session/new",
+                            key,
+                            exc,
+                        )
+                        if store is not None:
+                            await asyncio.to_thread(store.delete, home_key, session_id)
+                        pooled = None
+
+                if pooled is None:
+                    pooled = await self._create_session(
+                        key=key,
+                        settings=settings,
+                        binary=binary,
+                        cwd=cwd,
+                        system_prompt=system_prompt,
+                        system_prompt_fp=system_fp,
+                        config_fp=config_fp,
+                        extra_mcp_entries=extra_mcp_entries,
+                        extra_server_names=extra_server_names,
+                        model=model,
+                        thinking=thinking,
+                        mode=mode,
+                        extra_args=extra_args,
+                        agent=agent,
+                        turn_ctx=turn_ctx,
+                    )
+
                 with self._lock:
                     prev = self._sessions.get(key)
                     if prev is not None and prev is not pooled:
@@ -587,7 +661,7 @@ class ACPSessionPool:
                 await displaced.close()
 
             self._ensure_reaper_running()
-            return pooled, bool(prior_messages)
+            return pooled, (False if resumed else bool(prior_messages))
 
     async def _create_session(
         self,
@@ -607,6 +681,7 @@ class ACPSessionPool:
         extra_args: tuple[str, ...] | None,
         agent: Any,
         turn_ctx: contextvars.Context | None = None,
+        resume_session_id: str | None = None,
     ) -> PooledACPSession:
         holder: dict[str, PooledACPSession | None] = {"pooled": None}
 
@@ -721,6 +796,7 @@ class ACPSessionPool:
                 cwd=cwd,
                 mcp_servers=mcp_servers,
                 system_prompt=system_prompt,
+                resume_session_id=resume_session_id,
                 model=model,
                 thinking=thinking,
                 mode=mode or settings.default_mode,

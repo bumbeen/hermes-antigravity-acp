@@ -47,6 +47,7 @@ _STATE_UPDATES: frozenset[str] = frozenset({
     "available_commands_update",
     "usage_update",
     "config_option_update",
+    "current_mode_update",
 })
 
 _TERMINAL_TOOL_STATUSES: frozenset[str] = frozenset({
@@ -399,6 +400,11 @@ class ACPSession:
             return modes_block["currentModeId"]
         return ""
 
+    @property
+    def current_mode(self) -> str:
+        """Return the active ACP session permission mode."""
+        return self.selected_mode
+
     def touch_activity(self) -> None:
         self._last_activity = time.monotonic()
 
@@ -573,6 +579,17 @@ class ACPSession:
             opts = update.get("configOptions")
             if isinstance(opts, list):
                 self.config_options = list(opts)
+            return
+
+        if kind == "current_mode_update":
+            new_mode = update.get("currentModeId") or update.get("modeId")
+            if isinstance(new_mode, str) and new_mode:
+                modes_block = self.session_state.get("modes")
+                if isinstance(modes_block, dict):
+                    modes_block["currentModeId"] = new_mode
+                for opt in self.config_options:
+                    if isinstance(opt, dict) and (opt.get("category") == "mode" or opt.get("id") == "mode"):
+                        opt["currentValue"] = new_mode
             return
 
         if kind == "usage_update":
@@ -1036,8 +1053,10 @@ class ACPSession:
             self.session_state["models"]["currentModelId"] = value
 
     async def set_mode(self, mode: str | None) -> None:
-        """Apply a session permission mode if changed."""
-        if not mode:
+        """Apply a session permission mode if changed (zero-RPC no-op if unchanged or cancelled)."""
+        if not mode or self._is_turn_cancelled():
+            return
+        if self.current_mode == mode:
             return
         await self._select_config("mode", mode)
 

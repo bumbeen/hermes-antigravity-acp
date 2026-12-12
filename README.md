@@ -118,6 +118,10 @@ plugins:
         # Auxiliary calls (session titles, compression summaries, etc.)
         aux_model: ""
         allow_aux_calls: true
+
+        # Cross-restart session resume & live /yolo permission mode sync
+        persist_sessions: true
+        sync_yolo_to_auto_mode: true
 ```
 
 ### Memory Providers
