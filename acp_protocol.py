@@ -1,0 +1,1356 @@
+"""Stateful Agent Client Protocol (ACP) client over stdio for unmodified ``agy acp``."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
+import inspect
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Any
+
+try:
+    from .config import PLUGIN_VERSION, PluginSettings, resolve_extra_args
+    from .process_supervisor import (
+        build_agy_argv,
+        build_clean_agy_env,
+        spawn_agy_process,
+        terminate_process_tree,
+    )
+except ImportError:
+    from config import PLUGIN_VERSION, PluginSettings, resolve_extra_args
+    from process_supervisor import (
+        build_agy_argv,
+        build_clean_agy_env,
+        spawn_agy_process,
+        terminate_process_tree,
+    )
+
+PermissionHandler = Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[str | None] | str | None]
+ElicitationHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]]
+
+SECRET_FIELD_RE = re.compile(
+    r"password|passphrase|passcode|\bpin\b|secret|secret.?key|token|api.?key|private.?key|"
+    r"credit.?card|2fa|otp|totp|cvc|cvv|ssn|recovery.?code|backup.?code|seed.?phrase|mnemonic",
+    re.IGNORECASE,
+)
+
+_STATE_UPDATES: frozenset[str] = frozenset({
+    "available_commands_update",
+    "usage_update",
+    "config_option_update",
+})
+
+_TERMINAL_TOOL_STATUSES: frozenset[str] = frozenset({
+    "completed",
+    "complete",
+    "done",
+    "succeeded",
+    "failed",
+    "error",
+    "cancelled",
+    "canceled",
+})
+
+_THOUGHT_LEVEL_IDS: tuple[str, ...] = (
+    "thought_level",
+    "thinking_level",
+    "thinkingLevel",
+    "reasoning",
+    "effort",
+)
+
+_PREVIEW_KEYS: tuple[str, ...] = (
+    "CommandLine",
+    "command",
+    "cmd",
+    "Query",
+    "query",
+    "Pattern",
+    "pattern",
+    "Url",
+    "url",
+    "Urls",
+    "urls",
+    "AbsolutePath",
+    "TargetFile",
+    "Path",
+    "path",
+    "file_path",
+    "File",
+    "file",
+    "DirectoryPath",
+    "SearchPath",
+    "name",
+    "action",
+    "prompt",
+)
+
+_MAX_TRACKED_TOOL_CALLS = 512
+
+
+class ACPError(RuntimeError):
+    """Error raised by ACP transport, protocol negotiation, or JSON-RPC failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        data: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+    @property
+    def is_auth_required(self) -> bool:
+        return self.code == -32000 or "authentication required" in str(self).lower()
+
+
+@dataclass
+class TurnCallbacks:
+    """Optional streaming callbacks invoked during :meth:`ACPSession.prompt`."""
+
+    on_text_delta: Callable[[str], None] | None = None
+    on_reasoning_delta: Callable[[str], None] | None = None
+    on_tool_start: Callable[[str, str, str], None] | None = None
+    on_tool_complete: Callable[[str, str, str, str, str], None] | None = None
+    on_usage: Callable[[dict[str, Any]], None] | None = None
+    on_keepalive: Callable[[], None] | None = None
+
+
+@dataclass
+class TurnResult:
+    """Structured outcome of a single ``session/prompt`` turn."""
+
+    text: str = ""
+    reasoning: str = ""
+    stop_reason: str = ""
+    usage: dict[str, Any] | None = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    auto_approved: list[str] = field(default_factory=list)
+    interrupted: bool = False
+
+
+def options_flat(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten grouped or flat ACP ``configOptions[].options`` lists."""
+    flat: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        if "group" in item and isinstance(item.get("options"), Sequence):
+            flat.extend(options_flat(item["options"]))
+        else:
+            flat.append(dict(item))
+    return flat
+
+
+def is_secret_elicitation(params: Mapping[str, Any]) -> bool:
+    """Return True if an ``elicitation/create`` form appears to request a secret/credential."""
+    payload = [
+        params.get("requestedSchema") or {},
+        params.get("message") or "",
+        params.get("title") or "",
+    ]
+    return bool(SECRET_FIELD_RE.search(json.dumps(payload, default=str)))
+
+
+def _extract_tool_name(call: Mapping[str, Any]) -> str:
+    meta = call.get("_meta") if isinstance(call.get("_meta"), Mapping) else {}
+    candidates: list[Any] = [call.get("name"), call.get("toolName")]
+    for value in meta.values():
+        if isinstance(value, Mapping):
+            candidates.append(value.get("toolName"))
+            candidates.append(value.get("name"))
+    candidates.append(call.get("title"))
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return " ".join(candidate.split())[:120]
+    return "tool"
+
+
+def _extract_tool_summary(call: Mapping[str, Any], limit: int = 120) -> str:
+    raw = call.get("rawInput") if isinstance(call.get("rawInput"), Mapping) else (
+        call.get("args") if isinstance(call.get("args"), Mapping) else {}
+    )
+    for key in _PREVIEW_KEYS:
+        val = raw.get(key)
+        if val not in (None, "", []):
+            if isinstance(val, list):
+                val = val[0] if val else ""
+            text = " ".join(str(val).split())
+            if text:
+                return text[:limit]
+    title = call.get("title")
+    if isinstance(title, str) and title.strip():
+        return " ".join(title.split())[:limit]
+    return ""
+
+
+def _extract_result_preview(call: Mapping[str, Any], limit: int = 200) -> str:
+    raw_out = call.get("rawOutput")
+    if isinstance(raw_out, str) and raw_out.strip():
+        return " ".join(raw_out.split())[:limit]
+    if isinstance(raw_out, Mapping):
+        for key in ("output", "text", "message", "error", "stdout", "result"):
+            val = raw_out.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())[:limit]
+        with suppress(Exception):
+            return json.dumps(raw_out, ensure_ascii=False)[:limit]
+
+    content = call.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if not isinstance(item, Mapping):
+                continue
+            inner = item.get("content") if isinstance(item.get("content"), Mapping) else item
+            if isinstance(inner, Mapping) and isinstance(inner.get("text"), str):
+                parts.append(inner["text"])
+        if parts:
+            return " ".join(" ".join(parts).split())[:limit]
+    elif isinstance(content, str) and content.strip():
+        return " ".join(content.split())[:limit]
+    return ""
+
+
+def _safe_invoke(callback: Callable[..., Any] | None, *args: Any) -> None:
+    if callback is None:
+        return
+    with suppress(Exception):
+        callback(*args)
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+class _TurnState:
+    """Mutable per-turn accumulator active while ``session/prompt`` is in flight."""
+
+    def __init__(self, callbacks: TurnCallbacks) -> None:
+        self.callbacks = callbacks
+        self.text_parts: list[str] = []
+        self.reasoning_parts: list[str] = []
+        self.last_message_id: str | None = None
+        self.tool_calls: dict[str, dict[str, Any]] = {}
+        self.started_tools: set[str] = set()
+        self.completed_tools: set[str] = set()
+        self.auto_approved: list[str] = []
+        self.cancelled: bool = False
+
+
+class ACPSession:
+    """Persistent stateful JSON-RPC 2.0 ACP client driving one ``agy acp`` subprocess."""
+
+    def __init__(
+        self,
+        binary: str,
+        settings: PluginSettings | None = None,
+        *,
+        cwd: str | Path | None = None,
+        temp_dir: str | Path | None = None,
+        extra_args: tuple[str, ...] | None = None,
+        auto_permission: PermissionHandler | None = None,
+        interactive_permission: PermissionHandler | None = None,
+        elicitation_handler: ElicitationHandler | None = None,
+        client_name: str = "hermes-antigravity-acp",
+        client_title: str = "Hermes Antigravity ACP",
+        client_version: str = PLUGIN_VERSION,
+    ) -> None:
+        self.binary = str(binary)
+        self.settings = settings or PluginSettings()
+        self.cwd = str(cwd) if cwd is not None else os.getcwd()
+        self.temp_dir = str(temp_dir) if temp_dir is not None else None
+        self.extra_args = extra_args
+        self.auto_permission = auto_permission
+        self.interactive_permission = interactive_permission
+        self.elicitation_handler = elicitation_handler
+        self.client_name = client_name
+        self.client_title = client_title
+        self.client_version = client_version
+
+        self.proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._request_tasks: set[asyncio.Task[None]] = set()
+        self._waiters: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._write_lock = asyncio.Lock()
+        self._interaction_lock = asyncio.Lock()
+        self._counter = 0
+
+        self.protocol_version: int | None = None
+        self.agent_capabilities: dict[str, Any] = {}
+        self.agent_info: dict[str, Any] = {}
+        self.auth_methods: list[dict[str, Any]] = []
+
+        self.session_id: str | None = None
+        self.session_state: dict[str, Any] = {}
+        self.config_options: list[dict[str, Any]] = []
+        self.available_models: list[dict[str, Any]] = []
+        self.available_commands: set[str] | None = None
+        self.tier: Any = None
+        self.usage: dict[str, Any] | None = None
+
+        self._replaying = False
+        self._pending_first_prompt: str | None = None
+        self._turn: _TurnState | None = None
+        self._turn_cancelled = False
+        self._pending_interactions: dict[Any, tuple[str, asyncio.Future[None]]] = {}
+        self._answered_requests: set[Any] = set()
+        self._waiting_for_user_count = 0
+        self._last_activity = time.monotonic()
+        self._closed = False
+        self._failed = False
+
+    @property
+    def is_alive(self) -> bool:
+        return (
+            not self._closed
+            and not self._failed
+            and self.proc is not None
+            and self.proc.returncode is None
+        )
+
+    @property
+    def waiting_for_user(self) -> bool:
+        return self._waiting_for_user_count > 0
+
+    @property
+    def supports_images(self) -> bool:
+        prompt_caps = self.agent_capabilities.get("promptCapabilities")
+        return isinstance(prompt_caps, Mapping) and prompt_caps.get("image") is True
+
+    @property
+    def supports_system_append(self) -> bool:
+        meta = self.agent_capabilities.get("_meta")
+        if not isinstance(meta, Mapping):
+            return False
+        ag = meta.get("antigravity")
+        if not isinstance(ag, Mapping):
+            return False
+        sp = ag.get("systemPrompt")
+        return isinstance(sp, Mapping) and sp.get("append") is True
+
+    @property
+    def supports_additional_directories(self) -> bool:
+        sc = self.agent_capabilities.get("sessionCapabilities")
+        return isinstance(sc, Mapping) and "additionalDirectories" in sc
+
+    @property
+    def selected_model(self) -> str | None:
+        current = {
+            (o.get("category") or o.get("id")): o.get("currentValue")
+            for o in self.config_options
+            if isinstance(o, Mapping)
+        }
+        base = current.get("model")
+        effort = next((current.get(k) for k in _THOUGHT_LEVEL_IDS if current.get(k)), None)
+        full_ids = [
+            o["modelId"]
+            for o in self.available_models
+            if isinstance(o, Mapping) and isinstance(o.get("modelId"), str)
+        ]
+        if base and effort:
+            combined = f"{base}-{effort}"
+            if combined in full_ids:
+                return combined
+        if isinstance(base, str) and base:
+            return base
+        models_block = self.session_state.get("models")
+        if isinstance(models_block, Mapping) and isinstance(models_block.get("currentModelId"), str):
+            return models_block["currentModelId"]
+        return None
+
+    @property
+    def selected_thinking(self) -> str:
+        for opt in self.config_options:
+            if not isinstance(opt, Mapping):
+                continue
+            if opt.get("category") == "thought_level" or opt.get("id") in _THOUGHT_LEVEL_IDS:
+                val = opt.get("currentValue")
+                return str(val) if val is not None else ""
+        return ""
+
+    @property
+    def selected_mode(self) -> str:
+        for opt in self.config_options:
+            if not isinstance(opt, Mapping):
+                continue
+            if opt.get("category") == "mode" or opt.get("id") == "mode":
+                val = opt.get("currentValue")
+                return str(val) if val is not None else ""
+        modes_block = self.session_state.get("modes")
+        if isinstance(modes_block, Mapping) and isinstance(modes_block.get("currentModeId"), str):
+            return modes_block["currentModeId"]
+        return ""
+
+    def touch_activity(self) -> None:
+        self._last_activity = time.monotonic()
+
+    async def _send(self, payload: Mapping[str, Any]) -> None:
+        if self.proc is None or self.proc.returncode is not None or self.proc.stdin is None:
+            raise ACPError("Antigravity process is not running")
+        line = (json.dumps({"jsonrpc": "2.0", **payload}, ensure_ascii=False) + "\n").encode("utf-8")
+        async with self._write_lock:
+            if self.proc is None or self.proc.returncode is not None or self.proc.stdin is None:
+                raise ACPError("Antigravity process is not running")
+            self.proc.stdin.write(line)
+            await self.proc.stdin.drain()
+
+    async def request(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        timeout: float | None = 60.0,
+    ) -> dict[str, Any]:
+        self._counter += 1
+        rid = self._counter
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._waiters[rid] = fut
+        try:
+            await self._send({"id": rid, "method": method, "params": dict(params)})
+            if timeout is not None:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            return await fut
+        finally:
+            self._waiters.pop(rid, None)
+
+    async def open(
+        self,
+        cwd: str | Path | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Spawn ``agy acp``, start stdio loops, and complete ACP ``initialize``."""
+        if self.proc is not None and self.proc.returncode is None:
+            raise ACPError("ACPSession is already open")
+
+        self._closed = False
+        self._failed = False
+        launch_cwd = str(cwd) if cwd is not None else self.cwd
+        self.cwd = launch_cwd
+
+        effective_extra = self.extra_args if self.extra_args is not None else resolve_extra_args()
+        argv = build_agy_argv(self.binary, self.settings, extra_args=effective_extra)
+        env = build_clean_agy_env(gemini_dir=self.settings.gemini_dir, temp_dir=self.temp_dir)
+
+        self.proc = await spawn_agy_process(argv, cwd=launch_cwd, env=env)
+        self._reader_task = asyncio.create_task(self._read_loop(), name="acp-reader")
+        self._stderr_task = asyncio.create_task(self._drain_stderr(), name="acp-stderr")
+
+        try:
+            result = await self.request(
+                "initialize",
+                {
+                    "protocolVersion": 2,
+                    "clientInfo": {
+                        "name": self.client_name,
+                        "title": self.client_title,
+                        "version": self.client_version,
+                    },
+                    "clientCapabilities": {
+                        "elicitation": {"form": {}},
+                    },
+                },
+                timeout=timeout,
+            )
+            proto = result.get("protocolVersion")
+            if proto not in (1, 2):
+                raise ACPError(f"Unsupported ACP protocol version: {proto!r}")
+            self.protocol_version = proto
+            self.agent_capabilities = dict(result.get("agentCapabilities") or {})
+            self.agent_info = dict(result.get("agentInfo") or {})
+            raw_auth = result.get("authMethods")
+            self.auth_methods = list(raw_auth) if isinstance(raw_auth, list) else []
+            self.touch_activity()
+            return result
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _drain_stderr(self) -> None:
+        # Drain stderr silently without storing or logging (native diagnostics may include auth URLs).
+        proc = self.proc
+        if proc is None or proc.stderr is None:
+            return
+        with suppress(asyncio.CancelledError, OSError):
+            while await proc.stderr.read(8192):
+                pass
+
+    async def _read_loop(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            while line := await proc.stdout.readline():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if not isinstance(msg, dict):
+                    continue
+                if "id" in msg and "method" not in msg:
+                    self._handle_response(msg)
+                elif "id" in msg and "method" in msg:
+                    self.touch_activity()
+                    task = asyncio.create_task(self._handle_server_request(msg))
+                    self._request_tasks.add(task)
+                    task.add_done_callback(self._request_tasks.discard)
+                elif msg.get("method") == "session/update":
+                    self._handle_session_update(msg.get("params") or {})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._failed = True
+            self._fail_waiters(ACPError(f"ACP stream failed: {type(exc).__name__}"))
+            with suppress(Exception):
+                while await proc.stdout.read(8192):
+                    pass
+        finally:
+            self._failed = True
+            self._fail_waiters(ACPError("Antigravity ACP connection closed"))
+
+    def _handle_response(self, msg: Mapping[str, Any]) -> None:
+        rid = msg.get("id")
+        fut = self._waiters.get(rid)
+        if fut is None or fut.done():
+            return
+        if "error" in msg:
+            err = msg.get("error")
+            if isinstance(err, Mapping):
+                code = err.get("code") if isinstance(err.get("code"), int) else None
+                message = str(err.get("message") or f"Antigravity RPC error (code {code})")
+                data = err.get("data")
+            else:
+                code, message, data = None, str(err or "Antigravity RPC error"), None
+            fut.set_exception(ACPError(message, code=code, data=data))
+        else:
+            res = msg.get("result")
+            fut.set_result(dict(res) if isinstance(res, Mapping) else {})
+
+    def _fail_waiters(self, exc: ACPError) -> None:
+        for fut in list(self._waiters.values()):
+            if not fut.done():
+                fut.set_exception(exc)
+
+    def _handle_session_update(self, params: Mapping[str, Any]) -> None:
+        if not isinstance(params, Mapping):
+            return
+        update = params.get("update")
+        if not isinstance(update, Mapping):
+            return
+        kind = update.get("sessionUpdate")
+        sid = params.get("sessionId")
+        if sid != self.session_id and not (self.session_id is None and kind in _STATE_UPDATES):
+            return
+
+        self.touch_activity()
+
+        if kind == "available_commands_update":
+            cmds = update.get("availableCommands")
+            if isinstance(cmds, list):
+                self.available_commands = {
+                    str(c["name"])
+                    for c in cmds
+                    if isinstance(c, Mapping) and c.get("name")
+                }
+            return
+
+        if kind == "config_option_update":
+            opts = update.get("configOptions")
+            if isinstance(opts, list):
+                self.config_options = list(opts)
+            return
+
+        if kind == "usage_update":
+            usage_payload: dict[str, Any] = {}
+            for key in (
+                "used",
+                "size",
+                "inputTokens",
+                "outputTokens",
+                "cachedTokens",
+                "thoughtTokens",
+                "totalTokens",
+                "cost",
+            ):
+                if key in update and update[key] is not None:
+                    usage_payload[key] = update[key]
+            if usage_payload:
+                self.usage = usage_payload
+                if self._turn is not None and not self._replaying:
+                    _safe_invoke(self._turn.callbacks.on_usage, dict(usage_payload))
+            return
+
+        if self._replaying or self._turn is None or self._turn.cancelled:
+            return
+
+        turn = self._turn
+        if kind == "agent_message_chunk":
+            content = update.get("content")
+            if isinstance(content, Mapping) and content.get("type") == "text":
+                text = content.get("text")
+                if isinstance(text, str) and text:
+                    msg_id = update.get("messageId")
+                    if (
+                        isinstance(msg_id, str)
+                        and msg_id
+                        and turn.last_message_id
+                        and msg_id != turn.last_message_id
+                        and turn.text_parts
+                    ):
+                        prev = turn.text_parts[-1]
+                        if prev and not prev[-1].isspace() and not text[0].isspace():
+                            turn.text_parts.append("\n\n")
+                            _safe_invoke(turn.callbacks.on_text_delta, "\n\n")
+                    if isinstance(msg_id, str) and msg_id:
+                        turn.last_message_id = msg_id
+                    turn.text_parts.append(text)
+                    _safe_invoke(turn.callbacks.on_text_delta, text)
+            return
+
+        if kind == "agent_thought_chunk":
+            content = update.get("content")
+            thought = ""
+            if isinstance(content, Mapping) and isinstance(content.get("text"), str):
+                thought = content["text"]
+            elif isinstance(update.get("text"), str):
+                thought = update["text"]
+            if thought:
+                turn.reasoning_parts.append(thought)
+                _safe_invoke(turn.callbacks.on_reasoning_delta, thought)
+            return
+
+        if kind in ("tool_call", "tool_call_update"):
+            self._handle_tool_update(turn, kind, update)
+
+    def _handle_tool_update(
+        self,
+        turn: _TurnState,
+        kind: str,
+        update: Mapping[str, Any],
+    ) -> None:
+        call_id = update.get("toolCallId")
+        if not isinstance(call_id, str) or not call_id:
+            return
+
+        existing = turn.tool_calls.get(call_id)
+        if existing is None:
+            existing = {"id": call_id}
+            turn.tool_calls[call_id] = existing
+            while len(turn.tool_calls) > _MAX_TRACKED_TOOL_CALLS:
+                turn.tool_calls.pop(next(iter(turn.tool_calls)))
+
+        for field_name, value in update.items():
+            if value is None:
+                continue
+            if (
+                field_name == "rawInput"
+                and isinstance(value, Mapping)
+                and isinstance(existing.get("rawInput"), Mapping)
+            ):
+                existing["rawInput"] = {**existing["rawInput"], **value}
+            else:
+                existing[field_name] = value
+
+        tool_name = _extract_tool_name(existing)
+        summary = _extract_tool_summary(existing)
+        status = str(existing.get("status") or "").lower()
+        existing["name"] = tool_name
+        existing["summary"] = summary
+
+        has_label = any(
+            isinstance(existing.get(k), str) and existing[k].strip()
+            for k in ("name", "toolName", "title")
+        )
+        if call_id not in turn.started_tools and has_label:
+            # Wait briefly if the initial pending event arrived before arguments/title.
+            waiting_for_args = (
+                kind == "tool_call"
+                and status in ("", "pending")
+                and not existing.get("rawInput")
+                and not existing.get("args")
+                and not existing.get("title")
+            )
+            if not waiting_for_args:
+                turn.started_tools.add(call_id)
+                _safe_invoke(turn.callbacks.on_tool_start, call_id, tool_name, summary)
+
+        if status in _TERMINAL_TOOL_STATUSES and call_id not in turn.completed_tools:
+            if call_id not in turn.started_tools:
+                turn.started_tools.add(call_id)
+                _safe_invoke(turn.callbacks.on_tool_start, call_id, tool_name, summary)
+            turn.completed_tools.add(call_id)
+            preview = _extract_result_preview(existing)
+            existing["result_preview"] = preview
+            _safe_invoke(
+                turn.callbacks.on_tool_complete,
+                call_id,
+                tool_name,
+                summary,
+                preview,
+                status,
+            )
+
+    def _is_turn_cancelled(self) -> bool:
+        return self._turn_cancelled or (self._turn is not None and self._turn.cancelled)
+
+    async def _send_interaction_response(self, rid: Any, result: Mapping[str, Any]) -> None:
+        if rid in self._answered_requests:
+            return
+        self._answered_requests.add(rid)
+        await self._send({"id": rid, "result": dict(result)})
+
+    @staticmethod
+    def _consume_detached_task(task: asyncio.Task[Any]) -> None:
+        if not task.cancelled():
+            with suppress(Exception):
+                task.exception()
+
+    async def _await_cancellable_interaction(
+        self,
+        rid: Any,
+        kind: str,
+        coro_or_value: Any,
+    ) -> tuple[bool, Any]:
+        """Run an interactive handler while letting ``cancel_turn()`` unwind immediately.
+
+        Returns ``(cancelled, result)``.
+        """
+        if self._is_turn_cancelled():
+            return True, None
+        loop = asyncio.get_running_loop()
+        cancel_fut: asyncio.Future[None] = loop.create_future()
+        self._pending_interactions[rid] = (kind, cancel_fut)
+        handler_task: asyncio.Task[Any] = asyncio.create_task(_maybe_await(coro_or_value))
+        try:
+            done, _pending = await asyncio.wait(
+                {handler_task, cancel_fut},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_fut in done or self._is_turn_cancelled():
+                if not handler_task.done():
+                    handler_task.cancel()
+                    handler_task.add_done_callback(self._consume_detached_task)
+                else:
+                    self._consume_detached_task(handler_task)
+                return True, None
+            return False, handler_task.result()
+        finally:
+            self._pending_interactions.pop(rid, None)
+            if not cancel_fut.done():
+                cancel_fut.cancel()
+
+    async def _handle_server_request(self, msg: Mapping[str, Any]) -> None:
+        rid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+        try:
+            if params.get("sessionId") not in (None, self.session_id):
+                await self._send({
+                    "id": rid,
+                    "error": {"code": -32602, "message": "Request for another session"},
+                })
+                return
+
+            if method == "session/request_permission":
+                if self._is_turn_cancelled():
+                    await self._send_interaction_response(
+                        rid, {"outcome": {"outcome": "cancelled"}}
+                    )
+                    return
+                result = await self._handle_permission_request(rid, params)
+            elif method == "elicitation/create":
+                if self._is_turn_cancelled():
+                    await self._send_interaction_response(rid, {"action": "cancel"})
+                    return
+                result = await self._handle_elicitation_request(rid, params)
+            else:
+                await self._send({
+                    "id": rid,
+                    "error": {"code": -32601, "message": "ACP client does not offer this method"},
+                })
+                return
+
+            if rid in self._answered_requests:
+                return
+            self.touch_activity()
+            await self._send_interaction_response(rid, result)
+        except (Exception, asyncio.CancelledError):
+            if rid not in self._answered_requests:
+                self._answered_requests.add(rid)
+                with suppress(Exception):
+                    await self._send({
+                        "id": rid,
+                        "error": {"code": -32603, "message": "Interaction cancelled or unavailable"},
+                    })
+        finally:
+            self._answered_requests.discard(rid)
+
+    async def _handle_permission_request(
+        self,
+        rid: Any,
+        params: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        if self._is_turn_cancelled():
+            return {"outcome": {"outcome": "cancelled"}}
+
+        call = dict(params.get("toolCall") or {}) if isinstance(params.get("toolCall"), Mapping) else {}
+        raw_options = params.get("options")
+        options = [dict(o) for o in raw_options if isinstance(o, Mapping)] if isinstance(raw_options, list) else []
+        valid_ids = {o.get("optionId") for o in options if isinstance(o.get("optionId"), str)}
+
+        chosen: str | None = None
+        if self.auto_permission is not None:
+            candidate = await _maybe_await(self.auto_permission(call, options))
+            if self._is_turn_cancelled():
+                return {"outcome": {"outcome": "cancelled"}}
+            if isinstance(candidate, str) and candidate in valid_ids:
+                chosen = candidate
+                if self._turn is not None:
+                    self._turn.auto_approved.append(_extract_tool_name(call))
+                return {"outcome": {"outcome": "selected", "optionId": chosen}}
+
+        if self.interactive_permission is not None:
+            async with self._interaction_lock:
+                if self._is_turn_cancelled():
+                    return {"outcome": {"outcome": "cancelled"}}
+                self._waiting_for_user_count += 1
+                try:
+                    cancelled, candidate = await self._await_cancellable_interaction(
+                        rid,
+                        "permission",
+                        self.interactive_permission(call, options),
+                    )
+                finally:
+                    self._waiting_for_user_count -= 1
+                    self.touch_activity()
+            if cancelled or self._is_turn_cancelled():
+                return {"outcome": {"outcome": "cancelled"}}
+            if isinstance(candidate, str) and candidate in valid_ids:
+                return {"outcome": {"outcome": "selected", "optionId": candidate}}
+
+        return {"outcome": {"outcome": "cancelled"}}
+
+    async def _handle_elicitation_request(
+        self,
+        rid: Any,
+        params: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        if self._is_turn_cancelled():
+            return {"action": "cancel"}
+        # Only form mode is supported, and secret-like fields are strictly auto-declined.
+        if params.get("mode") != "form":
+            return {"action": "decline"}
+        if is_secret_elicitation(params):
+            return {"action": "decline"}
+        if self.elicitation_handler is None:
+            return {"action": "decline"}
+
+        async with self._interaction_lock:
+            if self._is_turn_cancelled():
+                return {"action": "cancel"}
+            self._waiting_for_user_count += 1
+            try:
+                cancelled, response = await self._await_cancellable_interaction(
+                    rid,
+                    "elicitation",
+                    self.elicitation_handler(dict(params)),
+                )
+            finally:
+                self._waiting_for_user_count -= 1
+                self.touch_activity()
+
+        if cancelled or self._is_turn_cancelled():
+            return {"action": "cancel"}
+        if isinstance(response, Mapping) and response.get("action") in ("accept", "decline", "cancel"):
+            return dict(response)
+        return {"action": "decline"}
+
+    async def start_session(
+        self,
+        cwd: str | Path,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        system_prompt: str = "",
+        resume_session_id: str | None = None,
+        model: str | None = None,
+        thinking: str | None = None,
+        mode: str | None = None,
+        additional_directories: Sequence[str | Path] | None = None,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Create a new ACP session or resume an existing one, then apply mode/model/thinking."""
+        params: dict[str, Any] = {
+            "cwd": str(cwd),
+            "mcpServers": list(mcp_servers or []),
+        }
+        sc = self.agent_capabilities.get("sessionCapabilities")
+        sc_map = sc if isinstance(sc, Mapping) else {}
+
+        if additional_directories:
+            if not self.supports_additional_directories:
+                raise ACPError("This agy version does not support additional workspace directories")
+            params["additionalDirectories"] = [str(d) for d in additional_directories]
+
+        if system_prompt:
+            if self.supports_system_append:
+                params["_meta"] = {
+                    "antigravity": {
+                        "systemPrompt": {"append": system_prompt},
+                    }
+                }
+            elif not resume_session_id:
+                self._pending_first_prompt = system_prompt
+
+        self._replaying = True
+        try:
+            if resume_session_id:
+                params["sessionId"] = resume_session_id
+                if "resume" in sc_map:
+                    method = "session/resume"
+                elif self.agent_capabilities.get("loadSession"):
+                    method = "session/load"
+                else:
+                    raise ACPError("This agy version cannot resume existing sessions")
+            else:
+                method = "session/new"
+            result = await self.request(method, params, timeout=timeout)
+        finally:
+            self._replaying = False
+
+        sid = result.get("sessionId") or resume_session_id
+        if not isinstance(sid, str) or not sid:
+            raise ACPError(f"{method} returned no sessionId")
+
+        self.session_id = sid
+        self.session_state = dict(result)
+        if isinstance(result.get("configOptions"), list):
+            self.config_options = list(result["configOptions"])
+        models_block = result.get("models")
+        if isinstance(models_block, Mapping) and isinstance(models_block.get("availableModels"), list):
+            self.available_models = [dict(m) for m in models_block["availableModels"] if isinstance(m, Mapping)]
+
+        meta = result.get("_meta")
+        if isinstance(meta, Mapping):
+            ag_meta = meta.get("antigravity")
+            if isinstance(ag_meta, Mapping) and "tier" in ag_meta:
+                self.tier = ag_meta["tier"]
+
+        if mode:
+            await self.set_mode(mode)
+        if model or thinking:
+            await self.set_model(model, thinking)
+
+        return result
+
+    def _find_config_option(self, category: str) -> dict[str, Any] | None:
+        aliases = _THOUGHT_LEVEL_IDS if category == "thought_level" else (category,)
+        for opt in self.config_options:
+            if not isinstance(opt, Mapping):
+                continue
+            if opt.get("category") == category or opt.get("id") in aliases:
+                return dict(opt)
+        return None
+
+    async def _select_config(self, category: str, value: str) -> None:
+        if not self.session_id:
+            raise ACPError("Cannot configure ACP session before start_session()")
+        option = self._find_config_option(category)
+        if option is not None:
+            values = options_flat(option.get("options") or [])
+            matched = next((o for o in values if o.get("value") == value), None)
+            if matched is None:
+                matched = next(
+                    (o for o in values if str(o.get("value", "")).casefold() == value.casefold()),
+                    None,
+                )
+            if matched is None:
+                matched = next(
+                    (o for o in values if str(o.get("name", "")).casefold() == value.casefold()),
+                    None,
+                )
+            if matched is None:
+                choices = ", ".join(str(o.get("value")) for o in values if "value" in o)
+                raise ACPError(f"{category} {value!r} is unavailable; choices: {choices}")
+
+            selected = matched["value"]
+            if option.get("currentValue") == selected:
+                return
+
+            result = await self.request(
+                "session/set_config_option",
+                {
+                    "sessionId": self.session_id,
+                    "configId": option["id"],
+                    "value": selected,
+                },
+            )
+            if isinstance(result.get("configOptions"), list):
+                self.config_options = list(result["configOptions"])
+            actual = next((o for o in self.config_options if o.get("id") == option["id"]), {})
+            if actual.get("currentValue") != selected:
+                raise ACPError(f"Antigravity did not apply {category}={selected!r}")
+            return
+
+        # Legacy ACP fallback (pre-configOptions session/set_mode and session/set_model).
+        if category == "thought_level":
+            raise ACPError(f"Antigravity did not advertise a selectable thought_level ({value!r})")
+
+        if category == "mode":
+            modes_block = self.session_state.get("modes") or {}
+            available = modes_block.get("availableModes") or []
+            if modes_block.get("currentModeId") == value:
+                return
+            if not any(isinstance(m, Mapping) and m.get("id") == value for m in available):
+                raise ACPError(f"mode {value!r} is unavailable")
+            await self.request("session/set_mode", {"sessionId": self.session_id, "modeId": value})
+            if isinstance(self.session_state.get("modes"), dict):
+                self.session_state["modes"]["currentModeId"] = value
+            return
+
+        models_block = self.session_state.get("models") or {}
+        available = models_block.get("availableModels") or []
+        if models_block.get("currentModelId") == value:
+            return
+        if not any(isinstance(m, Mapping) and m.get("modelId") == value for m in available):
+            raise ACPError(f"model {value!r} is unavailable")
+        await self.request("session/set_model", {"sessionId": self.session_id, "modelId": value})
+        if isinstance(self.session_state.get("models"), dict):
+            self.session_state["models"]["currentModelId"] = value
+
+    async def set_mode(self, mode: str | None) -> None:
+        """Apply a session permission mode if changed."""
+        if not mode:
+            return
+        await self._select_config("mode", mode)
+
+    async def set_model(self, model: str | None, thinking: str | None = None) -> None:
+        """Apply model and/or thinking level, handling both ``configOptions`` and legacy model IDs."""
+        if not model and not thinking:
+            return
+
+        model_option = self._find_config_option("model")
+        thought_option = self._find_config_option("thought_level")
+        full_ids = [
+            o["modelId"]
+            for o in self.available_models
+            if isinstance(o, Mapping) and isinstance(o.get("modelId"), str)
+        ]
+
+        embedded_effort: str | None = None
+        if model:
+            if model_option is not None:
+                base_values = options_flat(model_option.get("options") or [])
+                base_ids = [str(o["value"]) for o in base_values if "value" in o]
+                selected_base = model
+                if model not in base_ids:
+                    thought_values = (
+                        {str(o["value"]).casefold() for o in options_flat(thought_option.get("options") or []) if "value" in o}
+                        if thought_option is not None
+                        else set()
+                    )
+                    for base in sorted(base_ids, key=len, reverse=True):
+                        if model.startswith(f"{base}-"):
+                            suffix = model[len(base) + 1:]
+                            if model in full_ids or suffix.casefold() in thought_values:
+                                selected_base = base
+                                embedded_effort = suffix
+                                break
+                await self._select_config("model", selected_base)
+            else:
+                legacy_target = model
+                if thinking and f"{model}-{thinking}" in full_ids:
+                    legacy_target = f"{model}-{thinking}"
+                    thinking = None
+                await self._select_config("model", legacy_target)
+
+        effective_thinking = thinking or embedded_effort
+        if effective_thinking:
+            await self._select_config("thought_level", effective_thinking)
+
+    def prepare_for_turn(self) -> None:
+        """Reset per-turn cancellation latch before attaching a new turn handle."""
+        self._turn_cancelled = False
+
+    async def prompt(
+        self,
+        content_blocks: list[dict[str, Any]],
+        callbacks: TurnCallbacks | None = None,
+        inactivity_timeout: float = 1800.0,
+        keepalive_interval: float = 10.0,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> TurnResult:
+        """Send one ``session/prompt`` turn and stream updates until completion."""
+        if not self.session_id:
+            raise ACPError("Cannot prompt before start_session()")
+        if self._turn is not None:
+            raise ACPError("A turn is already running on this ACP session")
+        if self._turn_cancelled or (cancel_check is not None and cancel_check()):
+            self._turn_cancelled = True
+            return TurnResult(stop_reason="cancelled", interrupted=True)
+
+        cb = callbacks or TurnCallbacks()
+        turn = _TurnState(cb)
+        self._turn = turn
+        self.touch_activity()
+
+        blocks = list(content_blocks)
+        if self._pending_first_prompt:
+            blocks = [
+                {
+                    "type": "text",
+                    "text": f"<session_context>\n{self._pending_first_prompt}\n</session_context>",
+                },
+                *blocks,
+            ]
+
+        self._counter += 1
+        rid = self._counter
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._waiters[rid] = fut
+
+        try:
+            await self._send({
+                "id": rid,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": self.session_id,
+                    "prompt": blocks,
+                },
+            })
+            self._pending_first_prompt = None
+
+            last_keepalive = time.monotonic()
+            keepalive_step = max(0.05, float(keepalive_interval)) if keepalive_interval > 0 else 10.0
+            poll_slice = min(keepalive_step, 1.0)
+            if inactivity_timeout > 0:
+                poll_slice = min(poll_slice, max(0.05, inactivity_timeout / 4.0))
+
+            while not fut.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=poll_slice)
+                except TimeoutError:
+                    now = time.monotonic()
+                    if keepalive_interval > 0 and (now - last_keepalive) >= keepalive_interval:
+                        last_keepalive = now
+                        _safe_invoke(cb.on_keepalive)
+
+                    if self.waiting_for_user:
+                        # Pause inactivity timeout while waiting on interactive permission/elicitation.
+                        self._last_activity = now
+                        continue
+
+                    if inactivity_timeout > 0 and (now - self._last_activity) >= inactivity_timeout:
+                        turn.cancelled = True
+                        with suppress(Exception):
+                            await self.cancel_turn()
+                        raise ACPError(
+                            f"Antigravity turn timed out after {inactivity_timeout:.0f}s of inactivity"
+                        ) from None
+
+            result = fut.result()
+            stop_reason = str(result.get("stopReason") or result.get("stop_reason") or "")
+            if isinstance(result.get("usage"), Mapping):
+                merged_usage = dict(self.usage or {})
+                merged_usage.update(result["usage"])
+                self.usage = merged_usage
+
+            interrupted = turn.cancelled or stop_reason.lower() in (
+                "cancelled",
+                "canceled",
+                "interrupted",
+            )
+            return TurnResult(
+                text="".join(turn.text_parts),
+                reasoning="".join(turn.reasoning_parts),
+                stop_reason=stop_reason,
+                usage=dict(self.usage) if self.usage is not None else None,
+                tool_calls=list(turn.tool_calls.values()),
+                auto_approved=list(turn.auto_approved),
+                interrupted=interrupted,
+            )
+        finally:
+            self._waiters.pop(rid, None)
+            if not fut.done():
+                fut.cancel()
+            if self._turn is turn:
+                self._turn = None
+
+    async def cancel_turn(self) -> None:
+        """Cancel pending interactive requests and send ``session/cancel``."""
+        self._turn_cancelled = True
+        if self._turn is not None:
+            self._turn.cancelled = True
+
+        for rid, (kind, cancel_fut) in list(self._pending_interactions.items()):
+            payload = (
+                {"outcome": {"outcome": "cancelled"}}
+                if kind == "permission"
+                else {"action": "cancel"}
+            )
+            if self.is_alive:
+                with suppress(ACPError, OSError):
+                    await self._send_interaction_response(rid, payload)
+            else:
+                self._answered_requests.add(rid)
+            if not cancel_fut.done():
+                cancel_fut.set_result(None)
+
+        if self.session_id and self.is_alive:
+            with suppress(ACPError, OSError):
+                await self._send({
+                    "method": "session/cancel",
+                    "params": {"sessionId": self.session_id},
+                })
+
+    async def close(self) -> None:
+        """Close stdin, cancel background reader/stderr tasks, and terminate the process tree."""
+        self._closed = True
+        self._turn_cancelled = True
+        if self._turn is not None:
+            self._turn.cancelled = True
+        for _rid, (_kind, cancel_fut) in list(self._pending_interactions.items()):
+            if not cancel_fut.done():
+                cancel_fut.set_result(None)
+        self._pending_interactions.clear()
+        self._fail_waiters(ACPError("Antigravity ACP session closed"))
+
+        proc = self.proc
+        if proc is not None:
+            if proc.stdin is not None:
+                with suppress(Exception):
+                    proc.stdin.close()
+            if proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except TimeoutError:
+                    await terminate_process_tree(proc, grace_seconds=4.0)
+                else:
+                    await terminate_process_tree(proc, grace_seconds=0.1)
+
+        tasks = [
+            t
+            for t in (self._reader_task, self._stderr_task, *list(self._request_tasks))
+            if t is not None and not t.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        self._reader_task = None
+        self._stderr_task = None
+        self._request_tasks.clear()
+        self.proc = None
+
+
+def _extract_probe_models(session: ACPSession) -> list[dict[str, Any]]:
+    models: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    model_opt = session._find_config_option("model")
+    if model_opt is not None:
+        for opt in options_flat(model_opt.get("options") or []):
+            val = opt.get("value")
+            if isinstance(val, str) and val and val not in seen:
+                seen.add(val)
+                models.append({
+                    "id": val,
+                    "name": str(opt.get("name") or val),
+                    "description": str(opt.get("description") or ""),
+                    "current": val == model_opt.get("currentValue"),
+                })
+        if models:
+            return models
+
+    current_legacy = (session.session_state.get("models") or {}).get("currentModelId")
+    for item in session.available_models:
+        mid = item.get("modelId")
+        if isinstance(mid, str) and mid and mid not in seen:
+            seen.add(mid)
+            models.append({
+                "id": mid,
+                "name": str(item.get("name") or mid),
+                "description": str(item.get("description") or ""),
+                "current": mid == current_legacy,
+            })
+
+    return models
+
+
+def _extract_thinking_levels(session: ACPSession) -> list[str]:
+    opt = session._find_config_option("thought_level")
+    if opt is None:
+        return []
+    levels: list[str] = []
+    for item in options_flat(opt.get("options") or []):
+        val = item.get("value")
+        if isinstance(val, str) and val and val not in levels:
+            levels.append(val)
+    return levels
+
+
+async def probe_agy_metadata(
+    binary: str,
+    settings: PluginSettings | None = None,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """Run a zero-inference ``initialize`` + ``session/new`` probe against ``agy acp``."""
+    cfg = settings or PluginSettings()
+    started = time.monotonic()
+    result: dict[str, Any] = {
+        "available": False,
+        "logged_in": False,
+        "agent_version": "",
+        "tier": None,
+        "models": [],
+        "available_models": [],
+        "config_options": [],
+        "thinking_levels": [],
+        "error": None,
+    }
+
+    with tempfile.TemporaryDirectory(prefix="hermes-agy-probe-") as tmpdir:
+        session = ACPSession(binary, cfg, cwd=tmpdir)
+        try:
+            await session.open(cwd=tmpdir, timeout=timeout)
+            result["available"] = True
+            result["agent_version"] = str(session.agent_info.get("version") or "")
+
+            remaining = max(1.0, timeout - (time.monotonic() - started))
+            await session.start_session(cwd=tmpdir, mcp_servers=[], timeout=remaining)
+            result["logged_in"] = True
+            result["tier"] = session.tier
+            result["models"] = _extract_probe_models(session)
+            result["available_models"] = list(session.available_models)
+            result["config_options"] = list(session.config_options)
+            result["thinking_levels"] = _extract_thinking_levels(session)
+            return result
+        except ACPError as exc:
+            if session.agent_info:
+                result["available"] = True
+                result["agent_version"] = str(session.agent_info.get("version") or "")
+            if exc.is_auth_required:
+                result["available"] = True
+                result["logged_in"] = False
+            result["error"] = str(exc)
+            return result
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            result["available"] = False
+            result["logged_in"] = False
+            result["error"] = str(exc)
+            return result
+        except TimeoutError:
+            result["error"] = f"Antigravity probe timed out after {timeout:.0f}s"
+            return result
+        finally:
+            await session.close()

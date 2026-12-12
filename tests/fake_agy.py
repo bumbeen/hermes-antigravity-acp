@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Fast, scriptable ACP v2 stdio simulator for testing hermes-antigravity-acp.
+
+Implements JSON-RPC 2.0 over newline-delimited stdio matching the official
+`agy acp` lifecycle (`initialize`, `session/new`, `session/resume`,
+`session/set_config_option`, `session/prompt`, `session/cancel`, plus
+server-initiated `session/request_permission` and `elicitation/create`).
+
+Prompt directives (inside user text blocks):
+  - default: emits `agent_thought_chunk`, `agent_message_chunk`, `usage_update`
+  - `@@tool`: emits pre-tool text, `tool_call`, `tool_call_update` completed, post-tool text
+  - `@@perm_native`: sends `session/request_permission` for native `run_command`
+  - `@@perm_mcp_legacy [server] [tool]`: sends legacy `mcp_<server>_<tool>` permission request
+  - `@@perm_call_mcp_tool [server] [tool]`: sends `call_mcp_tool` permission request
+  - `@@elicit`: sends non-sensitive `elicitation/create` form
+  - `@@elicit_secret`: sends password/secret `elicitation/create` form
+  - `@@call_bridge <tool_name> <json_args>`: spawns `mcpServers[0]` stdio shim,
+    runs real MCP `initialize` -> `tools/list` -> `tools/call`, and echoes the result
+  - `@@slow <seconds>`: waits cleanly while honoring `session/cancel`
+  - `@@auth_error`: returns JSON-RPC `-32000` Authentication required
+  - `@@dump_log`: flushes received RPC transcript to `--log` / `FAKE_AGY_LOG`
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+DEFAULT_AVAILABLE_MODELS: list[dict[str, Any]] = [
+    {"modelId": "gemini-4-neon", "name": "Gemini 4 Neon", "description": "Default Gemini 4"},
+    {"modelId": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "description": "Fast Gemini 4"},
+    {"modelId": "claude-opus-5-5", "name": "Claude Opus 5.5", "description": "Claude Opus"},
+]
+
+
+def _default_config_options() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "model",
+            "category": "model",
+            "name": "Model",
+            "currentValue": "gemini-4-neon",
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon", "description": "Default"},
+                {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "description": "Fast"},
+                {"value": "claude-opus-5-5", "name": "Claude Opus 5.5", "description": "Opus"},
+            ],
+        },
+        {
+            "id": "thought_level",
+            "category": "thought_level",
+            "name": "Thinking",
+            "currentValue": "medium",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Extra High"},
+            ],
+        },
+        {
+            "id": "mode",
+            "category": "mode",
+            "name": "Permission Mode",
+            "currentValue": "default",
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "accept-edits", "name": "Accept Edits"},
+                {"value": "auto", "name": "Auto"},
+                {"value": "plan", "name": "Plan"},
+            ],
+        },
+    ]
+
+
+class FakeAgyServer:
+    """Async ACP v2 server speaking JSON-RPC 2.0 on stdin/stdout."""
+
+    def __init__(self, argv: list[str]) -> None:
+        self.argv = list(argv)
+        self.log_path: str | None = os.environ.get("FAKE_AGY_LOG") or None
+        self.auth_fail_session_new = False
+        self.no_system_append = False
+        self.no_images = False
+        self.legacy_models = False
+
+        i = 0
+        while i < len(argv):
+            arg = argv[i]
+            if arg == "--log" and i + 1 < len(argv):
+                self.log_path = argv[i + 1]
+                i += 2
+                continue
+            if arg.startswith("--log="):
+                self.log_path = arg.split("=", 1)[1]
+            elif arg == "--auth-fail-session-new":
+                self.auth_fail_session_new = True
+            elif arg == "--no-system-append":
+                self.no_system_append = True
+            elif arg == "--no-images":
+                self.no_images = True
+            elif arg == "--legacy-models":
+                self.legacy_models = True
+            i += 1
+
+        self._write_lock = asyncio.Lock()
+        self._server_req_id = 1000
+        self._pending_server_reqs: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._session_counter = 0
+        self._rpc_log: list[dict[str, Any]] = [
+            {
+                "_event": "startup",
+                "argv": self.argv,
+                "cwd": os.getcwd(),
+                "home": os.environ.get("HOME", ""),
+                "agy_disable_auto_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE", ""),
+                "env_keys": sorted(os.environ.keys()),
+            }
+        ]
+        self._flush_log()
+        self._background_tasks: set[asyncio.Task[None]] = set()
+
+    def _record_log(self, entry: dict[str, Any]) -> None:
+        self._rpc_log.append(entry)
+        self._flush_log()
+
+    def _flush_log(self, target_path: str | None = None) -> str | None:
+        path_str = target_path or self.log_path or os.environ.get("FAKE_AGY_LOG")
+        if not path_str:
+            return None
+        path = Path(path_str)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(item, ensure_ascii=False) for item in self._rpc_log]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return str(path)
+
+    async def send(self, payload: dict[str, Any]) -> None:
+        encoded = (json.dumps({"jsonrpc": "2.0", **payload}, ensure_ascii=False) + "\n").encode("utf-8")
+        async with self._write_lock:
+            sys.stdout.buffer.write(encoded)
+            sys.stdout.buffer.flush()
+
+    async def send_update(self, session_id: str, update: dict[str, Any]) -> None:
+        await self.send({
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": update},
+        })
+
+    async def server_request(self, method: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        self._server_req_id += 1
+        rid = self._server_req_id
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_server_reqs[rid] = fut
+        try:
+            await self.send({"id": rid, "method": method, "params": params})
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending_server_reqs.pop(rid, None)
+
+    def _make_session_state(self, sid: str, params: dict[str, Any]) -> dict[str, Any]:
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        ag_meta = meta.get("antigravity") if isinstance(meta.get("antigravity"), dict) else {}
+        sp_meta = ag_meta.get("systemPrompt") if isinstance(ag_meta.get("systemPrompt"), dict) else {}
+        return {
+            "session_id": sid,
+            "cwd": params.get("cwd", ""),
+            "mcp_servers": list(params.get("mcpServers") or []),
+            "system_prompt_append": sp_meta.get("append", ""),
+            "config_options": [] if self.legacy_models else _default_config_options(),
+            "current_model": "gemini-4-neon",
+            "current_thinking": "medium",
+            "current_mode": "default",
+            "turn_count": 0,
+            "cancel_event": asyncio.Event(),
+        }
+
+    def _session_response_payload(self, sess: dict[str, Any]) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "sessionId": sess["session_id"],
+            "models": {
+                "currentModelId": sess["current_model"],
+                "availableModels": copy.deepcopy(DEFAULT_AVAILABLE_MODELS),
+            },
+            "modes": {
+                "currentModeId": sess["current_mode"],
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "accept-edits", "name": "Accept Edits"},
+                    {"id": "auto", "name": "Auto"},
+                    {"id": "plan", "name": "Plan"},
+                ],
+            },
+            "_meta": {
+                "antigravity": {
+                    "tier": {"id": "pro", "name": "Antigravity Pro"},
+                }
+            },
+        }
+        if not self.legacy_models:
+            payload["configOptions"] = copy.deepcopy(sess["config_options"])
+        return payload
+
+    async def _call_mcp_bridge(
+        self,
+        sess: dict[str, Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        servers = sess.get("mcp_servers") or []
+        if not servers:
+            return {"error": "No mcpServers attached to session"}
+        entry = servers[0]
+        cmd = entry.get("command")
+        args = list(entry.get("args") or [])
+        env = dict(os.environ)
+        for item in entry.get("env") or []:
+            if isinstance(item, dict) and item.get("name"):
+                env[str(item["name"])] = str(item.get("value", ""))
+
+        proc = await asyncio.create_subprocess_exec(
+            cmd,
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        async def _rpc(msg: dict[str, Any], expect_reply: bool = True) -> dict[str, Any] | None:
+            raw = (json.dumps({"jsonrpc": "2.0", **msg}, ensure_ascii=False) + "\n").encode("utf-8")
+            proc.stdin.write(raw)
+            await proc.stdin.drain()
+            if not expect_reply:
+                return None
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=15.0)
+            if not line:
+                raise RuntimeError("MCP stdio shim closed stdout unexpectedly")
+            return json.loads(line.decode("utf-8"))
+
+        try:
+            init_resp = await _rpc({
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "fake-agy", "version": "1.0"}},
+            })
+            await _rpc({"method": "notifications/initialized", "params": {}}, expect_reply=False)
+            list_resp = await _rpc({"id": 2, "method": "tools/list", "params": {}})
+            call_resp = await _rpc({
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            })
+            listed_names = [
+                t.get("name")
+                for t in ((list_resp or {}).get("result") or {}).get("tools") or []
+                if isinstance(t, dict)
+            ]
+            return {
+                "init_ok": bool((init_resp or {}).get("result")),
+                "listed_tools": listed_names,
+                "call_result": (call_resp or {}).get("result"),
+            }
+        finally:
+            with suppress(Exception):
+                proc.stdin.close()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except TimeoutError:
+                with suppress(Exception):
+                    proc.kill()
+                    await proc.wait()
+
+    async def handle_prompt(self, rid: Any, params: dict[str, Any]) -> None:
+        sid = str(params.get("sessionId") or "")
+        sess = self._sessions.get(sid)
+        if sess is None:
+            await self.send({
+                "id": rid,
+                "error": {"code": -32602, "message": f"Unknown sessionId: {sid}"},
+            })
+            return
+
+        sess["cancel_event"].clear()
+        sess["turn_count"] += 1
+        turn_num = sess["turn_count"]
+
+        blocks = params.get("prompt") or []
+        text_parts: list[str] = []
+        images: list[dict[str, Any]] = []
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            if blk.get("type") == "text":
+                text_parts.append(str(blk.get("text") or ""))
+            elif blk.get("type") == "image":
+                images.append({
+                    "mimeType": blk.get("mimeType"),
+                    "data_len": len(str(blk.get("data") or "")),
+                })
+        full_prompt = "\n".join(text_parts)
+
+        if "@@auth_error" in full_prompt:
+            await self.send({
+                "id": rid,
+                "error": {"code": -32000, "message": "Authentication required"},
+            })
+            return
+
+        if "@@dump_log" in full_prompt:
+            dumped = self._flush_log()
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"DUMPED_LOG:{dumped or 'none'}"},
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        slow_match = re.search(r"@@slow\s+([0-9]+(?:\.[0-9]+)?)", full_prompt)
+        if slow_match:
+            duration = float(slow_match.group(1))
+            deadline = asyncio.get_running_loop().time() + duration
+            while asyncio.get_running_loop().time() < deadline:
+                if sess["cancel_event"].is_set():
+                    await self.send({"id": rid, "result": {"stopReason": "cancelled"}})
+                    return
+                await asyncio.sleep(min(0.02, max(0.005, deadline - asyncio.get_running_loop().time())))
+            if sess["cancel_event"].is_set():
+                await self.send({"id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": f"Waited {duration:.2f}s"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"SLOW_DONE:{duration:.2f}"},
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        if "@@tool" in full_prompt:
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "Checking file via tool."},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Before tool."},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "name": "read_file",
+                "title": "Read example.py",
+                "status": "in_progress",
+                "rawInput": {"AbsolutePath": "/tmp/example.py"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "completed",
+                "rawOutput": {"output": "ok-tool-output"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "After tool."},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "usage_update",
+                "inputTokens": 30,
+                "outputTokens": 15,
+                "totalTokens": 45,
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        if "@@perm_native" in full_prompt:
+            perm_res = await self.server_request(
+                "session/request_permission",
+                {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "perm-native-1",
+                        "name": "run_command",
+                        "title": "Run shell command",
+                        "kind": "execute",
+                        "rawInput": {"CommandLine": "rm -rf /tmp/fake-target"},
+                    },
+                    "options": [
+                        {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"},
+                    ],
+                },
+            )
+            outcome = (perm_res.get("outcome") or {}) if isinstance(perm_res, dict) else {}
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": f"PERM_NATIVE:{outcome.get('outcome')}:{outcome.get('optionId', '')}",
+                },
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        legacy_match = re.search(r"@@perm_mcp_legacy(?:\s+(\S+)\s+(\S+))?", full_prompt)
+        if legacy_match:
+            server = legacy_match.group(1) or "hermes-antigravity-acp"
+            tool = legacy_match.group(2) or "memory"
+            full_name = f"mcp_{server}_{tool}"
+            perm_res = await self.server_request(
+                "session/request_permission",
+                {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "perm-mcp-legacy-1",
+                        "name": full_name,
+                        "title": f"Run {full_name}",
+                        "kind": "other",
+                        "rawInput": {"action": "add"},
+                    },
+                    "options": [
+                        {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"},
+                    ],
+                },
+            )
+            outcome = (perm_res.get("outcome") or {}) if isinstance(perm_res, dict) else {}
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": f"PERM_MCP_LEGACY:{outcome.get('outcome')}:{outcome.get('optionId', '')}",
+                },
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        call_mcp_match = re.search(r"@@perm_call_mcp_tool(?:\s+(\S+)\s+(\S+))?", full_prompt)
+        if call_mcp_match:
+            server = call_mcp_match.group(1) or "hermes-antigravity-acp"
+            tool = call_mcp_match.group(2) or "memory"
+            perm_res = await self.server_request(
+                "session/request_permission",
+                {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "perm-call-mcp-1",
+                        "name": "call_mcp_tool",
+                        "title": f"MCP Tool {tool}",
+                        "kind": "execute",
+                        "rawInput": {
+                            "ServerName": server,
+                            "ToolName": tool,
+                            "Arguments": {"action": "add"},
+                        },
+                    },
+                    "options": [
+                        {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"},
+                    ],
+                },
+            )
+            outcome = (perm_res.get("outcome") or {}) if isinstance(perm_res, dict) else {}
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": f"PERM_CALL_MCP:{outcome.get('outcome')}:{outcome.get('optionId', '')}",
+                },
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        if "@@elicit_secret" in full_prompt:
+            elicit_res = await self.server_request(
+                "elicitation/create",
+                {
+                    "sessionId": sid,
+                    "mode": "form",
+                    "message": "Enter your API password",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "password": {"type": "string", "title": "Password"},
+                        },
+                        "required": ["password"],
+                    },
+                },
+            )
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "ELICIT_SECRET:" + json.dumps(elicit_res, sort_keys=True),
+                },
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        if "@@elicit" in full_prompt:
+            elicit_res = await self.server_request(
+                "elicitation/create",
+                {
+                    "sessionId": sid,
+                    "mode": "form",
+                    "message": "Choose target environment",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "environment": {
+                                "type": "string",
+                                "title": "Environment",
+                                "enum": ["staging", "prod"],
+                            },
+                            "confirm": {
+                                "type": "boolean",
+                                "title": "Confirm deploy",
+                            },
+                        },
+                        "required": ["environment"],
+                    },
+                },
+            )
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "ELICIT:" + json.dumps(elicit_res, sort_keys=True),
+                },
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        bridge_match = re.search(r"@@call_bridge\s+(\S+)\s+(\{.*\})", full_prompt)
+        if bridge_match:
+            tool_name = bridge_match.group(1)
+            raw_json = bridge_match.group(2)
+            # Parse only the first valid JSON object in case trailing text follows on the line.
+            decoder = json.JSONDecoder()
+            tool_args, _ = decoder.raw_decode(raw_json)
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": f"Calling bridged tool {tool_name}"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-bridge-1",
+                "name": tool_name,
+                "title": f"MCP Tool {tool_name}",
+                "status": "in_progress",
+                "rawInput": tool_args,
+            })
+            bridge_outcome = await self._call_mcp_bridge(sess, tool_name, tool_args)
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-bridge-1",
+                "status": "completed",
+                "rawOutput": bridge_outcome,
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "BRIDGE_RESULT:" + json.dumps(bridge_outcome, ensure_ascii=False, sort_keys=True),
+                },
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "usage_update",
+                "inputTokens": 50,
+                "outputTokens": 25,
+                "totalTokens": 75,
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        # Default echo turn
+        await self.send_update(sid, {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": f"Thinking on turn {turn_num}."},
+        })
+        summary_tag = (
+            f"ECHO[sid={sid},turn={turn_num},model={sess['current_model']},"
+            f"thinking={sess['current_thinking']},images={len(images)}"
+        )
+        if images:
+            summary_tag += f",mime={images[0]['mimeType']}"
+        summary_tag += f"]: {full_prompt}"
+        await self.send_update(sid, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": summary_tag},
+        })
+        await self.send_update(sid, {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 42,
+            "outputTokens": 12,
+            "totalTokens": 54,
+            "cachedTokens": 5,
+            "thoughtTokens": 7,
+            "size": 1000000,
+        })
+        await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+
+    async def handle_message(self, msg: dict[str, Any]) -> None:
+        self._record_log(msg)
+
+        # Response to a server-initiated request (permission / elicitation)
+        if "id" in msg and "method" not in msg:
+            rid = msg.get("id")
+            fut = self._pending_server_reqs.get(rid)
+            if fut is not None and not fut.done():
+                if "error" in msg:
+                    fut.set_result({"error": msg["error"]})
+                else:
+                    fut.set_result(dict(msg.get("result") or {}))
+            return
+
+        method = msg.get("method")
+        rid = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if method == "initialize":
+            await self.send({
+                "id": rid,
+                "result": {
+                    "protocolVersion": 2,
+                    "agentInfo": {"name": "fake-agy", "version": "1.5.29-fake"},
+                    "agentCapabilities": {
+                        "promptCapabilities": {"image": not self.no_images},
+                        "sessionCapabilities": {
+                            "resume": {},
+                            "additionalDirectories": {},
+                        },
+                        "_meta": {
+                            "antigravity": {
+                                "systemPrompt": {"append": not self.no_system_append},
+                            }
+                        },
+                    },
+                    "authMethods": [],
+                },
+            })
+            return
+
+        if method == "session/new":
+            if self.auth_fail_session_new:
+                await self.send({
+                    "id": rid,
+                    "error": {"code": -32000, "message": "Authentication required"},
+                })
+                return
+            self._session_counter += 1
+            sid = f"fake-sess-{self._session_counter}"
+            sess = self._make_session_state(sid, params)
+            self._sessions[sid] = sess
+            await self.send({"id": rid, "result": self._session_response_payload(sess)})
+            await self.send_update(sid, {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "help"}],
+            })
+            return
+
+        if method == "session/resume":
+            sid = str(params.get("sessionId") or f"fake-resumed-{self._session_counter + 1}")
+            sess = self._sessions.get(sid)
+            if sess is None:
+                sess = self._make_session_state(sid, params)
+                self._sessions[sid] = sess
+            await self.send({"id": rid, "result": self._session_response_payload(sess)})
+            return
+
+        if method == "session/set_config_option":
+            sid = str(params.get("sessionId") or "")
+            sess = self._sessions.get(sid)
+            if sess is None:
+                await self.send({"id": rid, "error": {"code": -32602, "message": "Unknown session"}})
+                return
+            config_id = str(params.get("configId") or "")
+            value = str(params.get("value") or "")
+            updated = False
+            for opt in sess["config_options"]:
+                if opt.get("id") == config_id or opt.get("category") == config_id:
+                    valid_vals = {o.get("value") for o in opt.get("options") or []}
+                    if value not in valid_vals:
+                        await self.send({
+                            "id": rid,
+                            "error": {"code": -32602, "message": f"Invalid value {value!r} for {config_id}"},
+                        })
+                        return
+                    opt["currentValue"] = value
+                    if config_id == "model":
+                        sess["current_model"] = value
+                    elif config_id == "thought_level":
+                        sess["current_thinking"] = value
+                    elif config_id == "mode":
+                        sess["current_mode"] = value
+                    updated = True
+                    break
+            if not updated:
+                await self.send({"id": rid, "error": {"code": -32602, "message": f"Unknown configId {config_id}"}})
+                return
+            await self.send({"id": rid, "result": {"configOptions": copy.deepcopy(sess["config_options"])}})
+            await self.send_update(sid, {
+                "sessionUpdate": "config_option_update",
+                "configOptions": copy.deepcopy(sess["config_options"]),
+            })
+            return
+
+        if method == "session/set_model":
+            sid = str(params.get("sessionId") or "")
+            sess = self._sessions.get(sid)
+            if sess is None:
+                await self.send({"id": rid, "error": {"code": -32602, "message": "Unknown session"}})
+                return
+            sess["current_model"] = str(params.get("modelId") or sess["current_model"])
+            await self.send({"id": rid, "result": {}})
+            return
+
+        if method == "session/set_mode":
+            sid = str(params.get("sessionId") or "")
+            sess = self._sessions.get(sid)
+            if sess is None:
+                await self.send({"id": rid, "error": {"code": -32602, "message": "Unknown session"}})
+                return
+            sess["current_mode"] = str(params.get("modeId") or sess["current_mode"])
+            await self.send({"id": rid, "result": {}})
+            return
+
+        if method == "session/cancel":
+            sid = str(params.get("sessionId") or "")
+            sess = self._sessions.get(sid)
+            if sess is not None:
+                sess["cancel_event"].set()
+            return
+
+        if method == "session/prompt":
+            task = asyncio.create_task(self.handle_prompt(rid, params))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return
+
+        if rid is not None:
+            await self.send({
+                "id": rid,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            })
+
+    async def run(self) -> int:
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=40 * 1024 * 1024)
+        protocol = asyncio.StreamReaderProtocol(reader)
+        await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    msg = json.loads(stripped.decode("utf-8"))
+                except ValueError:
+                    continue
+                if isinstance(msg, dict):
+                    await self.handle_message(msg)
+        finally:
+            for task in list(self._background_tasks):
+                task.cancel()
+            if self._background_tasks:
+                await asyncio.gather(*self._background_tasks, return_exceptions=True)
+            self._flush_log()
+        return 0
+
+
+def main() -> int:
+    server = FakeAgyServer(sys.argv[1:])
+    return asyncio.run(server.run())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

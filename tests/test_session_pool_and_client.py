@@ -1,0 +1,953 @@
+"""Tests for ACPSession, ACPSessionPool, and AntigravityACPClient end-to-end with fake_agy.py."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+import acp_protocol
+import client as acp_client_mod
+import session_pool as pool_mod
+
+
+class TestStreamingToolsUsageAndKeepalive:
+    def test_streaming_reasoning_content_post_tool_break_callbacks_and_usage(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-stream")
+        events: list[tuple[Any, ...]] = []
+        fake_agent = SimpleNamespace(
+            session_id="sess-stream-1",
+            task_id="task-stream-1",
+            tool_start_callback=lambda cid, name, args: events.append(("start", cid, name, args)),
+            tool_complete_callback=lambda cid, name, args, preview: events.append(("complete", cid, name, args, preview)),
+            tool_progress_callback=lambda kind, name, *_a, **kw: events.append(("progress", kind, name, kw.get("result"))),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {"role": "system", "content": "Be helpful."},
+                    {"role": "user", "content": "@@tool"},
+                ],
+                stream=True,
+                _acp_session_id="sess-stream-1",
+            )
+            chunks = list(stream)
+
+            reasoning = "".join(c.choices[0].delta.reasoning_content or "" for c in chunks)
+            content = "".join(c.choices[0].delta.content or "" for c in chunks)
+            final = chunks[-1]
+
+            assert reasoning == "Checking file via tool."
+            # Post-tool \n\n break inserted automatically between "Before tool." and "After tool."
+            assert content == "Before tool.\n\nAfter tool."
+            assert final.choices[0].finish_reason == "stop"
+            assert final.usage.prompt_tokens == 30
+            assert final.usage.completion_tokens == 15
+            assert final.usage.total_tokens == 45
+
+            assert ("start", "tc-1", "read_file", {"summary": "/tmp/example.py"}) in events
+            assert ("complete", "tc-1", "read_file", {"summary": "/tmp/example.py"}, "ok-tool-output") in events
+            assert any(e[0] == "progress" and e[1] == "tool.started" and e[2] == "read_file" for e in events)
+            assert any(e[0] == "progress" and e[1] == "tool.completed" and e[2] == "read_file" for e in events)
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_keepalive_chunks_and_cancel_during_slow_turn(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-slow")
+        orig_prompt = acp_protocol.ACPSession.prompt
+
+        # Use a short keepalive interval in test so keepalive chunks arrive quickly on a 0.35s slow turn.
+        async def _fast_keepalive_prompt(self: Any, content_blocks: Any, **kw: Any) -> Any:
+            kw["keepalive_interval"] = 0.08
+            return await orig_prompt(self, content_blocks, **kw)
+
+        monkeypatch.setattr(acp_protocol.ACPSession, "prompt", _fast_keepalive_prompt)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@slow 0.30"}],
+                stream=True,
+                _acp_session_id="sess-keepalive",
+            )
+            chunks = list(stream)
+            keepalives = [
+                c for c in chunks
+                if c.choices[0].delta.content is None
+                and c.choices[0].delta.reasoning_content is None
+                and c.choices[0].finish_reason is None
+            ]
+            assert len(keepalives) >= 1
+            text = "".join(c.choices[0].delta.content or "" for c in chunks)
+            assert "SLOW_DONE:0.30" in text
+
+            # Now test cancel() mid-turn during @@slow 0.8
+            cancel_stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@slow 0.80"}],
+                stream=True,
+                _acp_session_id="sess-cancel",
+            )
+            timer = threading.Timer(0.15, client.cancel)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                with pytest.raises(acp_client_mod.AntigravityTurnCancelled):
+                    list(cancel_stream)
+            finally:
+                timer.cancel()
+            assert (time.monotonic() - t0) < 0.7
+            # Confirm session/cancel was transmitted on the wire
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if any(entry.get("method") == "session/cancel" for entry in fake["read_log"]()):
+                    break
+                time.sleep(0.02)
+            assert any(entry.get("method") == "session/cancel" for entry in fake["read_log"]())
+        finally:
+            pool.shutdown_all_sync()
+
+
+class TestPersistenceDeltaModelSwitchingAndRewind:
+    def test_persistent_multi_turn_delta_and_live_model_reasoning_switching(
+        self,
+        make_fake_agy: Any,
+    ) -> None:
+        fake = make_fake_agy(name="agy-persist")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+            # Turn 1
+            r1 = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {"role": "system", "content": "System instructions."},
+                    {"role": "user", "content": "First user message ALPHA"},
+                ],
+                stream=False,
+                _acp_session_id="sess-multi",
+                _acp_reasoning_config={"effort": "low"},
+            )
+            t1 = r1.choices[0].message.content
+            assert "turn=1" in t1
+            assert "model=gemini-4-neon" in t1
+            assert "thinking=low" in t1
+            assert "First user message ALPHA" in t1
+
+            # Turn 2: switch model & reasoning effort live on the SAME ACP session!
+            r2 = client.chat.completions.create(
+                model="claude-opus-5-5",
+                messages=[
+                    {"role": "system", "content": "System instructions."},
+                    {"role": "user", "content": "First user message ALPHA"},
+                    {"role": "assistant", "content": t1},
+                    {"role": "user", "content": "Second user message BETA"},
+                ],
+                stream=False,
+                _acp_session_id="sess-multi",
+                _acp_reasoning_config={"effort": "high"},
+            )
+            t2 = r2.choices[0].message.content
+            assert "turn=2" in t2
+            assert "model=claude-opus-5-5" in t2
+            assert "thinking=high" in t2
+            assert "Second user message BETA" in t2
+            # Turn 2 prompt MUST contain ONLY Turn 2 (no Turn 1 text or history seed!)
+            assert "First user message ALPHA" not in t2
+            assert "<prior_conversation_context>" not in t2
+
+            log = fake["read_log"]()
+            session_news = [m for m in log if m.get("method") == "session/new"]
+            prompts = [m for m in log if m.get("method") == "session/prompt"]
+            config_sets = [m for m in log if m.get("method") == "session/set_config_option"]
+
+            assert len(session_news) == 1
+            assert len(prompts) == 2
+            prompt2_text = " ".join(b.get("text", "") for b in prompts[1]["params"]["prompt"])
+            assert "Second user message BETA" in prompt2_text
+            assert "First user message ALPHA" not in prompt2_text
+            assert any(
+                c["params"]["configId"] == "model" and c["params"]["value"] == "claude-opus-5-5"
+                for c in config_sets
+            )
+            assert any(
+                c["params"]["configId"] == "thought_level" and c["params"]["value"] == "high"
+                for c in config_sets
+            )
+
+            # Turn 3 with rewound/compacted history (assistant reply altered) -> fresh session + condensed history seed
+            r3 = client.chat.completions.create(
+                model="claude-opus-5-5",
+                messages=[
+                    {"role": "system", "content": "System instructions."},
+                    {"role": "user", "content": "Compacted summary"},
+                    {"role": "assistant", "content": "Compacted assistant acknowledgment"},
+                    {"role": "user", "content": "Third message GAMMA"},
+                ],
+                stream=False,
+                _acp_session_id="sess-multi",
+            )
+            t3 = r3.choices[0].message.content
+            assert "turn=1" in t3  # Fresh ACP session started
+            assert "<prior_conversation_context>" in t3
+            assert "Compacted summary" in t3
+            assert "Third message GAMMA" in t3
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_base64_image_url_forwarded_as_acp_image_block(
+        self,
+        make_fake_agy: Any,
+    ) -> None:
+        fake = make_fake_agy(name="agy-vision")
+        pool = pool_mod.ACPSessionPool()
+        b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Describe this pixel"},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+                        ],
+                    }
+                ],
+                stream=False,
+                _acp_session_id="sess-vision",
+            )
+            assert "images=1,mime=image/png" in resp.choices[0].message.content
+            prompts = [m for m in fake["read_log"]() if m.get("method") == "session/prompt"]
+            blocks = prompts[-1]["params"]["prompt"]
+            assert any(
+                b.get("type") == "image" and b.get("mimeType") == "image/png" and b.get("data") == b64_png
+                for b in blocks
+            )
+        finally:
+            pool.shutdown_all_sync()
+
+
+class TestAuxCallsPoolLimitsProfileIsolationAndReaper:
+    def test_aux_call_ephemeral_no_mcp_and_refusal_when_disabled(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        fake = make_fake_agy(name="agy-aux")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            resp = client.chat.completions.create(
+                model="gemini-4-hydrogen",
+                messages=[{"role": "user", "content": "Generate a 3-word title"}],
+                stream=False,
+                _acp_is_aux=True,
+            )
+            assert "Generate a 3-word title" in resp.choices[0].message.content
+            # Aux turns must NOT linger in the persistent session pool and must attach ZERO MCP servers
+            assert pool.list_session_keys() == []
+            session_news = [m for m in fake["read_log"]() if m.get("method") == "session/new"]
+            assert len(session_news) == 1
+            assert session_news[0]["params"]["mcpServers"] == []
+
+            # Now disable aux calls in config.yaml and confirm AntigravityAuxDisabled is raised
+            hermes_home = isolated_hermes_env["hermes_home"]
+            (hermes_home / "config.yaml").write_text(
+                "plugins:\n"
+                "  entries:\n"
+                "    antigravity-acp:\n"
+                "      settings:\n"
+                "        allow_aux_calls: false\n",
+                encoding="utf-8",
+            )
+            with pytest.raises(acp_client_mod.AntigravityAuxDisabled):
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen",
+                    messages=[{"role": "user", "content": "Summarize"}],
+                    stream=False,
+                    _acp_is_aux=True,
+                )
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_auth_error_propagates_with_code_32000(self, make_fake_agy: Any) -> None:
+        fake = make_fake_agy(name="agy-auth-err")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            with pytest.raises(acp_protocol.ACPError) as exc_info:
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": "@@auth_error"}],
+                    stream=False,
+                    _acp_session_id="sess-auth",
+                )
+            assert exc_info.value.code == -32000
+            assert exc_info.value.is_auth_required is True
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_max_concurrent_sessions_lru_eviction_and_busy_error(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        fake = make_fake_agy(name="agy-cap")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        (hermes_home / "config.yaml").write_text(
+            "plugins:\n"
+            "  entries:\n"
+            "    antigravity-acp:\n"
+            "      settings:\n"
+            "        max_concurrent_sessions: 2\n",
+            encoding="utf-8",
+        )
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            home_key = pool_mod.resolve_home_key(hermes_home)
+
+            # Open 2 idle sessions: s1 (oldest), s2 (newer)
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "hi s1"}],
+                stream=False,
+                _acp_session_id="s1",
+            )
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "hi s2"}],
+                stream=False,
+                _acp_session_id="s2",
+            )
+            assert set(pool.list_session_keys()) == {(home_key, "s1"), (home_key, "s2")}
+
+            # Opening s3 evicts LRU idle session s1
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "hi s3"}],
+                stream=False,
+                _acp_session_id="s3",
+            )
+            assert set(pool.list_session_keys()) == {(home_key, "s2"), (home_key, "s3")}
+
+            # Now occupy both slots with in-flight slow turns and verify a 3rd raises ACPError("session pool is full")
+            errors: list[Exception] = []
+            started_streams: list[Any] = []
+
+            def _run_slow(sid: str) -> None:
+                try:
+                    s = client.chat.completions.create(
+                        model="gemini-4-neon",
+                        messages=[{"role": "user", "content": "@@slow 0.50"}],
+                        stream=True,
+                        _acp_session_id=sid,
+                    )
+                    started_streams.append(s)
+                    list(s)
+                except Exception as exc:
+                    errors.append(exc)
+
+            t_a = threading.Thread(target=_run_slow, args=("busy-a",))
+            t_b = threading.Thread(target=_run_slow, args=("busy-b",))
+            t_a.start()
+            t_b.start()
+
+            # Wait until both busy sessions are marked in_use in the pool
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with pool._lock:
+                    in_use_count = sum(1 for s in pool._sessions.values() if s.in_use)
+                if in_use_count == 2:
+                    break
+                time.sleep(0.02)
+            assert in_use_count == 2
+
+            with pytest.raises(acp_protocol.ACPError, match="session pool is full"):
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": "hi busy-c"}],
+                    stream=False,
+                    _acp_session_id="busy-c",
+                )
+
+            t_a.join(timeout=5.0)
+            t_b.join(timeout=5.0)
+            assert errors == []
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_per_profile_isolation_and_idle_ttl_reaping(
+        self,
+        make_fake_agy: Any,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-profile-reap")
+        profile_a = tmp_path / "profile_a"
+        profile_b = tmp_path / "profile_b"
+        profile_a.mkdir()
+        profile_b.mkdir()
+
+        pool = pool_mod.ACPSessionPool(reaper_interval=0.2)
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+            # Same session_id across two different HERMES_HOME profiles MUST create two distinct pooled sessions
+            monkeypatch.setenv("HERMES_HOME", str(profile_a))
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "from profile A"}],
+                stream=False,
+                _acp_session_id="shared-sid",
+            )
+            monkeypatch.setenv("HERMES_HOME", str(profile_b))
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "from profile B"}],
+                stream=False,
+                _acp_session_id="shared-sid",
+            )
+
+            key_a = (pool_mod.resolve_home_key(profile_a), "shared-sid")
+            key_b = (pool_mod.resolve_home_key(profile_b), "shared-sid")
+            assert key_a != key_b
+            assert set(pool.list_session_keys()) == {key_a, key_b}
+
+            # Age profile A's session past its TTL and trigger reaping
+            with pool._lock:
+                sess_a = pool._sessions[key_a]
+                sess_a.last_used_monotonic = time.monotonic() - (sess_a.settings.session_idle_ttl_seconds + 60)
+
+            pool.run_sync(pool._reap_idle_sessions(), timeout=5.0)
+            assert pool.list_session_keys() == [key_b]
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_end_to_end_fake_agy_permission_and_elicitation_directives(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-perm-elicit")
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+
+        fake_agent = SimpleNamespace(
+            session_id="sess-perm-e2e",
+            approval_callback=lambda *_a, **_kw: "deny",
+            clarify_callback=lambda _qs: {
+                "outcome": "submitted",
+                "answers": {"q0": "prod", "q1": "Yes"},
+            },
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+            # Native tool escalates to approval_callback -> denied -> reject_once
+            r_native = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@perm_native"}],
+                stream=False,
+                _acp_session_id="sess-perm-e2e",
+            )
+            assert "PERM_NATIVE:selected:reject_once" in r_native.choices[0].message.content
+
+            # Trusted bridge legacy & modern MCP calls auto-approve without invoking approval_callback
+            r_legacy = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@perm_mcp_legacy"}],
+                stream=False,
+                _acp_session_id="sess-perm-legacy",
+            )
+            assert "PERM_MCP_LEGACY:selected:allow_once" in r_legacy.choices[0].message.content
+
+            r_modern = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@perm_call_mcp_tool"}],
+                stream=False,
+                _acp_session_id="sess-perm-modern",
+            )
+            assert "PERM_CALL_MCP:selected:allow_once" in r_modern.choices[0].message.content
+
+            # Elicitation non-secret -> accepted via clarify_callback; secret -> auto-declined
+            r_elicit = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@elicit"}],
+                stream=False,
+                _acp_session_id="sess-elicit-ok",
+            )
+            assert '"action": "accept"' in r_elicit.choices[0].message.content
+            assert '"environment": "prod"' in r_elicit.choices[0].message.content
+
+            r_secret = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@elicit_secret"}],
+                stream=False,
+                _acp_session_id="sess-elicit-secret",
+            )
+            assert '"action": "decline"' in r_secret.choices[0].message.content
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_acp_session_resume_and_dump_log_directive(
+        self,
+        make_fake_agy: Any,
+        tmp_path: Path,
+    ) -> None:
+        fake = make_fake_agy(name="agy-resume")
+
+        async def _run() -> None:
+            sess = acp_protocol.ACPSession(str(fake["binary"]), cwd=tmp_path)
+            await sess.open(cwd=tmp_path)
+            try:
+                res = await sess.start_session(
+                    cwd=tmp_path,
+                    resume_session_id="prev-acp-session-42",
+                )
+                assert sess.session_id == "prev-acp-session-42"
+                assert res["sessionId"] == "prev-acp-session-42"
+                turn_res = await sess.prompt([{"type": "text", "text": "@@dump_log"}])
+                assert f"DUMPED_LOG:{fake['log_path']}" in turn_res.text
+            finally:
+                await sess.close()
+
+        asyncio.run(_run())
+        methods = [m.get("method") for m in fake["read_log"]() if "method" in m]
+        assert "session/resume" in methods
+
+    def test_async_client_create_streaming_and_non_streaming(self, make_fake_agy: Any) -> None:
+        fake = make_fake_agy(name="agy-async")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+            async def _exercise() -> tuple[str, str]:
+                stream = await client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": "Async stream hello"}],
+                    stream=True,
+                    _acp_session_id="sess-async-1",
+                )
+                parts: list[str] = []
+                async with stream:
+                    async for chunk in stream:
+                        if chunk.choices[0].delta.content:
+                            parts.append(chunk.choices[0].delta.content)
+
+                non_stream = await client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": "Async non-stream hello"}],
+                    stream=False,
+                    _acp_session_id="sess-async-2",
+                )
+                return "".join(parts), non_stream.choices[0].message.content
+
+            streamed_text, non_stream_text = asyncio.run(_exercise())
+            assert "Async stream hello" in streamed_text
+            assert "Async non-stream hello" in non_stream_text
+        finally:
+            pool.shutdown_all_sync()
+
+
+class TestAuditHardeningRegressions:
+    def test_zero_spurious_session_cancel_on_normal_streamed_and_non_streamed_turns(
+        self,
+        make_fake_agy: Any,
+    ) -> None:
+        fake = make_fake_agy(name="agy-no-spurious-cancel")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+            # 1. Normal streamed turn with explicit close()
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "normal stream"}],
+                stream=True,
+                _acp_session_id="sess-clean-stream",
+            )
+            with stream:
+                chunks = list(stream)
+            assert any(c.choices[0].finish_reason == "stop" for c in chunks)
+
+            # 2. Normal non-streamed turn
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "normal non-stream"}],
+                stream=False,
+                _acp_session_id="sess-clean-nonstream",
+            )
+            assert "normal non-stream" in resp.choices[0].message.content
+
+            time.sleep(0.1)
+            cancels = [m for m in fake["read_log"]() if m.get("method") == "session/cancel"]
+            assert cancels == []
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_cancel_during_pending_permission_unwinds_and_rejects_late_requests(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-cancel-perm")
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+
+        entered_gate = threading.Event()
+        release_gate = threading.Event()
+
+        def _blocking_approval(*_args: Any, **_kw: Any) -> str:
+            entered_gate.set()
+            release_gate.wait(timeout=5.0)
+            return "once"
+
+        fake_agent = SimpleNamespace(
+            session_id="sess-cancel-perm",
+            approval_callback=_blocking_approval,
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@perm_native"}],
+                stream=True,
+                _acp_session_id="sess-cancel-perm",
+            )
+
+            def _cancel_once_blocked() -> None:
+                assert entered_gate.wait(timeout=3.0)
+                client.cancel()
+
+            canceller = threading.Thread(target=_cancel_once_blocked, daemon=True)
+            canceller.start()
+
+            t0 = time.monotonic()
+            try:
+                with pytest.raises(acp_client_mod.AntigravityTurnCancelled):
+                    list(stream)
+            finally:
+                elapsed = time.monotonic() - t0
+                release_gate.set()
+                canceller.join(timeout=2.0)
+
+            # Unwound promptly without waiting 5s for the blocked executor thread!
+            assert elapsed < 2.0
+
+            # Also verify an ACPSession with _turn_cancelled=True immediately cancels incoming permissions
+            # without ever invoking auto_permission.
+            auto_called = False
+
+            def _auto(_call: Any, _opts: Any) -> str:
+                nonlocal auto_called
+                auto_called = True
+                return "allow_once"
+
+            async def _check_cancelled_guard() -> dict[str, Any]:
+                sess = acp_protocol.ACPSession(str(fake["binary"]), auto_permission=_auto)
+                sess._turn_cancelled = True
+                return await sess._handle_permission_request(
+                    99,
+                    {
+                        "toolCall": {"name": "call_mcp_tool", "rawInput": {"ServerName": "s", "ToolName": "t"}},
+                        "options": [{"optionId": "allow_once", "kind": "allow_once"}],
+                    },
+                )
+
+            out = asyncio.run(_check_cancelled_guard())
+            assert out == {"outcome": {"outcome": "cancelled"}}
+            assert auto_called is False
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_aborted_turn_sets_needs_reset_and_next_turn_starts_fresh_session(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        fake = make_fake_agy(name="agy-needs-reset")
+        pool = pool_mod.ACPSessionPool()
+        key = (pool_mod.resolve_home_key(isolated_hermes_env["hermes_home"]), "sess-abort-reset")
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@slow 0.80"}],
+                stream=True,
+                _acp_session_id="sess-abort-reset",
+            )
+
+            captured_first: list[Any] = []
+
+            # Wait until session/prompt has actually reached fake_agy before cancelling.
+            def _cancel_after_prompt() -> None:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if any(m.get("method") == "session/prompt" for m in fake["read_log"]()):
+                        break
+                    time.sleep(0.02)
+                with pool._lock:
+                    if key in pool._sessions:
+                        captured_first.append(pool._sessions[key])
+                client.cancel()
+
+            canceller = threading.Thread(target=_cancel_after_prompt, daemon=True)
+            canceller.start()
+            try:
+                with pytest.raises(acp_client_mod.AntigravityTurnCancelled):
+                    list(stream)
+            finally:
+                canceller.join(timeout=3.0)
+
+            assert len(captured_first) == 1
+            first_pooled = captured_first[0]
+            assert first_pooled.needs_reset is True
+
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "fresh after abort"}],
+                stream=False,
+                _acp_session_id="sess-abort-reset",
+            )
+            assert "turn=1" in resp.choices[0].message.content
+            assert "fresh after abort" in resp.choices[0].message.content
+
+            with pool._lock:
+                second_pooled = pool._sessions[key]
+            assert second_pooled is not first_pooled
+            assert second_pooled.acp is not first_pooled.acp
+            assert first_pooled.acp.is_alive is False
+            assert second_pooled.acp.is_alive is True
+            assert second_pooled.needs_reset is False
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_concurrent_creation_hard_cap_and_build_catalog_offloaded_off_loop(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-race-offload")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        (hermes_home / "config.yaml").write_text(
+            "plugins:\n"
+            "  entries:\n"
+            "    antigravity-acp:\n"
+            "      settings:\n"
+            "        max_concurrent_sessions: 1\n",
+            encoding="utf-8",
+        )
+
+        import hermes_bridge_tools
+        orig_build = hermes_bridge_tools.build_catalog
+        catalog_threads: list[str] = []
+
+        def _spy_build_catalog(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+            catalog_threads.append(threading.current_thread().name)
+            return orig_build(*args, **kwargs)
+
+        monkeypatch.setattr(hermes_bridge_tools, "build_catalog", _spy_build_catalog)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            outcomes: list[Any] = []
+            barrier = threading.Barrier(2, timeout=5.0)
+
+            def _worker(sid: str) -> None:
+                barrier.wait()
+                try:
+                    res = client.chat.completions.create(
+                        model="gemini-4-neon",
+                        messages=[{"role": "user", "content": "@@slow 0.25"}],
+                        stream=False,
+                        _acp_session_id=sid,
+                    )
+                    outcomes.append(("ok", res.choices[0].message.content))
+                except Exception as exc:
+                    outcomes.append(("err", exc))
+
+            t1 = threading.Thread(target=_worker, args=("cap-1",))
+            t2 = threading.Thread(target=_worker, args=("cap-2",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=8.0)
+            t2.join(timeout=8.0)
+
+            assert len(outcomes) == 2
+            ok_count = sum(1 for k, _ in outcomes if k == "ok")
+            err_list = [v for k, v in outcomes if k == "err"]
+            assert ok_count == 1
+            assert len(err_list) == 1
+            assert isinstance(err_list[0], acp_protocol.ACPError)
+            assert "session pool is full" in str(err_list[0])
+            assert len(pool.list_session_keys()) <= 1
+            # build_catalog MUST have run off the shared asyncio loop thread
+            assert catalog_threads
+            assert all(name != "hermes-antigravity-acp-loop" for name in catalog_threads)
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_cancel_mid_set_model_blocks_prompt_and_releases_turn_lock(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-cancel-set-model-slow")
+        orig_set_model = acp_protocol.ACPSession.set_model
+        entered_set_model = threading.Event()
+        release_set_model = threading.Event()
+
+        async def _delayed_set_model(self_sess: Any, model: Any, thinking: Any = None) -> None:
+            # Delay only the post-attach turn-level set_model (which passes clamped thinking).
+            if thinking is not None and not entered_set_model.is_set():
+                entered_set_model.set()
+                await asyncio.to_thread(release_set_model.wait, 2.0)
+            await orig_set_model(self_sess, model, thinking)
+
+        monkeypatch.setattr(acp_protocol.ACPSession, "set_model", _delayed_set_model)
+
+        pool = pool_mod.ACPSessionPool()
+        key = (pool_mod.resolve_home_key(isolated_hermes_env["hermes_home"]), "sess-cancel-sm")
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@slow 2.0"}],
+                stream=True,
+                _acp_session_id="sess-cancel-sm",
+                _acp_reasoning_config={"effort": "low"},
+            )
+
+            def _fire_cancel_mid_set_model() -> None:
+                assert entered_set_model.wait(timeout=3.0)
+                client.cancel()
+                release_set_model.set()
+
+            canceller = threading.Thread(target=_fire_cancel_mid_set_model, daemon=True)
+            canceller.start()
+            t0 = time.monotonic()
+            try:
+                with pytest.raises(acp_client_mod.AntigravityTurnCancelled):
+                    list(stream)
+            finally:
+                elapsed = time.monotonic() - t0
+                release_set_model.set()
+                canceller.join(timeout=3.0)
+
+            assert elapsed < 1.5
+            # Wait briefly for producer cleanup to release turn_lock
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with pool._lock:
+                    pooled = pool._sessions.get(key)
+                if pooled is not None and not pooled.in_use and not pooled.turn_lock.locked():
+                    break
+                time.sleep(0.02)
+
+            with pool._lock:
+                pooled = pool._sessions.get(key)
+            assert pooled is not None
+            assert pooled.in_use is False
+            assert pooled.turn_lock.locked() is False
+
+            # Zero session/prompt RPCs may have been sent to fake_agy!
+            prompts = [m for m in fake["read_log"]() if m.get("method") == "session/prompt"]
+            assert prompts == [], f"cancelled turn must not dispatch session/prompt; saw {prompts}"
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_cancel_mid_set_model_prevents_post_cancel_mcp_auto_approval(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-cancel-set-model-perm")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        (hermes_home / "config.yaml").write_text(
+            "plugins:\n"
+            "  entries:\n"
+            "    antigravity-acp:\n"
+            "      settings:\n"
+            "        auto_approve_mcp: true\n"
+            "        auto_approve_servers: [github]\n",
+            encoding="utf-8",
+        )
+
+        orig_set_model = acp_protocol.ACPSession.set_model
+        entered_set_model = threading.Event()
+        release_set_model = threading.Event()
+
+        async def _delayed_set_model(self_sess: Any, model: Any, thinking: Any = None) -> None:
+            if thinking is not None and not entered_set_model.is_set():
+                entered_set_model.set()
+                await asyncio.to_thread(release_set_model.wait, 2.0)
+            await orig_set_model(self_sess, model, thinking)
+
+        monkeypatch.setattr(acp_protocol.ACPSession, "set_model", _delayed_set_model)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@perm_mcp_legacy"}],
+                stream=True,
+                _acp_session_id="sess-cancel-sm-perm",
+                _acp_reasoning_config={"effort": "low"},
+            )
+
+            def _fire_cancel_mid_set_model() -> None:
+                assert entered_set_model.wait(timeout=3.0)
+                client.cancel()
+                release_set_model.set()
+
+            canceller = threading.Thread(target=_fire_cancel_mid_set_model, daemon=True)
+            canceller.start()
+            try:
+                with pytest.raises(acp_client_mod.AntigravityTurnCancelled):
+                    list(stream)
+            finally:
+                release_set_model.set()
+                canceller.join(timeout=3.0)
+
+            time.sleep(0.15)
+            log = fake["read_log"]()
+            prompts = [m for m in log if m.get("method") == "session/prompt"]
+            perm_reqs = [m for m in log if m.get("method") == "session/request_permission"]
+            assert prompts == [], f"cancelled turn must not send session/prompt; saw {prompts}"
+            assert perm_reqs == [], f"cancelled turn must not trigger MCP approvals; saw {perm_reqs}"
+        finally:
+            pool.shutdown_all_sync()

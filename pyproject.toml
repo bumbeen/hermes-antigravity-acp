@@ -1,0 +1,6 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not live_agy'"
+markers = [
+    "live_agy: read-only zero-inference probes against the locally installed `agy` CLI",
+]

@@ -1,0 +1,345 @@
+"""Real stock Hermes v1.0.0 integration tests (provider discovery, AIAgent E2E, and live agy probe)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+from typing import Any
+
+import pytest
+
+from agent.memory_manager import MemoryManager
+from agent.memory_provider import MemoryProvider
+from agent.turn_api_call import _should_stream
+import providers
+from run_agent import AIAgent
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _install_plugin_symlink(hermes_home: Path) -> Path:
+    dest = hermes_home / "plugins" / "model-providers" / "antigravity-acp"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        dest.symlink_to(PLUGIN_ROOT)
+    providers.refresh_bound_home()
+    return dest
+
+
+class _RecordingMemoryProvider(MemoryProvider):
+    """Mock external MemoryProvider exercising system prompt, prefetch, sync_turn, and on_memory_write."""
+
+    def __init__(self) -> None:
+        self.prefetch_calls: list[tuple[str, str]] = []
+        self.sync_calls: list[tuple[str, str, str]] = []
+        self.memory_writes: list[tuple[str, str, str, dict[str, Any]]] = []
+
+    @property
+    def name(self) -> str:
+        return "recording-ext-memory"
+
+    def is_available(self) -> bool:
+        return True
+
+    def initialize(self, session_id: str, **kwargs: Any) -> None:
+        del session_id, kwargs
+
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        return []
+
+    def system_prompt_block(self) -> str:
+        return "EXT_MEMORY_SYSTEM_PROMPT_MARKER: external provider active."
+
+    def prefetch(self, query: str, *, session_id: str = "") -> str:
+        self.prefetch_calls.append((query, session_id))
+        return f"EXT_PREFETCH_MARKER for query={query[:40]}"
+
+    def sync_turn(
+        self,
+        user_content: str,
+        assistant_content: str,
+        *,
+        session_id: str = "",
+        **kwargs: Any,
+    ) -> None:
+        del kwargs
+        self.sync_calls.append((user_content, assistant_content, session_id))
+
+    def on_memory_write(
+        self,
+        action: str,
+        target: str,
+        content: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self.memory_writes.append((action, target, content, dict(metadata or {})))
+
+
+class TestStockHermesPluginIntegration:
+    def test_provider_discovery_profile_and_streaming_gate(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        hermes_home = isolated_hermes_env["hermes_home"]
+        fake = make_fake_agy(name="agy-discovery")
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake["binary"]))
+
+        _install_plugin_symlink(hermes_home)
+        profile = providers.get_provider_profile("antigravity-acp")
+        assert profile is not None
+        assert profile.name == "antigravity-acp"
+        assert profile.auth_type == "external_process"
+        assert profile.supports_streaming is True
+        assert profile.strict_client is True
+        assert any(p.name == "antigravity-acp" for p in providers.list_providers())
+
+        # Verify zero-inference metadata probe & model discovery through the loaded profile
+        status = profile.setup_status(force_refresh=True)
+        assert status["available"] is True
+        assert status["logged_in"] is True
+        assert status["plan"] == "Antigravity Pro"
+
+        discovered = profile.discover_models(force_refresh=True)
+        assert discovered is not None
+        assert any(row["id"] == "gemini-4-neon" for row in discovered)
+        fetched = profile.fetch_models()
+        assert fetched is not None
+        assert "gemini-4-neon" in fetched
+
+        # Verify AIAgent constructs the plugin client and _should_stream(agent) is True
+        agent = AIAgent(
+            provider="antigravity-acp",
+            model="gemini-4-neon",
+            session_id="sess-stream-gate",
+            quiet_mode=True,
+            skip_memory=True,
+            skip_context_files=True,
+            skip_background_review=True,
+        )
+        assert _should_stream(agent) is True
+
+        # Verify build_api_kwargs_extras and classify_api_error on the registered profile
+        _, top_main = profile.build_api_kwargs_extras(
+            session_id="s-1",
+            cwd="/tmp",
+            reasoning_config={"effort": "high"},
+        )
+        assert top_main["_acp_is_aux"] is False
+        assert top_main["_acp_session_id"] == "s-1"
+        assert top_main["_acp_reasoning_config"] == {"effort": "high"}
+
+        _, top_aux = profile.build_api_kwargs_extras(task="title")
+        assert top_aux["_acp_is_aux"] is True
+
+        assert profile.classify_api_error is not None
+        assert profile.classify_api_error(RuntimeError("Authentication required"))["reason"] == "auth_permanent"
+        assert profile.classify_api_error(RuntimeError("429 Too Many Requests"))["reason"] == "rate_limit"
+        assert profile.classify_api_error(RuntimeError("Turn timed out after 30s"))["reason"] == "timeout"
+        assert profile.classify_api_error(RuntimeError("model 'foo' is unavailable"))["reason"] == "model_not_found"
+
+        import client as acp_client_mod
+        cancel_verdict = profile.classify_api_error(acp_client_mod.AntigravityTurnCancelled("cancelled"))
+        assert cancel_verdict is not None
+        assert cancel_verdict["retryable"] is False
+        assert cancel_verdict["should_fallback"] is False
+        assert cancel_verdict["reason"] != "timeout"
+
+        from agent.error_classifier import classify_api_error as hermes_classify
+        classified = hermes_classify(
+            acp_client_mod.AntigravityTurnCancelled("cancelled"),
+            provider="antigravity-acp",
+            model="gemini-4-neon",
+        )
+        assert classified.retryable is False
+        assert classified.should_fallback is False
+
+    def test_settings_binary_works_end_to_end_without_env_override(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+    ) -> None:
+        hermes_home = isolated_hermes_env["hermes_home"]
+        fake = make_fake_agy(name="agy-from-settings")
+        (hermes_home / "config.yaml").write_text(
+            "plugins:\n"
+            "  entries:\n"
+            "    antigravity-acp:\n"
+            "      settings:\n"
+            f"        binary: {json.dumps(str(fake['binary']))}\n",
+            encoding="utf-8",
+        )
+        _install_plugin_symlink(hermes_home)
+        profile = providers.get_provider_profile("antigravity-acp")
+        assert profile is not None
+        assert profile.process_command == str(fake["binary"])
+
+        status = profile.setup_status(force_refresh=True)
+        assert status["available"] is True
+        assert status["logged_in"] is True
+
+        agent = AIAgent(
+            provider="antigravity-acp",
+            model="gemini-4-neon",
+            session_id="sess-settings-bin",
+            quiet_mode=True,
+            skip_memory=True,
+            skip_context_files=True,
+            skip_background_review=True,
+        )
+        res = agent.run_conversation("hello from settings.binary")
+        assert "hello from settings.binary" in (res.get("final_response") or "")
+
+    def test_real_aiagent_multi_turn_memory_bridge_and_desktop_callbacks(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        hermes_home = isolated_hermes_env["hermes_home"]
+        fake = make_fake_agy(name="agy-e2e")
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake["binary"]))
+
+        # Seed SOUL.md, MEMORY.md, USER.md in the isolated HERMES_HOME
+        (hermes_home / "SOUL.md").write_text(
+            "SOUL_MARKER_ALPHA: You are a calm, precise test assistant.\n",
+            encoding="utf-8",
+        )
+        mem_dir = hermes_home / "memories"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "MEMORY.md").write_text("MEMORY_MARKER_BETA: Repo uses pytest.\n", encoding="utf-8")
+        (mem_dir / "USER.md").write_text("USER_MARKER_GAMMA: Likes brief answers.\n", encoding="utf-8")
+
+        _install_plugin_symlink(hermes_home)
+
+        ext_mem = _RecordingMemoryProvider()
+        mem_manager = MemoryManager()
+        mem_manager.add_provider(ext_mem)
+
+        stream_chunks: list[str] = []
+        reasoning_chunks: list[str] = []
+        tool_starts: list[tuple[str, str, Any]] = []
+        tool_completes: list[tuple[str, str, Any, Any]] = []
+
+        agent = AIAgent(
+            provider="antigravity-acp",
+            model="gemini-4-neon",
+            session_id="sess-aiagent-e2e",
+            quiet_mode=True,
+            load_soul_identity=True,
+            skip_memory=False,
+            skip_context_files=False,
+            skip_background_review=True,
+            memory_manager=mem_manager,
+            reasoning_callback=lambda text: reasoning_chunks.append(text),
+            tool_start_callback=lambda cid, name, args: tool_starts.append((cid, name, args)),
+            tool_complete_callback=lambda cid, name, args, res: tool_completes.append((cid, name, args, res)),
+        )
+
+        # Turn 1: invoke real mcp_stdio_shim -> LoopbackMCPBridge -> agent._memory_store + MemoryProvider.on_memory_write
+        turn1_prompt = (
+            '@@call_bridge memory {"action": "add", "target": "memory", '
+            '"content": "BRIDGE_WRITTEN_FACT_123"}'
+        )
+        res1 = agent.run_conversation(
+            turn1_prompt,
+            stream_callback=lambda delta: stream_chunks.append(delta),
+        )
+        mem_manager.flush_pending()
+
+        final1 = res1.get("final_response") or ""
+        assert "BRIDGE_RESULT:" in final1
+        bridge_json = json.loads(final1.split("BRIDGE_RESULT:", 1)[1])
+        assert bridge_json["init_ok"] is True
+        assert "memory" in bridge_json["listed_tools"]
+        assert bridge_json["call_result"]["isError"] is False
+
+        # Verify built-in memory store (live entries + on-disk MEMORY.md) AND external MemoryProvider.on_memory_write both received the write!
+        assert any("BRIDGE_WRITTEN_FACT_123" in entry for entry in agent._memory_store.memory_entries)
+        assert "BRIDGE_WRITTEN_FACT_123" in (mem_dir / "MEMORY.md").read_text(encoding="utf-8")
+        assert any(
+            action == "add" and target == "memory" and "BRIDGE_WRITTEN_FACT_123" in content
+            for action, target, content, _ in ext_mem.memory_writes
+        )
+
+        # Verify Desktop/TUI hooks all fired cleanly
+        assert "".join(stream_chunks)
+        assert any("Calling bridged tool memory" in chunk for chunk in reasoning_chunks)
+        assert any(name == "memory" for _, name, _ in tool_starts)
+        assert any(name == "memory" for _, name, _, _ in tool_completes)
+
+        # Verify SOUL.md + MEMORY.md + USER.md + external MemoryProvider.system_prompt_block in session/new append
+        log_after_t1 = fake["read_log"]()
+        session_news = [m for m in log_after_t1 if m.get("method") == "session/new"]
+        assert len(session_news) == 1
+        appended_sys = (
+            session_news[0]["params"]
+            .get("_meta", {})
+            .get("antigravity", {})
+            .get("systemPrompt", {})
+            .get("append", "")
+        )
+        assert "SOUL_MARKER_ALPHA" in appended_sys
+        assert "MEMORY_MARKER_BETA" in appended_sys
+        assert "USER_MARKER_GAMMA" in appended_sys
+        assert "EXT_MEMORY_SYSTEM_PROMPT_MARKER" in appended_sys
+
+        # Verify prefetch flowed into the user prompt (<memory-context>) and sync_turn fired ONCE
+        prompts_t1 = [m for m in log_after_t1 if m.get("method") == "session/prompt"]
+        assert len(prompts_t1) == 1
+        prompt1_text = " ".join(b.get("text", "") for b in prompts_t1[0]["params"]["prompt"])
+        assert "<memory-context>" in prompt1_text
+        assert "EXT_PREFETCH_MARKER" in prompt1_text
+        assert len(ext_mem.sync_calls) == 1
+
+        # Turn 2: reuse SAME ACP session, send ONLY Turn 2's prompt, sync_turn fires ONCE more
+        res2 = agent.run_conversation(
+            "Turn two follow-up QUESTION_OMEGA",
+            conversation_history=res1.get("messages"),
+            stream_callback=lambda delta: stream_chunks.append(delta),
+        )
+        mem_manager.flush_pending()
+
+        final2 = res2.get("final_response") or ""
+        assert "turn=2" in final2
+        assert "QUESTION_OMEGA" in final2
+
+        log_after_t2 = fake["read_log"]()
+        session_news_t2 = [m for m in log_after_t2 if m.get("method") == "session/new"]
+        prompts_t2 = [m for m in log_after_t2 if m.get("method") == "session/prompt"]
+        assert len(session_news_t2) == 1  # Same persistent ACP session reused!
+        assert len(prompts_t2) == 2
+        prompt2_text = " ".join(b.get("text", "") for b in prompts_t2[1]["params"]["prompt"])
+        assert "QUESTION_OMEGA" in prompt2_text
+        assert "BRIDGE_WRITTEN_FACT_123" not in prompt2_text
+        assert "<prior_conversation_context>" not in prompt2_text
+        assert len(ext_mem.sync_calls) == 2  # Exactly once per turn, zero double-sync
+
+
+@pytest.mark.live_agy
+class TestLiveAgyZeroInferenceProbe:
+    def test_live_agy_setup_status_and_model_discovery(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if not shutil.which("agy"):
+            pytest.skip("`agy` CLI is not installed on PATH")
+
+        # Let real `agy` read the OS user's normal Antigravity login while HERMES_HOME remains isolated.
+        monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_USE_ENV_HOME", raising=False)
+        _install_plugin_symlink(isolated_hermes_env["hermes_home"])
+
+        profile = providers.get_provider_profile("antigravity-acp")
+        assert profile is not None
+
+        status = profile.setup_status(timeout=20.0, force_refresh=True)
+        assert status["available"] is True
+        assert status["logged_in"] is True, f"agy not logged in: {status}"
+
+        models = profile.discover_models(timeout=20.0, force_refresh=False)
+        assert isinstance(models, list) and len(models) > 0
+        fetched = profile.fetch_models(timeout=20.0, force_refresh=False)
+        assert isinstance(fetched, list) and len(fetched) == len(models)
+        assert all(isinstance(mid, str) and mid for mid in fetched)

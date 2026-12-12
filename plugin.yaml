@@ -1,0 +1,148 @@
+name: antigravity-acp
+kind: model-provider
+version: 0.1.0
+manifest_version: 2
+description: >-
+  Google Antigravity ACP model provider — drives the official, unmodified `agy acp` CLI over
+  persistent stateful Agent Client Protocol sessions using your normal OS user Antigravity login,
+  bridging selected Hermes tools over local MCP.
+author: Hermes Antigravity ACP Contributors
+license: MIT
+tags: [model-provider, antigravity, gemini, acp]
+requires_hermes: ">=1.0.0"
+platforms: []
+optional_env:
+  - HERMES_ANTIGRAVITY_ACP_COMMAND
+  - AGY_COMMAND
+  - HERMES_ANTIGRAVITY_ACP_ARGS
+external_dependencies:
+  - name: agy
+    check: "agy --version"
+    install: "Install Google Antigravity CLI and run `agy login`"
+config_schema:
+  binary:
+    type: string
+    default: ""
+    label: Antigravity CLI binary
+    description: >-
+      Optional path or command name for the official `agy` binary. Leave empty to discover `agy`
+      from HERMES_ANTIGRAVITY_ACP_COMMAND, AGY_COMMAND, or PATH.
+  default_model:
+    type: string
+    default: ""
+    label: Default model
+    description: >-
+      Default Antigravity model ID to select when a Hermes turn does not specify one. Leave empty
+      to use the model selected in your Antigravity CLI profile.
+  default_thinking:
+    type: string
+    default: ""
+    choices: ["", "low", "medium", "high", "xhigh"]
+    label: Default thinking level
+    description: >-
+      Default Antigravity thinking / reasoning effort level (`low`, `medium`, `high`, `xhigh`).
+      Leave empty to keep the model's default effort.
+  default_mode:
+    type: string
+    default: "default"
+    choices: ["default", "accept-edits", "auto", "plan"]
+    label: Default ACP permission mode
+    description: >-
+      Antigravity ACP session mode (`default`, `accept-edits`, `auto`, or `plan`).
+  gemini_dir:
+    type: string
+    default: ""
+    label: Custom Antigravity / Gemini directory
+    description: >-
+      Optional directory passed to `agy acp --gemini-dir`. Leave empty to use your standard user
+      Antigravity directory (`~/.gemini`).
+  include_default_customizations:
+    type: bool
+    default: false
+    label: Include default Antigravity customizations
+    description: >-
+      When false (recommended), passes `--include-default-customizations=false` so Hermes owns
+      session instructions and bridged tools cleanly without double-loading Antigravity user rules.
+  workspace_dir:
+    type: string
+    default: ""
+    label: Default workspace directory
+    description: >-
+      Fallback working directory for ACP sessions when no session CWD is available. Leave empty to
+      use `<hermes_home>/plugin-data/antigravity-acp/workspace`.
+  hermes_tools:
+    type: list
+    default: []
+    label: Bridged Hermes tools
+    description: >-
+      Explicit list of Hermes tool names to expose to Antigravity over the local MCP bridge. Leave
+      empty to expose the curated default set of Hermes-unique tools (memory, skills, cron, web,
+      media, browser). Native file/shell/subagent tools are never bridged.
+  extra_mcp_servers:
+    type: list
+    default: []
+    label: Extra ACP MCP servers
+    description: >-
+      Additional MCP server definitions (ACP `mcpServers` entries) passed directly to `agy acp`
+      alongside the Hermes bridge server.
+  bridged_mcp_servers:
+    type: list
+    default: []
+    label: Bridged Hermes MCP servers
+    description: >-
+      Names of MCP servers configured in Hermes `mcp_servers` whose tools should also be bridged
+      into Antigravity sessions.
+  auto_approve_mcp:
+    type: bool
+    default: true
+    label: Auto-approve bridged Hermes MCP calls
+    description: >-
+      Automatically approve Antigravity permission prompts for tools hosted on the local Hermes
+      MCP bridge (except tools listed in `ask_tools`).
+  auto_approve_servers:
+    type: list
+    default: []
+    label: Auto-approved MCP server names
+    description: >-
+      Additional MCP server names whose tool permission requests may be approved automatically
+      (still honoring `ask_tools`).
+  ask_tools:
+    type: list
+    default: ["computer_use", "browser_vault"]
+    label: Always-ask tools
+    description: >-
+      Tool names that always require explicit interactive user confirmation even when auto-approval
+      is enabled for their MCP server.
+  max_concurrent_sessions:
+    type: int
+    default: 4
+    label: Maximum concurrent ACP sessions
+    description: >-
+      Maximum number of live `agy acp` sessions held open concurrently in one Hermes process.
+  session_idle_ttl_seconds:
+    type: int
+    default: 1800
+    label: Idle session TTL (seconds)
+    description: >-
+      Seconds an idle persistent ACP session remains open before being closed cleanly.
+  turn_inactivity_timeout_seconds:
+    type: int
+    default: 1800
+    label: Turn inactivity timeout (seconds)
+    description: >-
+      Maximum seconds without any ACP session update before an active turn times out (paused while
+      waiting for interactive user permission or elicitation input).
+  aux_model:
+    type: string
+    default: ""
+    label: Auxiliary task model
+    description: >-
+      Optional Antigravity model ID used for Hermes auxiliary calls (titles, summaries, memory
+      helpers). Leave empty to inherit the active session model.
+  allow_aux_calls:
+    type: bool
+    default: true
+    label: Allow auxiliary model calls
+    description: >-
+      Permit Hermes auxiliary tasks (such as session titling or summarization) to run through this
+      provider.

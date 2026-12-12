@@ -1,0 +1,856 @@
+"""Persistent per-profile ACP session pool and dedicated background asyncio loop.
+
+Owns the background event-loop thread, strict ``(hermes_home_key, session_id)``
+isolation, history-continuity / system-prompt divergence detection, concurrency
+caps with LRU idle eviction, idle TTL reaping, ephemeral auxiliary turns, and
+``atexit`` teardown.
+"""
+from __future__ import annotations
+
+import asyncio
+import atexit
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import asynccontextmanager, suppress
+import contextvars
+from dataclasses import dataclass, field
+import hashlib
+import json
+import logging
+from pathlib import Path
+import tempfile
+import threading
+import time
+from typing import Any
+
+# Dual top-level imports: Hermes loads plugins as a dynamic package, whereas
+# standalone tests import flat modules directly. Resolved once at import time
+# so plugin re-discovery never breaks relative imports inside methods.
+try:
+    from . import acp_protocol as _acp_protocol
+    from . import config as _config
+    from . import hermes_bridge_tools as _bridge_tools
+    from . import mcp_bridge as _mcp_bridge
+except ImportError:
+    import acp_protocol as _acp_protocol
+    import config as _config
+    import hermes_bridge_tools as _bridge_tools
+    import mcp_bridge as _mcp_bridge
+
+ACPError = _acp_protocol.ACPError
+ACPSession = _acp_protocol.ACPSession
+ElicitationHandler = _acp_protocol.ElicitationHandler
+PermissionHandler = _acp_protocol.PermissionHandler
+TurnCallbacks = _acp_protocol.TurnCallbacks
+TurnResult = _acp_protocol.TurnResult
+PluginSettings = _config.PluginSettings
+LoopbackMCPBridge = _mcp_bridge.LoopbackMCPBridge
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_home_key(hermes_home: Path | str | None = None) -> str:
+    """Return a canonical profile-isolation key for *hermes_home*."""
+    resolved = _config.resolve_hermes_home(hermes_home)
+    try:
+        from hermes_constants import hermes_home_key
+        return str(hermes_home_key(resolved))
+    except Exception:
+        try:
+            return str(resolved.resolve())
+        except OSError:
+            return str(resolved)
+
+
+def fingerprint_text(text: str | None) -> str:
+    """Return a stable SHA-256 hex digest for text comparison."""
+    normalized = (text or "").strip()
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _normalize_content_for_fp(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping):
+                kind = item.get("type")
+                if kind == "text":
+                    txt = str(item.get("text") or "").strip()
+                    if txt:
+                        parts.append(txt)
+                elif kind == "image_url":
+                    url = str((item.get("image_url") or {}).get("url") or "")
+                    parts.append(f"[img:{hashlib.sha256(url.encode('utf-8', errors='replace')).hexdigest()[:16]}]")
+                elif kind == "image":
+                    data = str(item.get("data") or "")
+                    parts.append(f"[img:{hashlib.sha256(data.encode('utf-8', errors='replace')).hexdigest()[:16]}]")
+            elif isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+        return "\n".join(parts).strip()
+    return str(content).strip()
+
+
+def fingerprint_assistant_text(content: Any) -> str:
+    """Return a storage-normalized fingerprint for an assistant reply."""
+    normalized = _normalize_content_for_fp(content)
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
+
+
+def last_assistant_fingerprint(messages: Sequence[Mapping[str, Any]]) -> str:
+    """Return the fingerprint of the most recent assistant message in *messages*, or ``""``."""
+    for msg in reversed(messages):
+        if isinstance(msg, Mapping) and msg.get("role") == "assistant":
+            return fingerprint_assistant_text(msg.get("content"))
+    return ""
+
+
+def _settings_session_fingerprint(
+    settings: PluginSettings,
+    binary: str,
+    cwd: Path,
+    extra_mcp_entries: Sequence[Mapping[str, Any]],
+) -> str:
+    payload = {
+        "binary": str(binary),
+        "cwd": str(cwd),
+        "gemini_dir": settings.gemini_dir,
+        "include_default_customizations": settings.include_default_customizations,
+        "hermes_tools": list(settings.resolved_hermes_tools()),
+        "bridged_mcp_servers": list(settings.bridged_mcp_servers),
+        "extra_mcp_entries": list(extra_mcp_entries),
+        "auto_approve_mcp": settings.auto_approve_mcp,
+        "auto_approve_servers": list(settings.auto_approve_servers),
+        "ask_tools": list(settings.ask_tools),
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _load_hermes_config(hermes_home: Path | None = None) -> Mapping[str, Any]:
+    if hermes_home is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+            cfg = load_config_readonly()
+            if isinstance(cfg, Mapping):
+                return cfg
+        except Exception:
+            pass
+    home = _config.resolve_hermes_home(hermes_home)
+    cfg = _config._load_yaml_file(home / "config.yaml")
+    return cfg if isinstance(cfg, Mapping) else {}
+
+
+class _AsyncLoopThread:
+    """Lazy-started dedicated daemon thread hosting an asyncio event loop."""
+
+    def __init__(self, name: str = "hermes-antigravity-acp-loop") -> None:
+        self._name = name
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._stopped = False
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            with suppress(Exception):
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            with suppress(Exception):
+                loop.close()
+
+    def ensure_started(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and not self._loop.is_closed() and self._thread is not None and self._thread.is_alive():
+                return self._loop
+            self._stopped = False
+            self._ready.clear()
+            self._loop = None
+            thread = threading.Thread(target=self._run_loop, name=self._name, daemon=True)
+            self._thread = thread
+            thread.start()
+        self._ready.wait(timeout=10.0)
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            raise RuntimeError("Failed to start Antigravity ACP background event loop")
+        return loop
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return (
+                self._loop is not None
+                and not self._loop.is_closed()
+                and self._thread is not None
+                and self._thread.is_alive()
+            )
+
+    def submit(self, coro: Awaitable[Any]) -> Future[Any]:
+        loop = self.ensure_started()
+        return asyncio.run_coroutine_threadsafe(coro, loop)  # type: ignore[arg-type]
+
+    def run_sync(self, coro: Awaitable[Any], timeout: float | None = None) -> Any:
+        fut = self.submit(coro)
+        return fut.result(timeout=timeout)
+
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+            self._stopped = True
+        if loop is not None and not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+
+@dataclass
+class PooledACPSession:
+    """One live persistent ``agy acp`` session bound to ``(hermes_home_key, session_id)``."""
+
+    key: tuple[str, str]
+    acp: ACPSession
+    bridge: LoopbackMCPBridge
+    settings: PluginSettings
+    cwd: Path
+    extra_servers: tuple[str, ...]
+    turn_lock: asyncio.Lock
+    system_prompt_fp: str
+    config_fp: str = ""
+    binary: str = ""
+    committed_history_count: int = 0
+    committed_last_assistant_fp: str = ""
+    last_used_monotonic: float = field(default_factory=time.monotonic)
+    acp_session_id: str | None = None
+    catalog_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
+    in_use: bool = False
+    needs_reset: bool = False
+    _catalog_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _auto_permission_fn: PermissionHandler | None = field(default=None, repr=False)
+    _interactive_permission_fn: PermissionHandler | None = field(default=None, repr=False)
+    _elicitation_fn: ElicitationHandler | None = field(default=None, repr=False)
+
+    def touch(self) -> None:
+        self.last_used_monotonic = time.monotonic()
+
+    def refresh_catalog(self, agent: Any = None) -> dict[str, dict[str, Any]]:
+        """Rebuild and cache the Hermes tool catalog for this session."""
+        fresh = _bridge_tools.build_catalog(self.settings, agent)
+        with self._catalog_lock:
+            self.catalog_cache = fresh
+            return dict(fresh)
+
+    async def arefresh_catalog(
+        self,
+        agent: Any = None,
+        turn_ctx: contextvars.Context | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Offload ``build_catalog`` onto an executor thread so the shared loop stays responsive."""
+        loop = asyncio.get_running_loop()
+        if turn_ctx is not None:
+            ctx_copy = turn_ctx.copy()
+            return await loop.run_in_executor(
+                None,
+                lambda: ctx_copy.run(self.refresh_catalog, agent),
+            )
+        return await loop.run_in_executor(None, self.refresh_catalog, agent)
+
+    def get_catalog_snapshot(self, agent: Any = None) -> dict[str, dict[str, Any]]:
+        """Return a thread-safe snapshot of the cached catalog, building if empty."""
+        with self._catalog_lock:
+            if self.catalog_cache:
+                return dict(self.catalog_cache)
+        return self.refresh_catalog(agent)
+
+    def bind_turn_handlers(
+        self,
+        *,
+        auto_permission: PermissionHandler | None,
+        interactive_permission: PermissionHandler | None,
+        elicitation_handler: ElicitationHandler | None,
+    ) -> None:
+        self._auto_permission_fn = auto_permission
+        self._interactive_permission_fn = interactive_permission
+        self._elicitation_fn = elicitation_handler
+
+    def clear_turn_handlers(self) -> None:
+        self._auto_permission_fn = None
+        self._interactive_permission_fn = None
+        self._elicitation_fn = None
+
+    def mark_committed(self, prior_message_count: int, assistant_text: str) -> None:
+        """Advance delta tracking after a successful turn completes.
+
+        Records the history size Hermes will pass on the *next* turn (all prior
+        non-system messages + the user turn just sent + the assistant reply).
+        """
+        self.committed_history_count = prior_message_count + 2
+        self.committed_last_assistant_fp = fingerprint_assistant_text(assistant_text)
+        self.touch()
+
+    async def close(self) -> None:
+        """Tear down both the ``ACPSession`` subprocess and the loopback MCP bridge."""
+        self.clear_turn_handlers()
+        with suppress(Exception):
+            await self.acp.close()
+        with suppress(Exception):
+            self.bridge.stop()
+
+
+class ACPSessionPool:
+    """Process-wide pool of persistent per-profile ``agy acp`` sessions."""
+
+    def __init__(self, *, reaper_interval: float = 15.0) -> None:
+        self._loop_thread = _AsyncLoopThread()
+        self._lock = threading.Lock()
+        self._sessions: dict[tuple[str, str], PooledACPSession] = {}
+        self._creating_keys: set[tuple[str, str]] = set()
+        self._key_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._lock_refs: dict[tuple[str, str], int] = {}
+        self._reaper_interval = max(0.2, float(reaper_interval))
+        self._reaper_task: asyncio.Task[None] | None = None
+
+    @property
+    def loop_thread(self) -> _AsyncLoopThread:
+        return self._loop_thread
+
+    def submit(self, coro: Awaitable[Any]) -> Future[Any]:
+        return self._loop_thread.submit(coro)
+
+    def run_sync(self, coro: Awaitable[Any], timeout: float | None = None) -> Any:
+        return self._loop_thread.run_sync(coro, timeout=timeout)
+
+    def _drop_unused_key_lock_locked(self, key: tuple[str, str]) -> None:
+        """Delete per-key lock only when no caller currently holds or awaits it."""
+        if (
+            self._lock_refs.get(key, 0) <= 0
+            and key not in self._sessions
+            and key not in self._creating_keys
+        ):
+            self._key_locks.pop(key, None)
+            self._lock_refs.pop(key, None)
+
+    @asynccontextmanager
+    async def _acquire_key_lock(self, key: tuple[str, str]) -> AsyncIterator[None]:
+        # Called on the pool's event loop. Refcounting guarantees reaper/eviction
+        # never drops a lock while another coroutine holds or awaits it.
+        with self._lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._key_locks[key] = lock
+            self._lock_refs[key] = self._lock_refs.get(key, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            with self._lock:
+                remaining = self._lock_refs.get(key, 1) - 1
+                if remaining <= 0:
+                    self._lock_refs.pop(key, None)
+                    self._drop_unused_key_lock_locked(key)
+                else:
+                    self._lock_refs[key] = remaining
+
+    def _ensure_reaper_running(self) -> None:
+        # Must be called on the pool's event loop.
+        if self._reaper_task is not None and not self._reaper_task.done():
+            return
+        self._reaper_task = asyncio.create_task(self._reaper_loop(), name="acp-session-reaper")
+
+    async def _reaper_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self._reaper_interval)
+                await self._reap_idle_sessions()
+        except asyncio.CancelledError:
+            raise
+
+    async def _reap_idle_sessions(self) -> None:
+        now = time.monotonic()
+        expired: list[PooledACPSession] = []
+        with self._lock:
+            for key, sess in list(self._sessions.items()):
+                ttl = sess.settings.session_idle_ttl_seconds
+                if not sess.in_use and not sess.turn_lock.locked():
+                    if not sess.acp.is_alive or (now - sess.last_used_monotonic) >= ttl:
+                        expired.append(self._sessions.pop(key))
+                        self._drop_unused_key_lock_locked(key)
+        for sess in expired:
+            logger.debug("antigravity-acp: reaping idle session %s", sess.key)
+            await sess.close()
+
+    def _is_reusable(
+        self,
+        pooled: PooledACPSession,
+        *,
+        binary: str,
+        cwd: Path,
+        system_prompt_fp: str,
+        config_fp: str,
+        prior_messages: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        if pooled.needs_reset:
+            return False
+        if not pooled.acp.is_alive or not pooled.bridge.is_running:
+            return False
+        if pooled.binary != binary or pooled.cwd != cwd or pooled.config_fp != config_fp:
+            return False
+        if pooled.system_prompt_fp != system_prompt_fp:
+            return False
+
+        prior_count = len(prior_messages)
+        if pooled.committed_history_count == 0:
+            return prior_count == 0
+        if prior_count != pooled.committed_history_count:
+            return False
+        if pooled.committed_last_assistant_fp:
+            if last_assistant_fingerprint(prior_messages) != pooled.committed_last_assistant_fp:
+                return False
+        return True
+
+    async def _reserve_creation_slot(
+        self,
+        max_concurrent: int,
+        *,
+        key: tuple[str, str],
+    ) -> None:
+        """Atomically enforce ``max_concurrent_sessions`` and reserve ``key`` in ``_creating_keys``."""
+        evict_list: list[PooledACPSession] = []
+        with self._lock:
+            other_sessions = [
+                (k, s)
+                for k, s in self._sessions.items()
+                if k != key
+            ]
+            other_creating = {k for k in self._creating_keys if k != key}
+            # Count unique occupied/in-flight slots outside `key`.
+            occupied_other_keys = {k for k, _ in other_sessions} | other_creating
+            overflow = len(occupied_other_keys) - (max_concurrent - 1)
+            if overflow > 0:
+                idle_candidates = sorted(
+                    (
+                        (s.last_used_monotonic, k, s)
+                        for k, s in other_sessions
+                        if k not in other_creating and not s.in_use and not s.turn_lock.locked()
+                    ),
+                    key=lambda item: item[0],
+                )
+                if len(idle_candidates) < overflow:
+                    raise ACPError(
+                        f"Antigravity ACP session pool is full ({max_concurrent} active sessions); "
+                        "wait for an active turn to finish or raise max_concurrent_sessions."
+                    )
+                for _, evict_key, evict_sess in idle_candidates[:overflow]:
+                    self._sessions.pop(evict_key, None)
+                    self._drop_unused_key_lock_locked(evict_key)
+                    evict_list.append(evict_sess)
+            self._creating_keys.add(key)
+
+        for sess in evict_list:
+            logger.debug("antigravity-acp: evicting oldest idle session %s for capacity", sess.key)
+            await sess.close()
+
+    async def ensure_session(
+        self,
+        *,
+        home_key: str,
+        session_id: str,
+        settings: PluginSettings,
+        binary: str,
+        cwd: Path,
+        system_prompt: str,
+        prior_messages: Sequence[Mapping[str, Any]],
+        model: str | None = None,
+        thinking: str | None = None,
+        mode: str | None = None,
+        extra_args: tuple[str, ...] | None = None,
+        agent: Any = None,
+        hermes_home: Path | None = None,
+        turn_ctx: contextvars.Context | None = None,
+    ) -> tuple[PooledACPSession, bool]:
+        """Return ``(pooled_session, needs_history_seed)`` on the pool's event loop.
+
+        Reuses a healthy matching session, or cleanly replaces a dead/diverged
+        session while signaling ``needs_history_seed=True`` when prior turns
+        must be condensed into the fresh session's opening prompt.
+        """
+        key = (home_key, session_id)
+        system_fp = fingerprint_text(system_prompt)
+
+        extra_mcp_entries: list[dict[str, Any]] = []
+        if settings.extra_mcp_servers:
+            hermes_cfg = _load_hermes_config(hermes_home)
+            extra_mcp_entries = _bridge_tools.build_extra_mcp_servers(
+                hermes_cfg,
+                settings.extra_mcp_servers,
+            )
+        extra_server_names = tuple(
+            str(entry["name"])
+            for entry in extra_mcp_entries
+            if isinstance(entry, Mapping) and entry.get("name")
+        )
+        config_fp = _settings_session_fingerprint(settings, binary, cwd, extra_mcp_entries)
+
+        async with self._acquire_key_lock(key):
+            existing: PooledACPSession | None
+            with self._lock:
+                existing = self._sessions.get(key)
+
+            if existing is not None and self._is_reusable(
+                existing,
+                binary=binary,
+                cwd=cwd,
+                system_prompt_fp=system_fp,
+                config_fp=config_fp,
+                prior_messages=prior_messages,
+            ):
+                existing.settings = settings
+                existing.touch()
+                return existing, False
+
+            # Replace dead or diverged session cleanly.
+            if existing is not None:
+                async with existing.turn_lock:
+                    with self._lock:
+                        if self._sessions.get(key) is existing:
+                            self._sessions.pop(key, None)
+                    await existing.close()
+
+            await self._reserve_creation_slot(settings.max_concurrent_sessions, key=key)
+            displaced: PooledACPSession | None = None
+            try:
+                pooled = await self._create_session(
+                    key=key,
+                    settings=settings,
+                    binary=binary,
+                    cwd=cwd,
+                    system_prompt=system_prompt,
+                    system_prompt_fp=system_fp,
+                    config_fp=config_fp,
+                    extra_mcp_entries=extra_mcp_entries,
+                    extra_server_names=extra_server_names,
+                    model=model,
+                    thinking=thinking,
+                    mode=mode,
+                    extra_args=extra_args,
+                    agent=agent,
+                    turn_ctx=turn_ctx,
+                )
+                with self._lock:
+                    prev = self._sessions.get(key)
+                    if prev is not None and prev is not pooled:
+                        displaced = prev
+                    self._sessions[key] = pooled
+                    self._creating_keys.discard(key)
+            except BaseException:
+                with self._lock:
+                    self._creating_keys.discard(key)
+                    self._drop_unused_key_lock_locked(key)
+                raise
+
+            if displaced is not None:
+                await displaced.close()
+
+            self._ensure_reaper_running()
+            return pooled, bool(prior_messages)
+
+    async def _create_session(
+        self,
+        *,
+        key: tuple[str, str],
+        settings: PluginSettings,
+        binary: str,
+        cwd: Path,
+        system_prompt: str,
+        system_prompt_fp: str,
+        config_fp: str,
+        extra_mcp_entries: list[dict[str, Any]],
+        extra_server_names: tuple[str, ...],
+        model: str | None,
+        thinking: str | None,
+        mode: str | None,
+        extra_args: tuple[str, ...] | None,
+        agent: Any,
+        turn_ctx: contextvars.Context | None = None,
+    ) -> PooledACPSession:
+        holder: dict[str, PooledACPSession | None] = {"pooled": None}
+
+        def _catalog_provider(active_agent: Any) -> list[dict[str, Any]]:
+            pooled_ref = holder["pooled"]
+            if pooled_ref is None:
+                return []
+            catalog = pooled_ref.refresh_catalog(active_agent)
+            return _bridge_tools.public_catalog(catalog)
+
+        def _tool_dispatcher(
+            name: str,
+            arguments: dict[str, Any],
+            active_agent: Any,
+            session_meta: dict[str, Any],
+        ) -> dict[str, Any]:
+            pooled_ref = holder["pooled"]
+            if pooled_ref is None:
+                return {
+                    "content": [{"type": "text", "text": '{"error": "ACP session not initialized"}'}],
+                    "isError": True,
+                }
+            catalog = pooled_ref.get_catalog_snapshot(active_agent)
+            return _bridge_tools.dispatch_tool(
+                name,
+                arguments,
+                catalog,
+                settings=pooled_ref.settings,
+                agent=active_agent,
+                session_meta=session_meta,
+            )
+
+        async def _auto_permission_router(
+            call: dict[str, Any],
+            options: list[dict[str, Any]],
+        ) -> str | None:
+            pooled_ref = holder["pooled"]
+            handler = pooled_ref._auto_permission_fn if pooled_ref is not None else None
+            if handler is None:
+                return None
+            result = handler(call, options)
+            if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+                return await result  # type: ignore[misc]
+            return result
+
+        async def _interactive_permission_router(
+            call: dict[str, Any],
+            options: list[dict[str, Any]],
+        ) -> str | None:
+            pooled_ref = holder["pooled"]
+            handler = pooled_ref._interactive_permission_fn if pooled_ref is not None else None
+            if handler is None:
+                return None
+            result = handler(call, options)
+            if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+                return await result  # type: ignore[misc]
+            return result
+
+        async def _elicitation_router(params: dict[str, Any]) -> dict[str, Any]:
+            pooled_ref = holder["pooled"]
+            handler = pooled_ref._elicitation_fn if pooled_ref is not None else None
+            if handler is None:
+                return {"action": "decline"}
+            result = handler(params)
+            if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+                return await result  # type: ignore[misc]
+            return result
+
+        bridge = LoopbackMCPBridge(
+            catalog_provider=_catalog_provider,
+            tool_dispatcher=_tool_dispatcher,
+        )
+        bridge.start()
+
+        acp = ACPSession(
+            binary,
+            settings,
+            cwd=cwd,
+            extra_args=extra_args,
+            auto_permission=_auto_permission_router,
+            interactive_permission=_interactive_permission_router,
+            elicitation_handler=_elicitation_router,
+        )
+        pooled = PooledACPSession(
+            key=key,
+            acp=acp,
+            bridge=bridge,
+            settings=settings,
+            cwd=cwd,
+            extra_servers=extra_server_names,
+            turn_lock=asyncio.Lock(),
+            system_prompt_fp=system_prompt_fp,
+            config_fp=config_fp,
+            binary=binary,
+        )
+        holder["pooled"] = pooled
+        # Pre-populate catalog off the event loop before session/new so agy's
+        # initial tools/list sees tools immediately without blocking other turns.
+        with suppress(Exception):
+            await pooled.arefresh_catalog(agent, turn_ctx)
+
+        mcp_servers = [
+            bridge.mcp_server_entry(_config.BRIDGE_SERVER_NAME),
+            *extra_mcp_entries,
+        ]
+        try:
+            await acp.open(cwd=cwd)
+            await acp.start_session(
+                cwd=cwd,
+                mcp_servers=mcp_servers,
+                system_prompt=system_prompt,
+                model=model,
+                thinking=thinking,
+                mode=mode or settings.default_mode,
+            )
+            pooled.acp_session_id = acp.session_id
+            pooled.touch()
+            return pooled
+        except BaseException:
+            await pooled.close()
+            raise
+
+    async def run_aux_turn(
+        self,
+        *,
+        binary: str,
+        settings: PluginSettings,
+        content_blocks: list[dict[str, Any]],
+        system_prompt: str = "",
+        model: str | None = None,
+        thinking: str | None = None,
+        extra_args: tuple[str, ...] | None = None,
+        callbacks: TurnCallbacks | None = None,
+        inactivity_timeout: float | None = None,
+        on_session_created: Callable[[ACPSession], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> TurnResult:
+        """Run one lightweight ephemeral no-MCP ACP turn (permissions auto-declined)."""
+        with tempfile.TemporaryDirectory(prefix="hermes-agy-aux-", ignore_cleanup_errors=True) as tmpdir:
+            acp = ACPSession(
+                binary,
+                settings,
+                cwd=tmpdir,
+                extra_args=extra_args,
+                auto_permission=None,
+                interactive_permission=None,
+                elicitation_handler=None,
+            )
+            acp.prepare_for_turn()
+            if on_session_created is not None:
+                on_session_created(acp)
+            try:
+                if acp._turn_cancelled or (cancel_check is not None and cancel_check()):
+                    return TurnResult(stop_reason="cancelled", interrupted=True)
+                await acp.open(cwd=tmpdir)
+                if acp._turn_cancelled or (cancel_check is not None and cancel_check()):
+                    return TurnResult(stop_reason="cancelled", interrupted=True)
+                await acp.start_session(
+                    cwd=tmpdir,
+                    mcp_servers=[],
+                    system_prompt=system_prompt,
+                    model=model,
+                    thinking=thinking,
+                    mode="default",
+                )
+                if acp._turn_cancelled or (cancel_check is not None and cancel_check()):
+                    return TurnResult(stop_reason="cancelled", interrupted=True)
+                timeout = (
+                    float(inactivity_timeout)
+                    if inactivity_timeout is not None
+                    else float(settings.turn_inactivity_timeout_seconds)
+                )
+                return await acp.prompt(
+                    content_blocks,
+                    callbacks=callbacks,
+                    inactivity_timeout=timeout,
+                    cancel_check=cancel_check,
+                )
+            finally:
+                await acp.close()
+
+    async def aclose_session(self, home_key: str, session_id: str) -> None:
+        key = (home_key, session_id)
+        with self._lock:
+            sess = self._sessions.pop(key, None)
+            self._drop_unused_key_lock_locked(key)
+        if sess is not None:
+            await sess.close()
+
+    def close_session(self, home_key: str, session_id: str) -> None:
+        if not self._loop_thread.is_running:
+            with self._lock:
+                key = (home_key, session_id)
+                self._sessions.pop(key, None)
+                self._drop_unused_key_lock_locked(key)
+            return
+        with suppress(Exception):
+            self._loop_thread.run_sync(self.aclose_session(home_key, session_id), timeout=10.0)
+
+    def list_session_keys(self) -> list[tuple[str, str]]:
+        with self._lock:
+            return list(self._sessions.keys())
+
+    async def shutdown_all(self) -> None:
+        reaper = self._reaper_task
+        self._reaper_task = None
+        if reaper is not None and not reaper.done():
+            reaper.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await reaper
+
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            self._creating_keys.clear()
+            for key in list(self._key_locks):
+                self._drop_unused_key_lock_locked(key)
+
+        for sess in sessions:
+            with suppress(Exception):
+                await sess.close()
+
+    def shutdown_all_sync(self) -> None:
+        if self._loop_thread.is_running:
+            with suppress(Exception):
+                self._loop_thread.run_sync(self.shutdown_all(), timeout=10.0)
+        else:
+            with self._lock:
+                sessions = list(self._sessions.values())
+                self._sessions.clear()
+                self._creating_keys.clear()
+                self._key_locks.clear()
+                self._lock_refs.clear()
+            for sess in sessions:
+                with suppress(Exception):
+                    sess.bridge.stop()
+        self._loop_thread.stop(timeout=5.0)
+
+
+_POOL_LOCK = threading.Lock()
+_SESSION_POOL: ACPSessionPool | None = None
+_ATEXIT_REGISTERED = False
+
+
+def get_session_pool() -> ACPSessionPool:
+    """Return the process-wide :class:`ACPSessionPool` singleton."""
+    global _SESSION_POOL, _ATEXIT_REGISTERED
+    with _POOL_LOCK:
+        if _SESSION_POOL is None:
+            _SESSION_POOL = ACPSessionPool()
+        if not _ATEXIT_REGISTERED:
+            atexit.register(shutdown_all_sync)
+            _ATEXIT_REGISTERED = True
+        return _SESSION_POOL
+
+
+def shutdown_all_sync() -> None:
+    """Tear down the singleton session pool cleanly (called on ``atexit``)."""
+    with _POOL_LOCK:
+        pool = _SESSION_POOL
+    if pool is not None:
+        pool.shutdown_all_sync()

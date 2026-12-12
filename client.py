@@ -1,0 +1,1212 @@
+"""OpenAI-compatible streaming and non-streaming client backed by ``agy acp``.
+
+Translates Hermes chat-completions calls into persistent stateful ACP sessions
+(or lightweight ephemeral sessions for auxiliary tasks) without proxying
+credentials or faking stateless completions.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import suppress
+import contextvars
+import copy
+from dataclasses import dataclass
+import hashlib
+import inspect
+import json
+import logging
+import queue
+import re
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+import uuid
+
+try:
+    from . import acp_protocol as _acp_protocol
+    from . import config as _config
+    from . import hermes_bridge_tools as _bridge_tools
+    from . import permissions as _permissions
+    from . import session_pool as _session_pool
+except ImportError:
+    import acp_protocol as _acp_protocol
+    import config as _config
+    import hermes_bridge_tools as _bridge_tools
+    import permissions as _permissions
+    import session_pool as _session_pool
+
+ACPError = _acp_protocol.ACPError
+ACPSession = _acp_protocol.ACPSession
+TurnCallbacks = _acp_protocol.TurnCallbacks
+TurnResult = _acp_protocol.TurnResult
+ACPSessionPool = _session_pool.ACPSessionPool
+
+logger = logging.getLogger(__name__)
+
+_DATA_IMAGE_URL_RE = re.compile(r"^data:(image/[\w.+-]+);base64,(.+)$", re.DOTALL)
+_THINKING_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_THINKING_ALIASES: dict[str, str] = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+
+INSTALL_HINT = (
+    "Antigravity CLI (`agy`) was not found on PATH. Install Google Antigravity CLI, "
+    "run `agy login`, or set HERMES_ANTIGRAVITY_ACP_COMMAND / AGY_COMMAND."
+)
+
+
+class AntigravityBinaryMissing(RuntimeError):
+    """Raised when the official ``agy`` binary cannot be located."""
+
+    status_code = 503
+
+
+class AntigravityAuxDisabled(RuntimeError):
+    """Raised when Hermes makes an auxiliary call while ``allow_aux_calls`` is False."""
+
+
+class AntigravityTurnCancelled(RuntimeError):
+    """Raised when an active Antigravity ACP turn is cancelled."""
+
+
+class _Obj(SimpleNamespace):
+    """Minimal OpenAI SDK-compatible attribute container with ``model_dump()``."""
+
+    def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
+        def _unpack(value: Any) -> Any:
+            if isinstance(value, _Obj):
+                return {k: _unpack(v) for k, v in vars(value).items() if not k.startswith("_")}
+            if isinstance(value, list):
+                return [_unpack(item) for item in value]
+            if isinstance(value, dict):
+                return {k: _unpack(v) for k, v in value.items()}
+            return copy.deepcopy(value)
+
+        return _unpack(self)
+
+
+def _to_obj(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _Obj(**{k: _to_obj(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return [_to_obj(item) for item in value]
+    return value
+
+
+@dataclass
+class TurnPayload:
+    """Extracted system prompt, prior history, and ACP content blocks for one turn."""
+
+    system_prompt: str
+    prior_messages: list[dict[str, Any]]
+    content_blocks: list[dict[str, Any]]
+
+
+def _flatten_text_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping):
+                kind = item.get("type")
+                if kind == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif kind in ("image_url", "image"):
+                    parts.append("[image]")
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def message_to_acp_blocks(
+    content: Any,
+    *,
+    supports_images: bool = True,
+) -> list[dict[str, Any]]:
+    """Convert an OpenAI message ``content`` field into ACP prompt content blocks."""
+    if content is None:
+        return [{"type": "text", "text": ""}]
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return [{"type": "text", "text": str(content)}]
+
+    blocks: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, str):
+            if part:
+                blocks.append({"type": "text", "text": part})
+            continue
+        if not isinstance(part, Mapping):
+            continue
+        kind = part.get("type")
+        if kind == "text":
+            text = part.get("text")
+            if isinstance(text, str):
+                blocks.append({"type": "text", "text": text})
+        elif kind == "image_url":
+            raw_url = part.get("image_url")
+            url = raw_url.get("url") if isinstance(raw_url, Mapping) else raw_url
+            if not isinstance(url, str) or not url.strip():
+                continue
+            url = url.strip()
+            match = _DATA_IMAGE_URL_RE.fullmatch(url)
+            if match:
+                if supports_images:
+                    blocks.append({
+                        "type": "image",
+                        "mimeType": match.group(1),
+                        "data": match.group(2),
+                    })
+                else:
+                    blocks.append({
+                        "type": "text",
+                        "text": "[Image omitted: active Antigravity session does not advertise image input]",
+                    })
+            else:
+                blocks.append({
+                    "type": "text",
+                    "text": f"[Image referenced by URL: {url}]",
+                })
+        elif kind == "image" and isinstance(part.get("data"), str) and isinstance(part.get("mimeType"), str):
+            if supports_images:
+                blocks.append({
+                    "type": "image",
+                    "mimeType": part["mimeType"],
+                    "data": part["data"],
+                })
+            else:
+                blocks.append({
+                    "type": "text",
+                    "text": "[Image omitted: active Antigravity session does not advertise image input]",
+                })
+        elif isinstance(part.get("text"), str):
+            blocks.append({"type": "text", "text": part["text"]})
+
+    return blocks or [{"type": "text", "text": ""}]
+
+
+def _split_messages(
+    messages: Sequence[Mapping[str, Any]] | None,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    """Split OpenAI ``messages`` into ``(system_prompt, prior_messages, current_message)``."""
+    system_parts: list[str] = []
+    conversation: list[dict[str, Any]] = []
+
+    for msg in messages or ():
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role in ("system", "developer"):
+            text = _flatten_text_content(msg.get("content")).strip()
+            if text:
+                system_parts.append(text)
+        else:
+            conversation.append(dict(msg))
+
+    system_prompt = "\n\n".join(system_parts)
+    if not conversation:
+        return system_prompt, [], {"role": "user", "content": ""}
+
+    # Standard chat turn ends with a user message.
+    if str(conversation[-1].get("role") or "").strip().lower() == "user":
+        return system_prompt, conversation[:-1], conversation[-1]
+
+    # Auxiliary or unusual transcript ending in non-user role: treat last item as current input.
+    return system_prompt, conversation[:-1], conversation[-1]
+
+
+def extract_turn_payload(
+    messages: Sequence[Mapping[str, Any]] | None,
+    supports_images: bool = True,
+) -> TurnPayload:
+    """Separate system prompt, prior conversation turns, and latest user ACP blocks."""
+    system_prompt, prior_messages, current_msg = _split_messages(messages)
+    blocks = message_to_acp_blocks(current_msg.get("content"), supports_images=supports_images)
+    return TurnPayload(
+        system_prompt=system_prompt,
+        prior_messages=prior_messages,
+        content_blocks=blocks,
+    )
+
+
+def format_condensed_history(
+    prior_messages: Sequence[Mapping[str, Any]],
+    *,
+    max_turns: int = 24,
+    max_chars: int = 24000,
+    max_entry_chars: int = 2000,
+) -> str:
+    """Format recent prior conversation turns for seeding a fresh ACP session."""
+    if not prior_messages:
+        return ""
+    window = list(prior_messages)[-max_turns:]
+    entries: list[str] = []
+    for msg in window:
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        text = _flatten_text_content(msg.get("content")).strip()
+        if not text:
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                names = [
+                    str((tc.get("function") or {}).get("name") or "tool")
+                    for tc in tool_calls
+                    if isinstance(tc, Mapping)
+                ]
+                text = f"[Called tools: {', '.join(names)}]"
+            else:
+                continue
+        if len(text) > max_entry_chars:
+            text = text[: max_entry_chars - 24].rstrip() + "\n... [truncated]"
+        label = {
+            "user": "User",
+            "assistant": "Assistant",
+            "tool": f"Tool ({msg.get('name') or 'result'})",
+        }.get(role, role.capitalize())
+        entries.append(f"{label}: {text}")
+
+    if not entries:
+        return ""
+
+    # Trim oldest entries if total exceeds max_chars.
+    total = sum(len(e) + 2 for e in entries)
+    while len(entries) > 1 and total > max_chars:
+        removed = entries.pop(0)
+        total -= len(removed) + 2
+
+    body = "\n\n".join(entries)
+    if len(body) > max_chars:
+        body = body[-max_chars:]
+    return (
+        "<prior_conversation_context>\n"
+        "The following recent turns occurred earlier in this conversation (before session "
+        "resume, compaction, or provider switch). Continue seamlessly without repeating them:\n\n"
+        f"{body}\n"
+        "</prior_conversation_context>"
+    )
+
+
+def _fallback_session_id(
+    system_prompt: str,
+    prior_messages: Sequence[Mapping[str, Any]],
+    current_msg: Mapping[str, Any],
+) -> str:
+    """Derive a deterministic session ID when Hermes did not forward ``_acp_session_id``."""
+    first = prior_messages[0] if prior_messages else current_msg
+    seed = json.dumps(
+        [
+            system_prompt,
+            str(first.get("role") or ""),
+            _flatten_text_content(first.get("content")),
+        ],
+        ensure_ascii=False,
+    )
+    return "acp-" + hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def _get_active_agent() -> Any:
+    try:
+        from agent.subagent_lifecycle import get_active_subagent_parent
+        return get_active_subagent_parent()
+    except ImportError:
+        return None
+    except Exception:
+        return None
+
+
+def _extract_requested_thinking(
+    kwargs: Mapping[str, Any],
+    default_thinking: str,
+) -> str | None:
+    reasoning_cfg = kwargs.get("_acp_reasoning_config")
+    if not isinstance(reasoning_cfg, Mapping):
+        extra = kwargs.get("extra_body")
+        if isinstance(extra, Mapping) and isinstance(extra.get("reasoning"), Mapping):
+            reasoning_cfg = extra["reasoning"]
+
+    effort: str | None = None
+    if isinstance(reasoning_cfg, Mapping):
+        if reasoning_cfg.get("enabled") is False:
+            return None
+        raw_effort = reasoning_cfg.get("effort")
+        if isinstance(raw_effort, str) and raw_effort.strip():
+            effort = raw_effort.strip().lower()
+    if effort is None and isinstance(kwargs.get("reasoning_effort"), str):
+        raw_top = kwargs["reasoning_effort"].strip().lower()
+        if raw_top:
+            effort = raw_top
+    if effort is None and default_thinking:
+        effort = default_thinking.strip().lower()
+
+    if not effort or effort == "none":
+        return None
+    return _THINKING_ALIASES.get(effort, effort)
+
+
+def _clamp_thinking_for_session(acp: ACPSession, thinking: str | None) -> str | None:
+    """Clamp requested thinking effort to the active session's advertised choices."""
+    if not thinking:
+        return None
+    opt = acp._find_config_option("thought_level")
+    if opt is None:
+        return None
+    available = [
+        str(item["value"]).lower()
+        for item in _acp_protocol.options_flat(opt.get("options") or [])
+        if isinstance(item.get("value"), str) and item["value"]
+    ]
+    if not available:
+        return None
+    if thinking in available:
+        return thinking
+    if thinking in _THINKING_ORDER:
+        idx = _THINKING_ORDER.index(thinking)
+        for weaker in reversed(_THINKING_ORDER[:idx]):
+            if weaker in available:
+                return weaker
+    return available[0]
+
+
+def _map_finish_reason(stop_reason: str) -> str:
+    lower = (stop_reason or "").strip().lower()
+    if lower in ("max_tokens", "length", "max_turn_requests"):
+        return "length"
+    if lower in ("refusal", "content_filter", "safety"):
+        return "content_filter"
+    return "stop"
+
+
+def _build_usage_obj(
+    raw_usage: Mapping[str, Any] | None,
+    *,
+    emitted_text: str,
+    emitted_reasoning: str,
+) -> _Obj:
+    u = raw_usage if isinstance(raw_usage, Mapping) else {}
+    prompt_tokens = 0
+    for key in ("inputTokens", "used"):
+        val = u.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            prompt_tokens = int(val)
+            break
+
+    completion_tokens = 0
+    raw_out = u.get("outputTokens")
+    if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and raw_out >= 0:
+        completion_tokens = int(raw_out)
+    elif emitted_text or emitted_reasoning:
+        completion_tokens = max(1, (len(emitted_text) + len(emitted_reasoning)) // 4)
+
+    raw_total = u.get("totalTokens")
+    if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool) and raw_total >= 0:
+        total_tokens = int(raw_total)
+    else:
+        total_tokens = prompt_tokens + completion_tokens
+
+    payload: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+    cached = u.get("cachedTokens")
+    if isinstance(cached, (int, float)) and not isinstance(cached, bool) and cached >= 0:
+        payload["prompt_tokens_details"] = {"cached_tokens": int(cached)}
+    thought = u.get("thoughtTokens")
+    if isinstance(thought, (int, float)) and not isinstance(thought, bool) and thought >= 0:
+        payload["completion_tokens_details"] = {"reasoning_tokens": int(thought)}
+    size = u.get("size")
+    if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0:
+        payload["context_window"] = int(size)
+    return _to_obj(payload)
+
+
+def _make_chunk(
+    *,
+    chunk_id: str,
+    created: int,
+    model: str,
+    delta: Mapping[str, Any] | None = None,
+    finish_reason: str | None = None,
+    usage: _Obj | None = None,
+) -> _Obj:
+    delta_fields: dict[str, Any] = {
+        "content": None,
+        "reasoning_content": None,
+        "tool_calls": None,
+    }
+    if delta:
+        delta_fields.update(delta)
+    return _Obj(
+        id=chunk_id,
+        object="chat.completion.chunk",
+        created=created,
+        model=model,
+        choices=[
+            _Obj(
+                index=0,
+                delta=_Obj(**delta_fields),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=usage,
+    )
+
+
+def _make_completion(
+    *,
+    chunk_id: str,
+    created: int,
+    model: str,
+    content: str,
+    reasoning_content: str | None,
+    finish_reason: str,
+    usage: _Obj,
+) -> _Obj:
+    return _Obj(
+        id=chunk_id,
+        object="chat.completion",
+        created=created,
+        model=model,
+        choices=[
+            _Obj(
+                index=0,
+                message=_Obj(
+                    role="assistant",
+                    content=content,
+                    reasoning_content=reasoning_content or None,
+                    tool_calls=None,
+                ),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=usage,
+    )
+
+
+def _invoke_agent_callback(
+    turn_ctx: contextvars.Context,
+    agent: Any,
+    attr: str,
+    *args: Any,
+    **kwargs: Any,
+) -> None:
+    if agent is None:
+        return
+    cb = getattr(agent, attr, None)
+    if not callable(cb):
+        return
+    try:
+        turn_ctx.copy().run(lambda: cb(*args, **kwargs))
+    except Exception:
+        logger.debug("antigravity-acp: agent.%s raised", attr, exc_info=True)
+
+
+class _ActiveTurn:
+    """Thread-safe handle tracking one in-flight ACP turn for cancellation."""
+
+    def __init__(self, pool: ACPSessionPool) -> None:
+        self.pool = pool
+        self.cancelled = threading.Event()
+        self.completed = threading.Event()
+        self.queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._lock = threading.Lock()
+        self._acp: ACPSession | None = None
+        self._cancel_sent = False
+        self._future: Any = None
+
+    def set_acp(self, acp: ACPSession | None) -> None:
+        should_cancel = False
+        with self._lock:
+            self._acp = acp
+            if (
+                self.cancelled.is_set()
+                and not self.completed.is_set()
+                and not self._cancel_sent
+                and acp is not None
+            ):
+                self._cancel_sent = True
+                should_cancel = True
+        if should_cancel and acp is not None:
+            self._schedule_acp_cancel(acp)
+
+    attach_session = set_acp
+
+    def set_future(self, fut: Any) -> None:
+        with self._lock:
+            self._future = fut
+
+    def mark_completed(self) -> None:
+        self.completed.set()
+
+    def _schedule_acp_cancel(self, acp: ACPSession) -> None:
+        if not self.pool.loop_thread.is_running:
+            return
+        with suppress(Exception):
+            self.pool.submit(acp.cancel_turn())
+
+    def cancel(self) -> None:
+        if self.completed.is_set():
+            return
+        self.cancelled.set()
+        acp_to_cancel: ACPSession | None = None
+        with self._lock:
+            if self.completed.is_set():
+                return
+            if not self._cancel_sent and self._acp is not None:
+                self._cancel_sent = True
+                acp_to_cancel = self._acp
+        if acp_to_cancel is not None:
+            self._schedule_acp_cancel(acp_to_cancel)
+        self.queue.put(("cancelled", None))
+
+
+class _ACPStream:
+    """OpenAI-compatible synchronous chunk iterator with thread-safe ``close()``."""
+
+    def __init__(
+        self,
+        iterator: Iterator[_Obj],
+        turn: _ActiveTurn,
+        client: AntigravityACPClient,
+    ) -> None:
+        self._iterator = iterator
+        self._turn = turn
+        self._client = client
+        self._advancing = threading.Lock()
+        self._closed = False
+
+    def __iter__(self) -> _ACPStream:
+        return self
+
+    def __next__(self) -> _Obj:
+        with self._advancing:
+            if self._closed:
+                raise StopIteration
+            return next(self._iterator)
+
+    def close(self) -> None:
+        self._closed = True
+        if not self._turn.completed.is_set():
+            self._turn.cancel()
+        if self._advancing.acquire(blocking=False):
+            try:
+                if hasattr(self._iterator, "close"):
+                    with suppress(Exception):
+                        self._iterator.close()  # type: ignore[attr-defined]
+                self._client._unregister_turn(self._turn)
+            finally:
+                self._advancing.release()
+
+    def __enter__(self) -> _ACPStream:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+class _AsyncACPStream:
+    """Async iterator wrapper around :class:`_ACPStream` for async Hermes callers."""
+
+    def __init__(self, stream: _ACPStream) -> None:
+        self._stream = stream
+
+    def __aiter__(self) -> _AsyncACPStream:
+        return self
+
+    async def __anext__(self) -> _Obj:
+        def _advance() -> tuple[bool, Any]:
+            try:
+                return True, next(self._stream)
+            except StopIteration:
+                return False, None
+
+        try:
+            present, item = await asyncio.to_thread(_advance)
+        except asyncio.CancelledError:
+            self._stream.close()
+            raise
+        if not present:
+            raise StopAsyncIteration
+        return item
+
+    async def aclose(self) -> None:
+        self._stream.close()
+
+    async def __aenter__(self) -> _AsyncACPStream:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+
+class AntigravityACPClient:
+    """Hermes ``external_process`` client driving persistent ``agy acp`` sessions."""
+
+    HERMES_SKIP_TRANSPORT_WRAP = True
+    HERMES_SKIP_ASYNC_WRAP = True
+
+    def __init__(
+        self,
+        command: str | Sequence[str] | None = None,
+        args: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float | Any = 1800.0,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        *,
+        pool: ACPSessionPool | None = None,
+        **_extra_kwargs: Any,
+    ) -> None:
+        self.api_key = str(api_key or "external-process")
+        self.base_url = str(base_url or "process://antigravity-acp")
+        self._env_override = dict(env) if env is not None else None
+        self._timeout = timeout
+        self._pool = pool
+
+        if isinstance(command, str):
+            self._command_override: str | None = command.strip() or None
+            extra_from_cmd: tuple[str, ...] = ()
+        elif isinstance(command, Sequence) and command:
+            self._command_override = str(command[0]).strip() or None
+            extra_from_cmd = tuple(str(a) for a in command[1:] if str(a))
+        else:
+            self._command_override = None
+            extra_from_cmd = ()
+
+        explicit_args = tuple(str(a) for a in (args or ()) if str(a))
+        combined_args = (*extra_from_cmd, *explicit_args)
+        # Treat bare ("acp",) from ProviderProfile.process_args as default so
+        # HERMES_ANTIGRAVITY_ACP_ARGS still applies when no custom args were given.
+        self._extra_args: tuple[str, ...] | None = (
+            combined_args if combined_args and combined_args != ("acp",) else None
+        )
+
+        self._lock = threading.Lock()
+        self._active_turns: set[_ActiveTurn] = set()
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    def _get_pool(self) -> ACPSessionPool:
+        return self._pool if self._pool is not None else _session_pool.get_session_pool()
+
+    def _register_turn(self, turn: _ActiveTurn) -> None:
+        with self._lock:
+            self._active_turns.add(turn)
+
+    def _unregister_turn(self, turn: _ActiveTurn) -> None:
+        with self._lock:
+            self._active_turns.discard(turn)
+
+    def cancel(self) -> None:
+        """Thread-safe cancellation: send ``session/cancel`` and wake stream queues."""
+        with self._lock:
+            turns = tuple(self._active_turns)
+        for turn in turns:
+            turn.cancel()
+
+    def close(self) -> None:
+        """Release per-request client state without destroying pooled live sessions."""
+        with self._lock:
+            self._active_turns.clear()
+
+    def create(self, **kwargs: Any) -> Any:
+        """OpenAI ``chat.completions.create`` entrypoint (sync or async)."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            caller_flags = sys._getframe(1).f_code.co_flags
+            if caller_flags & (
+                inspect.CO_COROUTINE
+                | inspect.CO_ASYNC_GENERATOR
+                | inspect.CO_ITERABLE_COROUTINE
+            ):
+                return self._acreate(**kwargs)
+        return self._create(**kwargs)
+
+    async def _acreate(self, **kwargs: Any) -> Any:
+        pool = self._get_pool()
+        turn = _ActiveTurn(pool)
+        self._register_turn(turn)
+        try:
+            result = await asyncio.to_thread(self._create, turn, **kwargs)
+            return _AsyncACPStream(result) if kwargs.get("stream") else result
+        except asyncio.CancelledError:
+            turn.cancel()
+            self._unregister_turn(turn)
+            raise
+
+    def _create(self, turn: _ActiveTurn | None = None, **kwargs: Any) -> Any:
+        pool = self._get_pool()
+        active_turn = turn or _ActiveTurn(pool)
+        self._register_turn(active_turn)
+
+        try:
+            stream_flag = bool(kwargs.get("stream", False))
+            gen = self._run_turn_generator(active_turn, kwargs)
+            stream = _ACPStream(gen, active_turn, self)
+        except BaseException:
+            self._unregister_turn(active_turn)
+            raise
+
+        if stream_flag:
+            return stream
+
+        try:
+            final_response: _Obj | None = None
+            for chunk in stream:
+                resp = getattr(chunk, "_response", None)
+                if resp is not None:
+                    final_response = resp
+            if final_response is None:
+                raise ACPError("Antigravity ACP stream ended without a final response")
+            return final_response
+        finally:
+            stream.close()
+
+    def _run_turn_generator(
+        self,
+        turn: _ActiveTurn,
+        kwargs: Mapping[str, Any],
+    ) -> Iterator[_Obj]:
+        pool = self._get_pool()
+        turn_ctx = contextvars.copy_context()
+        agent = _get_active_agent()
+        settings = _config.load_settings()
+
+        binary = _config.resolve_agy_binary(settings, command_override=self._command_override)
+        if not binary:
+            self._unregister_turn(turn)
+            raise AntigravityBinaryMissing(INSTALL_HINT)
+
+        is_aux = bool(kwargs.get("_acp_is_aux") or kwargs.get("hermes_auxiliary"))
+        if is_aux and not settings.allow_aux_calls:
+            self._unregister_turn(turn)
+            raise AntigravityAuxDisabled(
+                "Antigravity ACP auxiliary calls are disabled "
+                "(plugins.entries.antigravity-acp.settings.allow_aux_calls=false)"
+            )
+
+        requested_model = str(kwargs.get("model") or "").strip()
+        if is_aux:
+            effective_model = settings.aux_model or requested_model or settings.default_model or None
+        else:
+            effective_model = requested_model or settings.default_model or None
+        display_model = effective_model or requested_model or "antigravity-acp"
+
+        thinking = _extract_requested_thinking(kwargs, settings.default_thinking)
+        messages = kwargs.get("messages") or []
+        system_prompt, prior_messages, current_msg = _split_messages(messages)
+
+        hermes_home = _config.resolve_hermes_home()
+        home_key = _session_pool.resolve_home_key(hermes_home)
+        raw_sid = kwargs.get("_acp_session_id") or getattr(agent, "session_id", None)
+        session_id = (
+            str(raw_sid).strip()
+            if isinstance(raw_sid, str) and raw_sid.strip()
+            else _fallback_session_id(system_prompt, prior_messages, current_msg)
+        )
+        session_cwd = (
+            kwargs.get("_acp_cwd")
+            or getattr(agent, "cwd", None)
+            or getattr(agent, "workspace_dir", None)
+        )
+        cwd = _config.resolve_workspace_dir(settings, hermes_home, session_cwd=session_cwd)
+
+        chunk_id = f"agy-{uuid.uuid4().hex[:12]}"
+        created = int(time.time())
+
+        async def _producer() -> None:
+            emitted_text_parts: list[str] = []
+            emitted_reasoning_parts: list[str] = []
+            latest_usage: dict[str, Any] = {}
+            tool_ran_since_text = False
+            emitted_any_text = False
+            last_text_char = ""
+            tool_started_at: dict[str, float] = {}
+
+            def _emit_text(text: str) -> None:
+                nonlocal tool_ran_since_text, emitted_any_text, last_text_char
+                if not text or turn.cancelled.is_set():
+                    return
+                if tool_ran_since_text:
+                    tool_ran_since_text = False
+                    if last_text_char and not last_text_char.isspace() and not text[0].isspace():
+                        emitted_text_parts.append("\n\n")
+                        turn.queue.put((
+                            "chunk",
+                            _make_chunk(
+                                chunk_id=chunk_id,
+                                created=created,
+                                model=display_model,
+                                delta={"content": "\n\n"},
+                            ),
+                        ))
+                    elif last_text_char == "\n" and not text.startswith("\n"):
+                        emitted_text_parts.append("\n")
+                        turn.queue.put((
+                            "chunk",
+                            _make_chunk(
+                                chunk_id=chunk_id,
+                                created=created,
+                                model=display_model,
+                                delta={"content": "\n"},
+                            ),
+                        ))
+                emitted_any_text = True
+                last_text_char = text[-1]
+                emitted_text_parts.append(text)
+                turn.queue.put((
+                    "chunk",
+                    _make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=display_model,
+                        delta={"content": text},
+                    ),
+                ))
+
+            def _emit_reasoning(text: str) -> None:
+                if not text or turn.cancelled.is_set():
+                    return
+                emitted_reasoning_parts.append(text)
+                turn.queue.put((
+                    "chunk",
+                    _make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=display_model,
+                        delta={"reasoning_content": text},
+                    ),
+                ))
+
+            def _on_tool_start(call_id: str, tool_name: str, summary: str) -> None:
+                nonlocal tool_ran_since_text
+                if emitted_any_text:
+                    tool_ran_since_text = True
+                tool_started_at[call_id] = time.monotonic()
+                display_args = {"summary": summary} if summary else {}
+                _invoke_agent_callback(
+                    turn_ctx,
+                    agent,
+                    "tool_progress_callback",
+                    "tool.started",
+                    tool_name,
+                    summary or None,
+                    display_args,
+                )
+                _invoke_agent_callback(
+                    turn_ctx,
+                    agent,
+                    "tool_start_callback",
+                    call_id,
+                    tool_name,
+                    display_args,
+                )
+
+            def _on_tool_complete(
+                call_id: str,
+                tool_name: str,
+                summary: str,
+                preview: str,
+                status: str,
+            ) -> None:
+                nonlocal tool_ran_since_text
+                if emitted_any_text:
+                    tool_ran_since_text = True
+                started = tool_started_at.pop(call_id, None)
+                duration = (time.monotonic() - started) if started is not None else None
+                is_error = status.lower() in ("failed", "error", "cancelled", "canceled")
+                display_args = {"summary": summary} if summary else {}
+                _invoke_agent_callback(
+                    turn_ctx,
+                    agent,
+                    "tool_progress_callback",
+                    "tool.completed",
+                    tool_name,
+                    None,
+                    None,
+                    duration=duration,
+                    is_error=is_error,
+                    result=preview,
+                )
+                _invoke_agent_callback(
+                    turn_ctx,
+                    agent,
+                    "tool_complete_callback",
+                    call_id,
+                    tool_name,
+                    display_args,
+                    preview,
+                )
+
+            def _on_usage(usage_dict: dict[str, Any]) -> None:
+                latest_usage.update(usage_dict)
+
+            def _on_keepalive() -> None:
+                if turn.cancelled.is_set():
+                    return
+                turn.queue.put((
+                    "chunk",
+                    _make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=display_model,
+                    ),
+                ))
+
+            callbacks = TurnCallbacks(
+                on_text_delta=_emit_text,
+                on_reasoning_delta=_emit_reasoning,
+                on_tool_start=_on_tool_start,
+                on_tool_complete=_on_tool_complete,
+                on_usage=_on_usage,
+                on_keepalive=_on_keepalive,
+            )
+
+            try:
+                if is_aux:
+                    aux_blocks = message_to_acp_blocks(
+                        current_msg.get("content"),
+                        supports_images=True,
+                    )
+                    if prior_messages:
+                        seeded = format_condensed_history(prior_messages)
+                        if seeded:
+                            aux_blocks = [{"type": "text", "text": seeded}, *aux_blocks]
+                    turn_result = await pool.run_aux_turn(
+                        binary=binary,
+                        settings=settings,
+                        content_blocks=aux_blocks,
+                        system_prompt=system_prompt,
+                        model=effective_model,
+                        thinking=thinking,
+                        extra_args=self._extra_args,
+                        callbacks=callbacks,
+                        inactivity_timeout=settings.turn_inactivity_timeout_seconds,
+                        on_session_created=turn.attach_session,
+                        cancel_check=turn.cancelled.is_set,
+                    )
+                else:
+                    pooled, needs_history_seed = await pool.ensure_session(
+                        home_key=home_key,
+                        session_id=session_id,
+                        settings=settings,
+                        binary=binary,
+                        cwd=cwd,
+                        system_prompt=system_prompt,
+                        prior_messages=prior_messages,
+                        model=effective_model,
+                        thinking=None,  # Clamped below against live configOptions.
+                        mode=settings.default_mode,
+                        extra_args=self._extra_args,
+                        agent=agent,
+                        hermes_home=hermes_home,
+                        turn_ctx=turn_ctx,
+                    )
+                    async with pooled.turn_lock:
+                        pooled.in_use = True
+                        pooled.acp.prepare_for_turn()
+                        turn.attach_session(pooled.acp)
+                        approved_ask_calls = _bridge_tools.TurnApprovalTracker()
+                        session_meta: dict[str, Any] = {
+                            "session_id": session_id,
+                            "task_id": getattr(agent, "task_id", None) or session_id,
+                            "_approved_ask_calls": approved_ask_calls,
+                        }
+                        pooled.bridge.set_turn_context(turn_ctx, agent, session_meta)
+                        with suppress(Exception):
+                            await pooled.arefresh_catalog(agent, turn_ctx)
+
+                        loop = asyncio.get_running_loop()
+                        label_servers = (
+                            _config.BRIDGE_SERVER_NAME,
+                            *pooled.extra_servers,
+                            *settings.auto_approve_servers,
+                            *settings.bridged_mcp_servers,
+                        )
+                        # Pass extra_servers=() to make_permission_policy because it already
+                        # reads settings.auto_approve_servers; extra_mcp_servers should NOT
+                        # auto-approve unless explicitly listed in auto_approve_servers.
+                        # Pass known_servers=label_servers to prevent legacy prefix collisions.
+                        auto_policy = _permissions.make_permission_policy(
+                            settings,
+                            lambda: pooled.get_catalog_snapshot(agent),
+                            bridge_server_name=_config.BRIDGE_SERVER_NAME,
+                            extra_servers=(),
+                            known_servers=label_servers,
+                        )
+
+                        async def _interactive_perm(
+                            call: dict[str, Any],
+                            options: list[dict[str, Any]],
+                        ) -> str | None:
+                            chosen = await loop.run_in_executor(
+                                None,
+                                lambda: turn_ctx.copy().run(
+                                    _permissions.escalate_permission_sync,
+                                    call,
+                                    options,
+                                    agent,
+                                    allowed_servers=label_servers,
+                                ),
+                            )
+                            if isinstance(chosen, str) and chosen:
+                                flat_opts = _permissions._flatten_options(options)
+                                chosen_opt = next(
+                                    (o for o in flat_opts if o.get("optionId") == chosen),
+                                    None,
+                                )
+                                if chosen_opt is not None and str(chosen_opt.get("kind") or "").startswith("allow"):
+                                    mcp = _permissions.extract_mcp_call(call, known_servers=label_servers)
+                                    if mcp is not None and mcp[0] == _config.BRIDGE_SERVER_NAME:
+                                        approved_ask_calls.record(mcp[0], mcp[1])
+                            return chosen
+
+                        async def _elicit(params: dict[str, Any]) -> dict[str, Any]:
+                            return await loop.run_in_executor(
+                                None,
+                                lambda: turn_ctx.copy().run(
+                                    _permissions.handle_elicitation_sync,
+                                    params,
+                                    agent,
+                                ),
+                            )
+
+                        pooled.bind_turn_handlers(
+                            auto_permission=auto_policy,
+                            interactive_permission=_interactive_perm,
+                            elicitation_handler=_elicit,
+                        )
+                        prompt_dispatched = False
+                        committed = False
+                        try:
+                            if turn.cancelled.is_set():
+                                raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
+
+                            clamped_thinking = _clamp_thinking_for_session(pooled.acp, thinking)
+                            if effective_model or clamped_thinking:
+                                await pooled.acp.set_model(effective_model, clamped_thinking)
+
+                            if turn.cancelled.is_set() or pooled.acp._turn_cancelled:
+                                raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
+
+                            content_blocks = message_to_acp_blocks(
+                                current_msg.get("content"),
+                                supports_images=pooled.acp.supports_images,
+                            )
+                            if needs_history_seed and prior_messages:
+                                seeded = format_condensed_history(prior_messages)
+                                if seeded:
+                                    content_blocks = [
+                                        {"type": "text", "text": seeded},
+                                        *content_blocks,
+                                    ]
+
+                            if turn.cancelled.is_set() or pooled.acp._turn_cancelled:
+                                raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
+
+                            prompt_dispatched = True
+                            pooled.needs_reset = True
+                            turn_result = await pooled.acp.prompt(
+                                content_blocks,
+                                callbacks=callbacks,
+                                inactivity_timeout=settings.turn_inactivity_timeout_seconds,
+                                keepalive_interval=10.0,
+                                cancel_check=turn.cancelled.is_set,
+                            )
+                            if not turn.cancelled.is_set() and not turn_result.interrupted:
+                                full_text = "".join(emitted_text_parts) or turn_result.text
+                                pooled.mark_committed(len(prior_messages), full_text)
+                                pooled.needs_reset = False
+                                committed = True
+                        finally:
+                            if prompt_dispatched and not committed:
+                                pooled.needs_reset = True
+                            pooled.clear_turn_handlers()
+                            pooled.bridge.clear_turn_context()
+                            pooled.in_use = False
+                            pooled.touch()
+
+                if turn.cancelled.is_set() or turn_result.interrupted:
+                    raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
+
+                if isinstance(turn_result.usage, Mapping):
+                    latest_usage.update(turn_result.usage)
+
+                final_text = "".join(emitted_text_parts) or turn_result.text
+                final_reasoning = "".join(emitted_reasoning_parts) or turn_result.reasoning
+                finish_reason = _map_finish_reason(turn_result.stop_reason)
+                usage_obj = _build_usage_obj(
+                    latest_usage,
+                    emitted_text=final_text,
+                    emitted_reasoning=final_reasoning,
+                )
+                completion = _make_completion(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=display_model,
+                    content=final_text,
+                    reasoning_content=final_reasoning or None,
+                    finish_reason=finish_reason,
+                    usage=usage_obj,
+                )
+                final_chunk = _make_chunk(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=display_model,
+                    finish_reason=finish_reason,
+                    usage=usage_obj,
+                )
+                final_chunk._response = completion
+                turn.mark_completed()
+                turn.queue.put(("chunk", final_chunk))
+                turn.queue.put(("done", None))
+            except BaseException as exc:
+                turn.queue.put(("error", exc))
+
+        fut = pool.submit(_producer())
+        turn.set_future(fut)
+
+        try:
+            while True:
+                if turn.cancelled.is_set() and not turn.completed.is_set():
+                    raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
+                try:
+                    kind, payload = turn.queue.get(timeout=0.2)
+                except queue.Empty:
+                    if fut.done():
+                        exc = fut.exception()
+                        if exc is not None:
+                            raise exc
+                        break
+                    continue
+
+                if kind == "chunk":
+                    yield payload
+                elif kind == "done":
+                    break
+                elif kind == "cancelled":
+                    raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
+                elif kind == "error":
+                    if turn.cancelled.is_set() and not isinstance(payload, AntigravityTurnCancelled):
+                        raise AntigravityTurnCancelled("Antigravity ACP turn cancelled") from payload
+                    raise payload
+        finally:
+            self._unregister_turn(turn)
+            if not turn.completed.is_set() and not fut.done():
+                turn.cancel()

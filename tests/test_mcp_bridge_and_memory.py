@@ -1,0 +1,748 @@
+"""Tests for LoopbackMCPBridge, mcp_stdio_shim, memory mirroring, session_search, and lazy MCP bridge."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+from types import SimpleNamespace
+from typing import Any
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+
+import pytest
+
+from agent.memory_manager import MemoryManager
+from agent.memory_provider import MemoryProvider
+from tools.memory_tool import MemoryStore
+
+import config as plugin_config
+import hermes_bridge_tools
+import mcp_bridge
+import mcp_stdio_shim
+
+
+class _FakeExternalMemoryProvider(MemoryProvider):
+    """Minimal external MemoryProvider tracking mirrored writes and custom tool calls."""
+
+    def __init__(self) -> None:
+        self.writes: list[tuple[str, str, str, dict[str, Any]]] = []
+        self.tool_calls: list[tuple[str, dict[str, Any]]] = []
+
+    @property
+    def name(self) -> str:
+        return "fake-external-memory"
+
+    def is_available(self) -> bool:
+        return True
+
+    def initialize(self, session_id: str, **kwargs: Any) -> None:
+        del session_id, kwargs
+
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "fake_memory_recall",
+                    "description": "Recall facts from fake external memory",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                    },
+                },
+            }
+        ]
+
+    def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
+        del kwargs
+        self.tool_calls.append((tool_name, dict(args)))
+        return json.dumps({"success": True, "provider": self.name, "query": args.get("query")})
+
+    def on_memory_write(
+        self,
+        action: str,
+        target: str,
+        content: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self.writes.append((action, target, content, dict(metadata or {})))
+
+
+class _FakeRegistry:
+    """Isolated registry double for testing lazy mcp_list/mcp_call strict server scoping."""
+
+    def __init__(self, toolsets: dict[str, list[str]], defs: dict[str, dict[str, Any]]) -> None:
+        self._toolsets = toolsets
+        self._defs = defs
+
+    def get_tool_names_for_toolset(self, toolset: str) -> list[str]:
+        return list(self._toolsets.get(toolset, []))
+
+    def get_definitions(self, names: set[str], quiet: bool = True) -> list[dict[str, Any]]:
+        del quiet
+        return [
+            {"type": "function", "function": self._defs[n]}
+            for n in sorted(names)
+            if n in self._defs
+        ]
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "POST",
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+    req = urllib_request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with opener.open(req, timeout=5.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib_error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw) if raw else {}
+        except ValueError:
+            payload = {"raw": raw}
+        return exc.code, payload
+
+
+class TestLoopbackBridgeAndStdioShim:
+    def test_stdio_shim_end_to_end_ignores_poison_http_proxy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def catalog_provider(_agent: Any) -> list[dict[str, Any]]:
+            return [
+                {
+                    "name": "echo_tool",
+                    "description": "Echo input back",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"msg": {"type": "string"}},
+                    },
+                }
+            ]
+
+        def dispatcher(
+            name: str,
+            arguments: dict[str, Any],
+            _agent: Any,
+            _meta: dict[str, Any],
+        ) -> dict[str, Any]:
+            return {
+                "content": [{"type": "text", "text": f"ECHO:{name}:{arguments.get('msg')}"}],
+                "isError": False,
+            }
+
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+
+        with mcp_bridge.LoopbackMCPBridge(catalog_provider, dispatcher) as bridge:
+            entry = bridge.mcp_server_entry()
+            env = dict(os.environ)
+            env["HTTP_PROXY"] = "http://127.0.0.1:9"
+            env["http_proxy"] = "http://127.0.0.1:9"
+            for item in entry["env"]:
+                env[item["name"]] = item["value"]
+
+            proc = subprocess.Popen(
+                [entry["command"], *entry["args"]],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                requests = [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "echo_tool", "arguments": {"msg": "through-proxy"}},
+                    },
+                ]
+                wire = "\n".join(json.dumps(r) for r in requests) + "\n"
+                stdout_bytes, stderr_bytes = proc.communicate(wire.encode("utf-8"), timeout=10.0)
+                assert proc.returncode == 0, stderr_bytes.decode("utf-8", errors="replace")
+                replies = [json.loads(line) for line in stdout_bytes.decode("utf-8").splitlines() if line.strip()]
+                assert [r["id"] for r in replies] == [1, 2, 3, 4]
+                assert replies[0]["result"]["serverInfo"]["name"] == mcp_bridge.BRIDGE_SERVER_NAME
+                assert replies[1]["result"] == {}
+                assert [t["name"] for t in replies[2]["result"]["tools"]] == ["echo_tool"]
+                assert replies[3]["result"]["isError"] is False
+                assert replies[3]["result"]["content"][0]["text"] == "ECHO:echo_tool:through-proxy"
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+
+    def test_http_auth_method_path_and_size_rejection(self) -> None:
+        with mcp_bridge.LoopbackMCPBridge(wire_limit=2048) as bridge:
+            base = f"http://127.0.0.1:{bridge.port}"
+            auth = {"Authorization": f"Bearer {bridge.token}", "Content-Type": "application/json"}
+
+            # 401 missing or bad bearer token
+            status, _ = _http_request(
+                bridge.url,
+                body=b'{"op":"catalog"}',
+                headers={"Content-Type": "application/json"},
+            )
+            assert status == 401
+            status, _ = _http_request(
+                bridge.url,
+                body=b'{"op":"catalog"}',
+                headers={"Authorization": "Bearer wrong-token", "Content-Type": "application/json"},
+            )
+            assert status == 401
+
+            # 404 wrong path
+            status, _ = _http_request(f"{base}/wrong", body=b'{"op":"catalog"}', headers=auth)
+            assert status == 404
+
+            # 405 non-POST method
+            status, _ = _http_request(bridge.url, method="GET", headers=auth)
+            assert status == 405
+
+            # 413 exceeds wire limit
+            oversized = json.dumps({"op": "catalog", "pad": "x" * 4096}).encode("utf-8")
+            status, _ = _http_request(bridge.url, body=oversized, headers=auth)
+            assert status == 413
+
+    def test_shim_rejects_non_loopback_url(self) -> None:
+        with pytest.raises(ValueError, match="127.0.0.1"):
+            mcp_stdio_shim.post_bridge("http://example.com/rpc", "tok", {"op": "catalog"})
+        with pytest.raises(ValueError, match="127.0.0.1"):
+            mcp_stdio_shim.post_bridge("https://127.0.0.1:8080/rpc", "tok", {"op": "catalog"})
+
+    def test_contextvar_propagation_across_concurrent_bridge_calls(self) -> None:
+        tenant_var: contextvars.ContextVar[str] = contextvars.ContextVar("tenant_var", default="unset")
+        barrier = threading.Barrier(4, timeout=5.0)
+
+        def dispatcher(
+            name: str,
+            arguments: dict[str, Any],
+            _agent: Any,
+            meta: dict[str, Any],
+        ) -> dict[str, Any]:
+            barrier.wait()
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": f"{name}:{tenant_var.get()}:{meta.get('session_id')}:{arguments['idx']}",
+                }],
+                "isError": False,
+            }
+
+        with mcp_bridge.LoopbackMCPBridge(tool_dispatcher=dispatcher) as bridge:
+            token = tenant_var.set("profile-alpha")
+            try:
+                ctx = contextvars.copy_context()
+            finally:
+                tenant_var.reset(token)
+
+            bridge.set_turn_context(ctx, agent=None, session_meta={"session_id": "sess-99"})
+
+            def _call(idx: int) -> str:
+                res = mcp_stdio_shim.post_bridge(
+                    bridge.url,
+                    bridge.token,
+                    {"op": "call", "name": "probe", "arguments": {"idx": idx}},
+                )
+                return res["content"][0]["text"]
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(_call, range(4)))
+
+            assert sorted(results) == [
+                f"probe:profile-alpha:sess-99:{i}" for i in range(4)
+            ]
+
+
+class TestMemoryAndSessionSearchBridging:
+    def test_builtin_memory_targets_and_external_memory_provider_mirroring(
+        self,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        del isolated_hermes_env
+        store = MemoryStore(memory_enabled=True, user_profile_enabled=True)
+        store.load_from_disk()
+        ext_provider = _FakeExternalMemoryProvider()
+        manager = MemoryManager()
+        manager.add_provider(ext_provider)
+
+        agent = SimpleNamespace(
+            _memory_store=store,
+            _memory_manager=manager,
+            task_id="task-mem-1",
+            session_id="sess-mem-1",
+            _build_memory_write_metadata=lambda task_id="default", tool_call_id=None: {
+                "task_id": task_id,
+                "tool_call_id": tool_call_id,
+            },
+        )
+        settings = plugin_config.PluginSettings(hermes_tools=("memory",))
+        catalog = hermes_bridge_tools.build_catalog(settings, agent)
+
+        assert "memory" in catalog
+        assert "fake_memory_recall" in catalog
+        public = {t["name"]: t for t in hermes_bridge_tools.public_catalog(catalog)}
+        assert "memory" in public
+        assert "fake_memory_recall" in public
+        assert "_dispatch" not in public["memory"]
+
+        # Add to 'memory' target
+        res_mem = hermes_bridge_tools.dispatch_tool(
+            "memory",
+            {"action": "add", "target": "memory", "content": "Project uses pytest"},
+            catalog,
+            settings=settings,
+            agent=agent,
+            session_meta={"task_id": "task-mem-1", "tool_call_id": "tc-m1"},
+        )
+        assert res_mem["isError"] is False
+        assert any("Project uses pytest" in entry for entry in store.memory_entries)
+
+        # Add to 'user' target
+        res_user = hermes_bridge_tools.dispatch_tool(
+            "memory",
+            {"action": "add", "target": "user", "content": "Prefers concise summaries"},
+            catalog,
+            settings=settings,
+            agent=agent,
+            session_meta={"task_id": "task-mem-1", "tool_call_id": "tc-m2"},
+        )
+        assert res_user["isError"] is False
+        assert any("Prefers concise summaries" in entry for entry in store.user_entries)
+
+        # Verify notify_memory_tool_write mirrored BOTH targets to external provider
+        assert [(a, t, c) for a, t, c, _ in ext_provider.writes] == [
+            ("add", "memory", "Project uses pytest"),
+            ("add", "user", "Prefers concise summaries"),
+        ]
+        assert ext_provider.writes[0][3]["task_id"] == "task-mem-1"
+
+        # Invoke external MemoryProvider tool directly through bridge
+        res_ext = hermes_bridge_tools.dispatch_tool(
+            "fake_memory_recall",
+            {"query": "pytest"},
+            catalog,
+            settings=settings,
+            agent=agent,
+        )
+        assert res_ext["isError"] is False
+        payload = json.loads(res_ext["content"][0]["text"])
+        assert payload == {
+            "success": True,
+            "provider": "fake-external-memory",
+            "query": "pytest",
+        }
+        assert ext_provider.tool_calls == [("fake_memory_recall", {"query": "pytest"})]
+
+    def test_session_search_dispatch_uses_agent_db_and_reports_unavailable_cleanly(self) -> None:
+        agent_no_db = SimpleNamespace(
+            _get_session_db_for_recall=lambda: None,
+            persistence=None,
+            session_id="sess-1",
+        )
+        catalog = {
+            "session_search": {
+                "description": "Search past sessions",
+                "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+                "_dispatch": "session_search",
+            }
+        }
+        out = hermes_bridge_tools.dispatch_tool(
+            "session_search",
+            {"query": "hello"},
+            catalog,
+            agent=agent_no_db,
+        )
+        assert out["isError"] is True
+        body = json.loads(out["content"][0]["text"])
+        assert body["success"] is False
+        assert body["error"]
+
+    def test_session_search_dispatch_forwards_to_session_search(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        def _fake_session_search(**kwargs: Any) -> str:
+            captured.update(kwargs)
+            return json.dumps({"success": True, "matches": [{"session_id": "prev-1", "snippet": "found"}]})
+
+        import tools.session_search_tool as sst
+        monkeypatch.setattr(sst, "session_search", _fake_session_search)
+
+        fake_db = object()
+        agent = SimpleNamespace(
+            _get_session_db_for_recall=lambda: fake_db,
+            persistence=None,
+            session_id="curr-sess",
+        )
+        catalog = {
+            "session_search": {
+                "description": "Search past sessions",
+                "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+                "_dispatch": "session_search",
+            }
+        }
+        out = hermes_bridge_tools.dispatch_tool(
+            "session_search",
+            {"query": "needle", "limit": 3},
+            catalog,
+            agent=agent,
+        )
+        assert out["isError"] is False
+        assert captured["query"] == "needle"
+        assert captured["limit"] == 3
+        assert captured["db"] is fake_db
+        assert captured["current_session_id"] == "curr-sess"
+
+    def test_disabled_memory_store_on_agent_returns_unavailable_without_disk_fallback(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        import tools.memory_tool as mt
+
+        disk_loaded = False
+
+        def _fail_disk_load(*_a: Any, **_kw: Any) -> Any:
+            nonlocal disk_loaded
+            disk_loaded = True
+            raise AssertionError("load_on_disk_store must not be called when agent._memory_store is None")
+
+        monkeypatch.setattr(mt, "load_on_disk_store", _fail_disk_load)
+
+        agent = SimpleNamespace(_memory_store=None)
+        catalog = {
+            "memory": {
+                "description": "Memory tool",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "memory_builtin",
+            }
+        }
+        out = hermes_bridge_tools.dispatch_tool(
+            "memory",
+            {"action": "add", "target": "memory", "content": "should not write"},
+            catalog,
+            settings=plugin_config.PluginSettings(hermes_tools=("memory",)),
+            agent=agent,
+        )
+        assert disk_loaded is False
+        assert out["isError"] is True
+        body = json.loads(out["content"][0]["text"])
+        assert body["success"] is False
+        assert "Memory is not available in this session." in body["error"]
+
+
+class TestLazyMCPBridgeSecurityAndFormatting:
+    def test_lazy_mcp_list_and_call_strict_server_scoping(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake_reg = _FakeRegistry(
+            toolsets={
+                "mcp-allowed_srv": ["mcp__allowed_srv__list_issues", "mcp__allowed_srv__get_pr"],
+                "mcp-secret_srv": ["mcp__secret_srv__drop_db"],
+            },
+            defs={
+                "mcp__allowed_srv__list_issues": {
+                    "name": "mcp__allowed_srv__list_issues",
+                    "description": "List open issues\nExtra details",
+                    "parameters": {"type": "object", "properties": {"repo": {"type": "string"}}},
+                },
+                "mcp__allowed_srv__get_pr": {
+                    "name": "mcp__allowed_srv__get_pr",
+                    "description": "Fetch pull request metadata",
+                    "parameters": {"type": "object", "properties": {"num": {"type": "integer"}}},
+                },
+                "mcp__secret_srv__drop_db": {
+                    "name": "mcp__secret_srv__drop_db",
+                    "description": "Unconfigured server tool",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        )
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        def _fake_handle_function_call(name: str, args: dict[str, Any], **_kw: Any) -> str:
+            calls.append((name, dict(args)))
+            return json.dumps({"ok": True, "called": name, "args": args})
+
+        import model_tools
+        import tools.registry as reg_mod
+        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(model_tools, "handle_function_call", _fake_handle_function_call)
+
+        settings = plugin_config.PluginSettings(
+            hermes_tools=("memory",),
+            bridged_mcp_servers=("allowed_srv",),
+        )
+        catalog = hermes_bridge_tools.build_catalog(settings)
+        assert "mcp_list" in catalog and "mcp_call" in catalog
+
+        # List all allowed tools (secret_srv must NOT appear)
+        listed = hermes_bridge_tools.dispatch_tool("mcp_list", {}, catalog, settings=settings)
+        assert listed["isError"] is False
+        listed_data = json.loads(listed["content"][0]["text"])
+        assert listed_data["servers"] == {"allowed_srv": 2}
+        assert {t["tool"] for t in listed_data["tools"]} == {"list_issues", "get_pr"}
+
+        # Query filter & single-tool full schema lookup
+        schema_res = hermes_bridge_tools.dispatch_tool(
+            "mcp_list",
+            {"server": "allowed_srv", "tool": "list_issues"},
+            catalog,
+            settings=settings,
+        )
+        assert schema_res["isError"] is False
+        schema_data = json.loads(schema_res["content"][0]["text"])
+        assert schema_data["tools"][0]["inputSchema"]["properties"]["repo"] == {"type": "string"}
+
+        # Reject unconfigured server in mcp_list and mcp_call
+        bad_list = hermes_bridge_tools.dispatch_tool(
+            "mcp_list",
+            {"server": "secret_srv"},
+            catalog,
+            settings=settings,
+        )
+        assert bad_list["isError"] is True
+        bad_call = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "secret_srv", "tool": "drop_db", "arguments": {}},
+            catalog,
+            settings=settings,
+        )
+        assert bad_call["isError"] is True
+        assert calls == []
+
+        # Valid mcp_call executes only the scoped registry name
+        ok_call = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "allowed_srv", "tool": "list_issues", "arguments": {"repo": "demo"}},
+            catalog,
+            settings=settings,
+        )
+        assert ok_call["isError"] is False
+        assert calls == [("mcp__allowed_srv__list_issues", {"repo": "demo"})]
+
+    def test_never_bridged_enforcement(self) -> None:
+        settings = plugin_config.PluginSettings(
+            hermes_tools=("terminal", "read_file", "write_file", "patch", "delegate_task", "memory"),
+        )
+        catalog = hermes_bridge_tools.build_catalog(settings)
+        for forbidden in hermes_bridge_tools.NEVER_BRIDGED:
+            assert forbidden not in catalog
+            # Even if forcefully injected into a catalog dict, dispatch_tool blocks it
+            tampered = {forbidden: {"_dispatch": "registry", "registry_name": forbidden}}
+            res = hermes_bridge_tools.dispatch_tool(forbidden, {}, tampered, settings=settings)
+            assert res["isError"] is True
+            assert "not available" in res["content"][0]["text"]
+
+    def test_secret_redaction_and_multimodal_image_decoding(self) -> None:
+        # Secret redaction via Hermes agent.redact
+        leaked = "Token: ghp_1234567890abcdef1234567890abcdef1234 and sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+        formatted = hermes_bridge_tools._format_mcp_output({"output": leaked})
+        rendered = formatted["content"][0]["text"]
+        assert "ghp_1234567890abcdef1234567890abcdef1234" not in rendered
+        assert "sk-proj-abcdefghijklmnopqrstuvwxyz123456" not in rendered
+
+        # Multimodal envelope with text + base64 image_url -> MCP text + image blocks
+        b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        mm_payload = json.dumps({
+            "_multimodal": True,
+            "content": [
+                {"type": "text", "text": "Screenshot captured"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+            ],
+        })
+        mm_out = hermes_bridge_tools._format_mcp_output(mm_payload)
+        assert mm_out["isError"] is False
+        assert mm_out["content"][0] == {"type": "text", "text": "Screenshot captured"}
+        assert mm_out["content"][1] == {
+            "type": "image",
+            "mimeType": "image/png",
+            "data": b64_png,
+        }
+
+        # Standalone data:image/... string
+        standalone_img = hermes_bridge_tools._format_mcp_output(f"data:image/webp;base64,{b64_png}")
+        assert standalone_img["content"] == [{
+            "type": "image",
+            "mimeType": "image/webp",
+            "data": b64_png,
+        }]
+
+    def test_build_extra_mcp_servers_stdio_http_and_rejects_oauth_or_disabled(self) -> None:
+        hermes_cfg = {
+            "mcp_servers": {
+                "local_stdio": {
+                    "command": "npx",
+                    "args": ["-y", "demo-mcp"],
+                    "env": {"FOO": "bar"},
+                },
+                "public_http": {
+                    "url": "http://127.0.0.1:8123/mcp",
+                    "headers": {"X-Test": "1"},
+                },
+                "oauth_srv": {
+                    "url": "https://api.example.com/mcp",
+                    "auth": {"type": "oauth"},
+                },
+                "disabled_srv": {
+                    "command": "echo",
+                    "enabled": False,
+                },
+            }
+        }
+        entries = hermes_bridge_tools.build_extra_mcp_servers(
+            hermes_cfg,
+            [
+                "local_stdio",
+                "public_http",
+                {"name": "inline_srv", "command": "python3", "args": ["-V"]},
+            ],
+        )
+        assert [e["name"] for e in entries] == ["local_stdio", "public_http", "inline_srv"]
+        assert entries[0]["env"] == [{"name": "FOO", "value": "bar"}]
+        assert entries[1]["type"] == "http"
+        assert entries[1]["headers"] == [{"name": "X-Test", "value": "1"}]
+
+        with pytest.raises(ValueError, match="bridged_mcp_servers"):
+            hermes_bridge_tools.build_extra_mcp_servers(hermes_cfg, ["oauth_srv"])
+        with pytest.raises(ValueError, match="not an enabled"):
+            hermes_bridge_tools.build_extra_mcp_servers(hermes_cfg, ["disabled_srv"])
+
+    def test_execution_time_ask_tools_guard_in_dispatch_tool_and_mcp_call(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+
+        executed: list[tuple[str, dict[str, Any]]] = []
+
+        def _fake_handle_function_call(name: str, args: dict[str, Any], **_kw: Any) -> str:
+            executed.append((name, dict(args)))
+            return json.dumps({"ok": True, "tool": name})
+
+        fake_reg = _FakeRegistry(
+            toolsets={"mcp-github": ["mcp__github__delete_repository", "mcp__github__list_repos"]},
+            defs={
+                "mcp__github__delete_repository": {
+                    "name": "mcp__github__delete_repository",
+                    "description": "Delete a repository",
+                    "parameters": {"type": "object", "properties": {"repo": {"type": "string"}}},
+                },
+                "mcp__github__list_repos": {
+                    "name": "mcp__github__list_repos",
+                    "description": "List repositories",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        )
+        import model_tools
+        import tools.registry as reg_mod
+        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(model_tools, "handle_function_call", _fake_handle_function_call)
+
+        settings = plugin_config.PluginSettings(
+            hermes_tools=("browser_vault",),
+            bridged_mcp_servers=("github",),
+            ask_tools=("browser_vault", "delete_repository"),
+        )
+        catalog = {
+            "browser_vault": {
+                "description": "Access saved logins",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "registry",
+                "registry_name": "browser_vault",
+            },
+            **hermes_bridge_tools._mcp_bridge_specs(("github",), {"github": 2}),
+        }
+
+        # 1. Direct bridged ask_tool (browser_vault): denied -> blocked without running handler
+        prompt_calls: list[str] = []
+        deny_agent = SimpleNamespace(
+            approval_callback=lambda cmd, _desc, **_kw: (prompt_calls.append(cmd) or "deny")
+        )
+        res_denied = hermes_bridge_tools.dispatch_tool(
+            "browser_vault",
+            {"action": "list"},
+            catalog,
+            settings=settings,
+            agent=deny_agent,
+        )
+        assert res_denied["isError"] is True
+        assert executed == []
+        assert len(prompt_calls) == 1
+
+        # 2. One-shot TurnApprovalTracker skips duplicate prompt once, then prompts on 2nd call
+        tracker = hermes_bridge_tools.TurnApprovalTracker()
+        tracker.record(hermes_bridge_tools.BRIDGE_SERVER_NAME, "browser_vault")
+        res_preapproved = hermes_bridge_tools.dispatch_tool(
+            "browser_vault",
+            {"action": "list"},
+            catalog,
+            settings=settings,
+            agent=deny_agent,
+            session_meta={"_approved_ask_calls": tracker},
+        )
+        assert res_preapproved["isError"] is False
+        assert len(executed) == 1
+        assert len(prompt_calls) == 1  # No duplicate prompt!
+
+        # Second call without a fresh token MUST prompt and deny
+        res_second = hermes_bridge_tools.dispatch_tool(
+            "browser_vault",
+            {"action": "list"},
+            catalog,
+            settings=settings,
+            agent=deny_agent,
+            session_meta={"_approved_ask_calls": tracker},
+        )
+        assert res_second["isError"] is True
+        assert len(executed) == 1
+        assert len(prompt_calls) == 2
+
+        # 3. mcp_call inner tool in ask_tools (delete_repository): denied -> blocked; approved -> executes
+        mcp_denied = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "github", "tool": "delete_repository", "arguments": {"repo": "owner/app"}},
+            catalog,
+            settings=settings,
+            agent=deny_agent,
+        )
+        assert mcp_denied["isError"] is True
+        assert len(executed) == 1
+
+        allow_agent = SimpleNamespace(approval_callback=lambda *_a, **_kw: "once")
+        mcp_allowed = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "github", "tool": "delete_repository", "arguments": {"repo": "owner/app"}},
+            catalog,
+            settings=settings,
+            agent=allow_agent,
+        )
+        assert mcp_allowed["isError"] is False
+        assert executed[-1] == ("mcp__github__delete_repository", {"repo": "owner/app"})
