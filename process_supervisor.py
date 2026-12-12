@@ -16,9 +16,9 @@ import time
 from typing import Any
 
 try:
-    from .config import PluginSettings
+    from .config import PluginSettings, expand_path
 except ImportError:
-    from config import PluginSettings
+    from config import PluginSettings, expand_path
 
 ACP_STREAM_LIMIT = 40 * 1024 * 1024  # 40 MiB line buffer for large JSON-RPC messages
 
@@ -52,6 +52,7 @@ _POSIX_SAFE_ENV_KEYS: frozenset[str] = frozenset({
 })
 
 _WINDOWS_SAFE_ENV_KEYS: frozenset[str] = frozenset({
+    "HOME",
     "USERPROFILE",
     "HOMEDRIVE",
     "HOMEPATH",
@@ -156,7 +157,7 @@ def build_clean_agy_env(gemini_dir: str = "", temp_dir: str | None = None) -> di
     ``agy`` relies solely on the normal OS user Antigravity login.
     """
     del gemini_dir  # Passed explicitly via `--gemini-dir` in build_agy_argv; never via GEMINI_* env.
-    is_windows = os.name == "nt"
+    is_windows = _is_windows()
     if is_windows:
         safe_upper = {k.upper() for k in _WINDOWS_SAFE_ENV_KEYS}
         env = {
@@ -193,6 +194,26 @@ def _has_flag(args: Sequence[str], flag: str) -> bool:
     return any(a == flag or a.startswith(prefix) for a in args)
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def prepare_subprocess_argv(
+    binary: str,
+    args: Sequence[str],
+    *,
+    platform_name: str | None = None,
+) -> list[str]:
+    """Prepare argv for direct subprocess execution, wrapping Windows ``.cmd``/``.bat`` shims."""
+    is_win = _is_windows() if platform_name is None else (platform_name == "nt")
+    bin_str = str(binary)
+    arg_list = [str(a) for a in args]
+    if is_win and bin_str.lower().endswith((".cmd", ".bat")):
+        comspec = os.environ.get("COMSPEC", "").strip() or "cmd.exe"
+        return [comspec, "/d", "/s", "/c", bin_str, *arg_list]
+    return [bin_str, *arg_list]
+
+
 def build_agy_argv(
     binary: str,
     settings: PluginSettings,
@@ -209,7 +230,7 @@ def build_agy_argv(
         argv.append("--include-default-customizations=false")
 
     if settings.gemini_dir and not _has_flag(argv[1:], "--gemini-dir"):
-        argv.extend(["--gemini-dir", str(Path(settings.gemini_dir).expanduser())])
+        argv.extend(["--gemini-dir", str(expand_path(settings.gemini_dir))])
 
     return argv
 
@@ -257,7 +278,8 @@ async def spawn_agy_process(
         if preexec is not None:
             kwargs["preexec_fn"] = preexec
 
-    proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+    exec_argv = prepare_subprocess_argv(str(argv[0]), argv[1:])
+    proc = await asyncio.create_subprocess_exec(*exec_argv, **kwargs)
     register_live_pid(proc.pid)
     return proc
 
@@ -313,8 +335,11 @@ async def terminate_process_tree(
             return
 
         if os.name == "nt":
-            with suppress(ProcessLookupError, OSError):
-                proc.terminate()
+            if pid:
+                await asyncio.to_thread(_windows_taskkill, pid, force=False)
+            else:
+                with suppress(ProcessLookupError, OSError):
+                    proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=max(0.1, grace_seconds))
                 return
@@ -391,15 +416,14 @@ def terminate_process_tree_sync(
 
     try:
         if os.name == "nt":
-            if proc is not None:
-                with suppress(OSError):
-                    proc.terminate()
-            else:
-                _windows_taskkill(pid, force=False)
+            _windows_taskkill(pid, force=False)
             deadline = time.monotonic() + max(0.05, grace_seconds)
             while time.monotonic() < deadline:
-                if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
-                    return
+                if proc is not None:
+                    if hasattr(proc, "poll") and proc.poll() is not None:
+                        return
+                    if getattr(proc, "returncode", None) is not None:
+                        return
                 time.sleep(0.05)
             _windows_taskkill(pid, force=True)
             if proc is not None:

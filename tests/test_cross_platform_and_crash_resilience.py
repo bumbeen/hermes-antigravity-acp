@@ -1,0 +1,544 @@
+"""Focused tests for Wave 4: cross-platform Windows/macOS hardening, crash recovery, interrupts, and v0.3.0."""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+import acp_protocol
+import client as acp_client_mod
+import config as plugin_config
+import mcp_bridge
+import mcp_stdio_shim
+import process_supervisor
+import session_pool as pool_mod
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _make_exec(path: Path, body: str = "#!/usr/bin/env bash\nexit 0\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def _load_plugin_init() -> Any:
+    mod_name = "hermes_antigravity_acp_wave4_test_init"
+    spec = importlib.util.spec_from_file_location(mod_name, PLUGIN_ROOT / "__init__.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestCrossPlatformBinaryAndPaths:
+    def test_expandvars_for_windows_and_posix_binary_workspace_and_gemini_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # POSIX $VAR expansion for binary, workspace_dir, and gemini_dir
+        custom_root = tmp_path / "posix_root"
+        posix_bin = _make_exec(custom_root / "bin" / "agy")
+        monkeypatch.setenv("CUSTOM_AGY_ROOT", str(custom_root))
+        assert plugin_config._resolve_candidate_binary("$CUSTOM_AGY_ROOT/bin/agy") == str(posix_bin)
+
+        ws = plugin_config.resolve_workspace_dir(
+            plugin_config.PluginSettings(workspace_dir="$CUSTOM_AGY_ROOT/ws"),
+            tmp_path / "hermes_home",
+        )
+        assert ws == (custom_root / "ws").resolve()
+        assert ws.is_dir()
+
+        argv = process_supervisor.build_agy_argv(
+            str(posix_bin),
+            plugin_config.PluginSettings(gemini_dir="$CUSTOM_AGY_ROOT/.gemini"),
+        )
+        assert "--gemini-dir" in argv
+        assert argv[argv.index("--gemini-dir") + 1] == str(custom_root / ".gemini")
+
+        # Windows %APPDATA% expansion + .cmd selection
+        appdata = tmp_path / "AppData" / "Roaming"
+        npm_dir = appdata / "npm"
+        npm_dir.mkdir(parents=True)
+        posix_shim = npm_dir / "agy"
+        posix_shim.write_text("#!/bin/sh\necho posix\n", encoding="utf-8")
+        win_cmd = npm_dir / "agy.cmd"
+        win_cmd.write_text("@echo off\r\n", encoding="utf-8")
+
+        monkeypatch.setattr(plugin_config, "_is_windows", lambda: True)
+        monkeypatch.setenv("APPDATA", str(appdata))
+
+        assert plugin_config._resolve_candidate_binary(r"%APPDATA%\npm\agy.cmd") == str(win_cmd)
+        # Extensionless path on Windows must resolve to .cmd/.exe, NEVER the POSIX shim.
+        assert plugin_config._resolve_candidate_binary(r"%APPDATA%\npm\agy") == str(win_cmd)
+
+        # If .exe also exists alongside .cmd, .exe takes precedence.
+        win_exe = npm_dir / "agy.exe"
+        win_exe.write_bytes(b"MZ")
+        assert plugin_config._resolve_candidate_binary(r"%APPDATA%\npm\agy") == str(win_exe)
+
+        # Extensionless POSIX shim alone (no .exe/.cmd/.bat) is rejected on Windows!
+        only_shim_dir = tmp_path / "only_shim"
+        only_shim_dir.mkdir()
+        only_shim = only_shim_dir / "agy"
+        only_shim.write_text("#!/bin/sh\n", encoding="utf-8")
+        assert plugin_config._resolve_candidate_binary(str(only_shim)) is None
+
+    def test_posix_and_windows_gui_fallback_directories(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_COMMAND", raising=False)
+        monkeypatch.delenv("AGY_COMMAND", raising=False)
+        monkeypatch.setenv("PATH", str(tmp_path / "empty_path"))
+
+        # POSIX fallback checks ~/.npm-global/bin/agy, ~/.bun/bin/agy, ~/.volta/bin/agy,
+        # ~/.asdf/shims/agy, ~/.hermes/bin/agy (and Homebrew /usr/local)
+        fake_home = tmp_path / "home_posix"
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+        fallback_list = plugin_config._posix_gui_fallback_paths()
+        expected_posix = {
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+            fake_home / ".local" / "share" / "mise" / "shims" / "agy",
+            fake_home / ".local" / "bin" / "agy",
+            fake_home / ".npm-global" / "bin" / "agy",
+            fake_home / ".bun" / "bin" / "agy",
+            fake_home / ".volta" / "bin" / "agy",
+            fake_home / ".asdf" / "shims" / "agy",
+            fake_home / ".hermes" / "bin" / "agy",
+        }
+        assert expected_posix <= set(fallback_list)
+
+        bun_agy = _make_exec(fake_home / ".bun" / "bin" / "agy")
+        assert plugin_config.resolve_agy_binary(plugin_config.PluginSettings()) == str(bun_agy)
+
+        # Windows fallback directories check agy.exe / agy.cmd / agy.bat across all GUI dirs
+        win_profile = tmp_path / "Users" / "dev"
+        win_appdata = win_profile / "AppData" / "Roaming"
+        win_local = win_profile / "AppData" / "Local"
+        monkeypatch.setattr(plugin_config, "_is_windows", lambda: True)
+        monkeypatch.setenv("USERPROFILE", str(win_profile))
+        monkeypatch.setenv("APPDATA", str(win_appdata))
+        monkeypatch.setenv("LOCALAPPDATA", str(win_local))
+
+        win_dirs = set(plugin_config._windows_gui_fallback_dirs())
+        assert {
+            win_appdata / "npm",
+            win_local / "Programs",
+            win_local / "mise" / "shims",
+            win_profile / ".local" / "bin",
+            win_profile / "scoop" / "shims",
+            win_local / "Microsoft" / "WinGet" / "Links",
+            win_profile / ".bun" / "bin",
+            win_local / "Volta" / "bin",
+            win_profile / ".hermes" / "bin",
+        } <= win_dirs
+
+        # Extensionless POSIX shim in %APPDATA%\npm must be skipped in favor of real .cmd in scoop
+        (win_appdata / "npm").mkdir(parents=True)
+        (win_appdata / "npm" / "agy").write_text("#!/bin/sh\n", encoding="utf-8")
+        scoop_cmd = win_profile / "scoop" / "shims" / "agy.cmd"
+        scoop_cmd.parent.mkdir(parents=True)
+        scoop_cmd.write_text("@echo off\r\n", encoding="utf-8")
+        assert plugin_config.resolve_agy_binary(plugin_config.PluginSettings()) == str(scoop_cmd)
+
+
+class TestWindowsSubprocessTreeKillEnvShimAndUri:
+    def test_prepare_subprocess_argv_wraps_cmd_and_bat_on_windows(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+        cmd_argv = process_supervisor.prepare_subprocess_argv(
+            r"C:\Users\dev\AppData\Roaming\npm\agy.cmd",
+            ["acp", "--include-default-customizations=false"],
+            platform_name="nt",
+        )
+        assert cmd_argv == [
+            r"C:\Windows\System32\cmd.exe",
+            "/d",
+            "/s",
+            "/c",
+            r"C:\Users\dev\AppData\Roaming\npm\agy.cmd",
+            "acp",
+            "--include-default-customizations=false",
+        ]
+
+        bat_argv = process_supervisor.prepare_subprocess_argv(
+            r"C:\tools\AGY.BAT",
+            ["login"],
+            platform_name="nt",
+        )
+        assert bat_argv[:4] == [r"C:\Windows\System32\cmd.exe", "/d", "/s", "/c"]
+        assert bat_argv[4:] == [r"C:\tools\AGY.BAT", "login"]
+
+        # .exe on Windows and any binary on POSIX pass straight through
+        exe_argv = process_supervisor.prepare_subprocess_argv(
+            r"C:\tools\agy.exe",
+            ["acp"],
+            platform_name="nt",
+        )
+        assert exe_argv == [r"C:\tools\agy.exe", "acp"]
+
+        posix_argv = process_supervisor.prepare_subprocess_argv(
+            "/usr/local/bin/agy.cmd",
+            ["acp"],
+            platform_name="posix",
+        )
+        assert posix_argv == ["/usr/local/bin/agy.cmd", "acp"]
+
+    def test_auth_handler_uses_prepare_subprocess_argv_for_windows_cmd(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        plugin_mod = _load_plugin_init()
+        win_cmd = tmp_path / "agy.cmd"
+        win_cmd.write_text("@echo off\r\n", encoding="utf-8")
+
+        monkeypatch.setattr(plugin_mod._process_supervisor, "_is_windows", lambda: True)
+        monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+        monkeypatch.setattr(plugin_mod, "_is_interactive_tty", lambda: True)
+        monkeypatch.setattr(plugin_mod._config, "resolve_agy_binary", lambda _s: str(win_cmd))
+
+        recorded_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+            recorded_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+
+        assert plugin_mod.antigravity_auth_handler("login", SimpleNamespace(no_browser=True)) is True
+        assert plugin_mod.antigravity_auth_handler("logout", SimpleNamespace()) is True
+
+        assert recorded_cmds[0] == [
+            r"C:\Windows\System32\cmd.exe",
+            "/d",
+            "/s",
+            "/c",
+            str(win_cmd),
+            "login",
+            "--no-browser",
+        ]
+        assert recorded_cmds[1] == [
+            r"C:\Windows\System32\cmd.exe",
+            "/d",
+            "/s",
+            "/c",
+            str(win_cmd),
+            "logout",
+        ]
+
+    def test_windows_tree_kill_calls_taskkill_before_fallback_kill(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(os, "name", "nt")
+        events: list[str] = []
+
+        def _fake_taskkill(pid: int, *, force: bool) -> None:
+            events.append(f"taskkill:{pid}:force={force}")
+
+        monkeypatch.setattr(process_supervisor, "_windows_taskkill", _fake_taskkill)
+
+        # Async terminate_process_tree: graceful taskkill /T FIRST, then force taskkill + kill on timeout
+        class _StubbornAsyncProc:
+            pid = 4242
+            returncode: int | None = None
+
+            def terminate(self) -> None:
+                events.append("proc.terminate")
+
+            def kill(self) -> None:
+                events.append("proc.kill")
+                self.returncode = 1
+
+            async def wait(self) -> int:
+                if self.returncode is not None:
+                    return self.returncode
+                await asyncio.sleep(5.0)
+                return 0
+
+        asyncio.run(process_supervisor.terminate_process_tree(_StubbornAsyncProc(), grace_seconds=0.1))  # type: ignore[arg-type]
+        assert events[0] == "taskkill:4242:force=False"
+        assert "proc.terminate" not in events
+        assert "taskkill:4242:force=True" in events
+        assert events.index("taskkill:4242:force=True") < events.index("proc.kill")
+
+        # Sync terminate_process_tree_sync: graceful taskkill /T FIRST, then force taskkill + kill
+        events.clear()
+
+        class _StubbornSyncProc:
+            pid = 5151
+            returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def terminate(self) -> None:
+                events.append("sync.terminate")
+
+            def kill(self) -> None:
+                events.append("sync.kill")
+                self.returncode = 1
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return 1
+
+        process_supervisor.terminate_process_tree_sync(_StubbornSyncProc(), grace_seconds=0.06)  # type: ignore[arg-type]
+        assert events[0] == "taskkill:5151:force=False"
+        assert "sync.terminate" not in events
+        assert "taskkill:5151:force=True" in events
+        assert events.index("taskkill:5151:force=True") < events.index("sync.kill")
+
+    def test_windows_safe_env_preserves_home_and_shim_prefers_python_exe_with_utf8(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(process_supervisor, "_is_windows", lambda: True)
+        monkeypatch.setattr(mcp_bridge, "_is_windows", lambda: True)
+        monkeypatch.setenv("HOME", r"C:\Users\dev")
+        monkeypatch.setenv("USERPROFILE", r"C:\Users\dev")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+
+        env = process_supervisor.build_clean_agy_env()
+        assert env.get("HOME") == r"C:\Users\dev"
+        assert "OPENAI_API_KEY" not in env
+
+        py_dir = tmp_path / "py"
+        py_dir.mkdir()
+        pythonw = py_dir / "pythonw.exe"
+        python_exe = py_dir / "python.exe"
+        pythonw.write_bytes(b"MZ")
+        python_exe.write_bytes(b"MZ")
+
+        with mcp_bridge.LoopbackMCPBridge() as bridge:
+            entry = bridge.mcp_server_entry(python_exe=str(pythonw))
+            assert entry["command"] == str(python_exe)
+            env_map = {item["name"]: item["value"] for item in entry["env"]}
+            assert env_map["PYTHONUTF8"] == "1"
+
+    def test_windows_file_uri_encoding_preserves_drive_and_slashes(self) -> None:
+        part = {
+            "type": "file",
+            "filename": r"C:\Users\me\a.txt",
+            "text": "hello",
+        }
+        block = acp_client_mod._convert_file_part(part, supports_embedded_context=True)
+        assert block["type"] == "resource"
+        assert block["resource"]["uri"] == "file:///C:/Users/me/a.txt"
+
+        spaced = acp_client_mod._convert_file_part(
+            {"type": "file", "filename": r"C:\Users\me\my notes.txt", "text": "hi"},
+            supports_embedded_context=True,
+        )
+        assert spaced["resource"]["uri"] == "file:///C:/Users/me/my%20notes.txt"
+        assert "%5C" not in spaced["resource"]["uri"]
+        assert "%3A" not in spaced["resource"]["uri"]
+
+
+class TestCrashRecoveryInterruptsAndDiagnostics:
+    def test_acp_error_status_codes_actionable_hints_and_classification(self) -> None:
+        plugin_mod = _load_plugin_init()
+        from agent.error_classifier import classify_api_error as hermes_classify
+
+        auth_err = acp_protocol.ACPError("Authentication required", code=-32000)
+        assert auth_err.status_code == 401
+        assert auth_err.is_auth_required is True
+        assert "agy login" in str(auth_err)
+
+        rate_err = acp_protocol.ACPError("Daily quota exhausted", code=429)
+        assert rate_err.status_code == 429
+
+        crash_err = acp_protocol.ACPError("Antigravity ACP connection closed")
+        assert crash_err.status_code == 503
+
+        missing_err = acp_client_mod.AntigravityBinaryMissing("binary not found")
+        assert "agy" in str(missing_err).lower()
+        assert "install" in str(missing_err).lower()
+
+        # Verify plugin classify_api_error verdicts directly
+        crash_verdict = plugin_mod.classify_api_error(crash_err)
+        assert crash_verdict is not None
+        assert crash_verdict["reason"] == "server_error"
+        assert crash_verdict["status_code"] == 503
+        assert crash_verdict["retryable"] is True
+        assert crash_verdict["should_fallback"] is True
+
+        for msg in (
+            "ACP stream failed: ValueError",
+            "Antigravity process is not running",
+            "Antigravity CLI exited unexpectedly (code 1)",
+        ):
+            v = plugin_mod.classify_api_error(acp_protocol.ACPError(msg))
+            assert v is not None and v["reason"] == "server_error" and v["retryable"] is True
+
+        quota_verdict = plugin_mod.classify_api_error(rate_err)
+        assert quota_verdict is not None
+        assert quota_verdict["reason"] == "rate_limit"
+        assert quota_verdict["status_code"] == 429
+        assert quota_verdict["should_fallback"] is True
+
+        # Verify through Hermes's real classify_api_error pipeline
+        classified_crash = hermes_classify(
+            crash_err,
+            provider="antigravity-acp",
+            model="gemini-4-neon",
+        )
+        assert classified_crash.reason.value == "server_error"
+        assert classified_crash.status_code == 503
+        assert classified_crash.retryable is True
+        assert classified_crash.should_fallback is True
+
+        classified_auth = hermes_classify(
+            auth_err,
+            provider="antigravity-acp",
+            model="gemini-4-neon",
+        )
+        assert classified_auth.reason.value == "auth_permanent"
+        assert classified_auth.status_code == 401
+        assert classified_auth.retryable is False
+
+    def test_pre_delta_crash_auto_recovers_once_and_never_retries_after_delta(
+        self,
+        make_fake_agy: Any,
+        tmp_path: Path,
+    ) -> None:
+        fake = make_fake_agy(name="agy-crash-recover")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            flag_file = tmp_path / "crash_once.flag"
+
+            # 1. Pre-delta crash on first attempt -> dead session closed, retried ONCE, succeeds transparently
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": f"@@crash_once_before_delta {flag_file}"}],
+                stream=False,
+                _acp_session_id="sess-crash-once",
+            )
+            assert "RECOVERED_AFTER_CRASH" in resp.choices[0].message.content
+            assert flag_file.exists()
+
+            # 2. Persistent pre-delta crash -> retries ONCE (2 total prompts), then raises ACPError(503)
+            always_counter = tmp_path / "always.attempts"
+            with pytest.raises(acp_protocol.ACPError) as exc_info:
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": f"@@crash_always_before_delta {always_counter}"}],
+                    stream=False,
+                    _acp_session_id="sess-crash-always",
+                )
+            assert exc_info.value.status_code == 503
+            assert always_counter.read_text(encoding="utf-8").splitlines() == ["attempt", "attempt"]
+
+            # 3. Post-delta crash -> emits partial delta, MUST NOT retry (exactly 1 prompt), raises ACPError(503)
+            after_counter = tmp_path / "after.attempts"
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": f"@@crash_after_delta {after_counter}"}],
+                stream=True,
+                _acp_session_id="sess-crash-after",
+            )
+            received_text: list[str] = []
+            with pytest.raises(acp_protocol.ACPError) as after_exc:
+                for chunk in stream:
+                    delta = chunk.choices[0].delta.content
+                    if delta:
+                        received_text.append(delta)
+            assert after_exc.value.status_code == 503
+            assert "PARTIAL_BEFORE_CRASH" in "".join(received_text)
+            assert after_counter.read_text(encoding="utf-8").splitlines() == ["attempt"]
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_user_stop_interrupt_raises_interrupted_error_for_hermes_agent(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-stop-interrupt")
+        fake_agent = SimpleNamespace(
+            session_id="sess-stop-1",
+            _interrupt_requested=False,
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            stream = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@slow 5.0"}],
+                stream=True,
+                _acp_session_id="sess-stop-1",
+            )
+
+            def _trigger_stop() -> None:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if any(m.get("method") == "session/prompt" for m in fake["read_log"]()):
+                        break
+                    time.sleep(0.02)
+                fake_agent._interrupt_requested = True
+                client.cancel()
+
+            stopper = threading.Thread(target=_trigger_stop, daemon=True)
+            stopper.start()
+            t0 = time.monotonic()
+            try:
+                with pytest.raises(InterruptedError, match="interrupted"):
+                    list(stream)
+            finally:
+                stopper.join(timeout=3.0)
+
+            assert (time.monotonic() - t0) < 2.0
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                cancels = [m for m in fake["read_log"]() if m.get("method") == "session/cancel"]
+                if cancels:
+                    break
+                time.sleep(0.02)
+            cancels = [m for m in fake["read_log"]() if m.get("method") == "session/cancel"]
+            assert len(cancels) == 1
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_v0_3_0_version_consistency_across_all_modules(self) -> None:
+        plugin_mod = _load_plugin_init()
+        from hermes_cli.plugins_manifest import parse_manifest_file
+
+        manifest = parse_manifest_file(
+            PLUGIN_ROOT / "plugin.yaml",
+            PLUGIN_ROOT,
+            source="user",
+            prefix="antigravity-acp",
+        )
+        assert manifest is not None
+        assert manifest.version == "0.3.0"
+        assert plugin_config.PLUGIN_VERSION == "0.3.0"
+        assert plugin_mod.PLUGIN_VERSION == "0.3.0"
+        assert mcp_stdio_shim.SHIM_VERSION == "0.3.0"

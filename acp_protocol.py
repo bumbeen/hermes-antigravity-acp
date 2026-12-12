@@ -134,6 +134,12 @@ _TERMINAL_TOOL_STATUSES: frozenset[str] = frozenset({
     "cancelled",
     "canceled",
 })
+_ERROR_TOOL_STATUSES: frozenset[str] = frozenset({
+    "failed",
+    "error",
+    "cancelled",
+    "canceled",
+})
 
 _THOUGHT_LEVEL_IDS: tuple[str, ...] = (
     "thought_level",
@@ -172,6 +178,10 @@ _PREVIEW_KEYS: tuple[str, ...] = (
 _MAX_TRACKED_TOOL_CALLS = 512
 _MAX_DIFF_LINES = 120
 _MAX_DIFF_CHARS = 4000
+_MAX_DIFF_INPUT_BYTES = 256 * 1024
+_MAX_DIFF_LINE_PRODUCT = 4_000_000
+_DIFF_OMITTED_NOTE = "[diff omitted: file too large for inline preview]"
+_AUTH_LOGIN_HINT = "Antigravity CLI (`agy`) is not signed in. Run `agy login` in a terminal, then try again."
 CANCEL_GRACE_SECONDS: float = 10.0
 
 
@@ -184,14 +194,43 @@ class ACPError(RuntimeError):
         *,
         code: int | None = None,
         data: Any = None,
+        status_code: int | None = None,
     ) -> None:
-        super().__init__(message)
+        raw_message = str(message)
+        lower = raw_message.lower()
+        is_auth = code == -32000 or "authentication required" in lower or "not logged in" in lower
+        if is_auth and "agy login" not in lower:
+            raw_message = f"{raw_message} — {_AUTH_LOGIN_HINT}"
+            lower = raw_message.lower()
+
+        if status_code is None:
+            if is_auth:
+                status_code = 401
+            elif (
+                code == 429
+                or "rate limit" in lower
+                or "too many requests" in lower
+                or "resource_exhausted" in lower
+                or "quota" in lower
+            ):
+                status_code = 429
+            elif (
+                "connection closed" in lower
+                or "acp stream failed" in lower
+                or "process is not running" in lower
+                or "exited unexpectedly" in lower
+            ):
+                status_code = 503
+
+        super().__init__(raw_message)
         self.code = code
         self.data = data
+        self.status_code = status_code
 
     @property
     def is_auth_required(self) -> bool:
-        return self.code == -32000 or "authentication required" in str(self).lower()
+        lower = str(self).lower()
+        return self.code == -32000 or "authentication required" in lower or "not logged in" in lower
 
 
 @dataclass
@@ -339,8 +378,13 @@ def _format_diff_block(
     if old_text == new_text:
         return ""
 
+    if len(old_text) + len(new_text) > _MAX_DIFF_INPUT_BYTES:
+        return _DIFF_OMITTED_NOTE
+
     old_lines = old_text.splitlines(keepends=True)
     new_lines = new_text.splitlines(keepends=True)
+    if len(old_lines) * len(new_lines) > _MAX_DIFF_LINE_PRODUCT:
+        return _DIFF_OMITTED_NOTE
     if old_lines and not old_lines[-1].endswith(("\n", "\r")):
         old_lines[-1] = old_lines[-1] + "\n"
     if new_lines and not new_lines[-1].endswith(("\n", "\r")):
@@ -437,23 +481,45 @@ def _extract_tool_summary(call: Mapping[str, Any], limit: int = 120) -> str:
     return ""
 
 
-def _extract_result_preview(call: Mapping[str, Any], limit: int = 200) -> str:
+def _extract_result_preview(
+    call: Mapping[str, Any],
+    limit: int = 200,
+    *,
+    diffs: Sequence[Mapping[str, Any]] | None = None,
+    include_diffs: bool = True,
+) -> str:
     content = call.get("content")
-    if isinstance(content, list):
+    if include_diffs:
         diff_parts: list[str] = []
         text_parts: list[str] = []
-        for item in content:
-            if not isinstance(item, Mapping):
-                continue
-            inner = item.get("content") if isinstance(item.get("content"), Mapping) else item
-            if not isinstance(inner, Mapping):
-                continue
-            if inner.get("type") == "diff":
-                formatted = _format_diff_block(inner)
-                if formatted:
-                    diff_parts.append(formatted)
-            elif isinstance(inner.get("text"), str) and inner["text"].strip():
-                text_parts.append(inner["text"].strip())
+        if diffs is not None:
+            for entry in diffs:
+                if isinstance(entry, Mapping):
+                    formatted = entry.get("diff")
+                    if isinstance(formatted, str) and formatted:
+                        diff_parts.append(formatted)
+            if isinstance(content, list):
+                for item in content:
+                    if not isinstance(item, Mapping):
+                        continue
+                    inner = item.get("content") if isinstance(item.get("content"), Mapping) else item
+                    if not isinstance(inner, Mapping) or inner.get("type") == "diff":
+                        continue
+                    if isinstance(inner.get("text"), str) and inner["text"].strip():
+                        text_parts.append(inner["text"].strip())
+        elif isinstance(content, list):
+            for item in content:
+                if not isinstance(item, Mapping):
+                    continue
+                inner = item.get("content") if isinstance(item.get("content"), Mapping) else item
+                if not isinstance(inner, Mapping):
+                    continue
+                if inner.get("type") == "diff":
+                    formatted = _format_diff_block(inner)
+                    if formatted:
+                        diff_parts.append(formatted)
+                elif isinstance(inner.get("text"), str) and inner["text"].strip():
+                    text_parts.append(inner["text"].strip())
         if diff_parts:
             combined = "\n\n".join([*text_parts, *diff_parts])
             if len(combined) > _MAX_DIFF_CHARS:
@@ -478,7 +544,7 @@ def _extract_result_preview(call: Mapping[str, Any], limit: int = 200) -> str:
             if not isinstance(item, Mapping):
                 continue
             inner = item.get("content") if isinstance(item.get("content"), Mapping) else item
-            if isinstance(inner, Mapping) and isinstance(inner.get("text"), str):
+            if isinstance(inner, Mapping) and inner.get("type") != "diff" and isinstance(inner.get("text"), str):
                 parts.append(inner["text"])
         if parts:
             return " ".join(" ".join(parts).split())[:limit]
@@ -494,7 +560,7 @@ def _extract_progress_text(
 ) -> str:
     """Build a compact single-line progress message for an intermediate tool update."""
     if update.get("content") is not None or update.get("rawOutput") is not None:
-        raw_preview = _extract_result_preview(update, limit=limit)
+        raw_preview = _extract_result_preview(update, limit=limit, include_diffs=False)
         if raw_preview:
             return " ".join(raw_preview.split())[:limit]
     title = update.get("title")
@@ -521,17 +587,26 @@ def _build_tool_call_meta(
     *,
     update: Mapping[str, Any] | None = None,
     status: str = "",
+    include_diffs: bool = False,
+    diffs: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     raw_input = existing.get("rawInput") if isinstance(existing.get("rawInput"), Mapping) else (
         existing.get("args") if isinstance(existing.get("args"), Mapping) else {}
     )
+    resolved_diffs: list[dict[str, str]]
+    if diffs is not None:
+        resolved_diffs = [dict(d) for d in diffs if isinstance(d, Mapping)]
+    elif include_diffs:
+        resolved_diffs = _extract_diff_blocks(existing)
+    else:
+        resolved_diffs = []
     meta: dict[str, Any] = {
         "raw_input": dict(raw_input),
         "locations": _extract_locations(existing),
         "title": existing.get("title") if isinstance(existing.get("title"), str) else "",
         "kind": existing.get("kind") if isinstance(existing.get("kind"), str) else "",
         "status": status,
-        "diffs": _extract_diff_blocks(existing),
+        "diffs": resolved_diffs,
     }
     if isinstance(update, Mapping):
         for key in ("progress", "total", "percent"):
@@ -661,6 +736,7 @@ class ACPSession:
         self._pending_first_prompt: str | None = None
         self._turn: _TurnState | None = None
         self._turn_cancelled = False
+        self._cancel_sent_for_turn = False
         self._pending_interactions: dict[Any, tuple[str, asyncio.Future[None]]] = {}
         self._answered_requests: set[Any] = set()
         self._waiting_for_user_count = 0
@@ -796,11 +872,11 @@ class ACPSession:
 
     async def _send(self, payload: Mapping[str, Any]) -> None:
         if self.proc is None or self.proc.returncode is not None or self.proc.stdin is None:
-            raise ACPError("Antigravity process is not running")
+            raise ACPError("Antigravity process is not running", status_code=503)
         line = (json.dumps({"jsonrpc": "2.0", **payload}, ensure_ascii=False) + "\n").encode("utf-8")
         async with self._write_lock:
             if self.proc is None or self.proc.returncode is not None or self.proc.stdin is None:
-                raise ACPError("Antigravity process is not running")
+                raise ACPError("Antigravity process is not running", status_code=503)
             self.proc.stdin.write(line)
             await self.proc.stdin.drain()
 
@@ -908,13 +984,14 @@ class ACPSession:
             raise
         except Exception as exc:
             self._failed = True
-            self._fail_waiters(ACPError(f"ACP stream failed: {type(exc).__name__}"))
+            self._fail_waiters(ACPError(f"ACP stream failed: {type(exc).__name__}", status_code=503))
             with suppress(Exception):
                 while await proc.stdout.read(8192):
                     pass
         finally:
             self._failed = True
-            self._fail_waiters(ACPError("Antigravity ACP connection closed"))
+            if not self._closing and not self._closed:
+                self._fail_waiters(ACPError("Antigravity ACP connection closed", status_code=503))
 
     def _handle_response(self, msg: Mapping[str, Any]) -> None:
         rid = msg.get("id")
@@ -1150,12 +1227,24 @@ class ACPSession:
                 )
             turn.completed_tools.add(call_id)
             turn.last_tool_progress.pop(call_id, None)
-            preview = _extract_result_preview(existing)
+            is_error_status = status in _ERROR_TOOL_STATUSES
+            formatted_diffs = [] if is_error_status else _extract_diff_blocks(existing)
+            complete_meta = _build_tool_call_meta(
+                existing,
+                update=update,
+                status=status,
+                diffs=formatted_diffs,
+            )
+            preview = _extract_result_preview(
+                existing,
+                diffs=formatted_diffs,
+                include_diffs=not is_error_status,
+            )
             existing["result_preview"] = preview
             _safe_invoke_with_optional_meta(
                 turn.callbacks.on_tool_complete,
                 (call_id, tool_name, summary, preview, status),
-                call_meta,
+                complete_meta,
             )
 
     def _is_turn_cancelled(self) -> bool:
@@ -1560,6 +1649,7 @@ class ACPSession:
     def prepare_for_turn(self) -> None:
         """Reset per-turn cancellation latch before attaching a new turn handle."""
         self._turn_cancelled = False
+        self._cancel_sent_for_turn = False
 
     async def prompt(
         self,
@@ -1720,7 +1810,8 @@ class ACPSession:
             if not cancel_fut.done():
                 cancel_fut.set_result(None)
 
-        if self.session_id and self.is_alive:
+        if self.session_id and self.is_alive and not self._cancel_sent_for_turn:
+            self._cancel_sent_for_turn = True
             with suppress(ACPError, OSError):
                 await self._send({
                     "method": "session/cancel",

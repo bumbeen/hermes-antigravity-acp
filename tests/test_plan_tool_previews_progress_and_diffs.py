@@ -396,9 +396,10 @@ class TestToolProgressAndUnifiedDiffs:
                 _acp_session_id="sess-simple-cb-1",
             )
             assert "DIFF_TOOL_DONE" in resp.choices[0].message.content
-            assert ("tool.started", "edit_file") in seen
-            assert seen.count(("tool.progress", "edit_file")) == 2
-            assert ("tool.completed", "edit_file") in seen
+            # Native `edit_file` maps consistently to `"patch"` across start, progress, and complete.
+            assert ("tool.started", "patch") in seen
+            assert seen.count(("tool.progress", "patch")) == 2
+            assert ("tool.completed", "patch") in seen
         finally:
             pool.shutdown_all_sync()
 
@@ -512,3 +513,174 @@ class TestToolProgressAndUnifiedDiffs:
         redacted = acp_client_mod._redact_text_for_display(diff, code_file=True)
         assert "MAX_TOKENS = 200" in redacted
         assert gh_pat not in redacted
+
+    def test_native_edit_tools_map_to_patch_and_failed_edits_omit_diff(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-edit-map")
+        starts: list[tuple[str, str, dict[str, Any]]] = []
+        progresses: list[tuple[str, str, str | None, dict[str, Any]]] = []
+        completes: list[tuple[str, str, dict[str, Any], str]] = []
+
+        fake_agent = SimpleNamespace(
+            session_id="sess-edit-map-1",
+            tool_start_callback=lambda cid, name, args: starts.append((cid, name, args)),
+            tool_progress_callback=lambda ev, name, preview=None, _args=None, **kw: progresses.append(
+                (ev, name, preview, kw)
+            ),
+            tool_complete_callback=lambda cid, name, args, res: completes.append((cid, name, args, res)),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            # 1. Real agy tool name `replace_file_content` maps to `"patch"` across start/progress/complete
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@tool_progress_and_diff replace_file_content"}],
+                stream=False,
+                _acp_session_id="sess-edit-map-1",
+            )
+            assert "DIFF_TOOL_DONE" in resp.choices[0].message.content
+            assert starts[0][1] == "patch"
+            assert [p[1] for p in progresses if p[0] == "tool.progress"] == ["patch", "patch"]
+            assert completes[0][1] == "patch"
+            assert extract_edit_diff(completes[0][1], completes[0][3]) is not None
+
+            # 2. Failed/denied edit does NOT emit JSON diff and surfaces the real error message
+            starts.clear()
+            progresses.clear()
+            completes.clear()
+            resp2 = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {"role": "user", "content": "@@tool_progress_and_diff replace_file_content"},
+                    {"role": "assistant", "content": resp.choices[0].message.content},
+                    {"role": "user", "content": "@@tool_edit_failed edit_file"},
+                ],
+                stream=False,
+                _acp_session_id="sess-edit-map-1",
+            )
+            assert "EDIT_FAILED_DONE" in resp2.choices[0].message.content
+            assert len(completes) == 1
+            cid, name, _args, res_text = completes[0]
+            assert cid == "tc-edit-fail-1"
+            assert name == "patch"
+            assert "Permission denied by user" in res_text
+            assert extract_edit_diff(name, res_text) is None
+            completed_events = [p for p in progresses if p[0] == "tool.completed"]
+            assert len(completed_events) == 1
+            assert completed_events[0][3]["is_error"] is True
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_large_diff_skips_difflib_and_diff_is_computed_once_per_terminal_completion(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import difflib
+
+        calls = 0
+        orig_unified_diff = difflib.unified_diff
+
+        def _counting_unified_diff(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return orig_unified_diff(*args, **kwargs)
+
+        monkeypatch.setattr(difflib, "unified_diff", _counting_unified_diff)
+
+        # 1. >256 KiB total text skips difflib completely
+        big_old = "a" * (140 * 1024)
+        big_new = "b" * (140 * 1024)
+        note_bytes = acp_protocol._format_diff_block(
+            {"type": "diff", "path": "big.txt", "oldText": big_old, "newText": big_new}
+        )
+        assert note_bytes == "[diff omitted: file too large for inline preview]"
+        assert calls == 0
+
+        # 2. >4_000_000 line product skips difflib completely (2005 * 2005 = 4,020,025 < 256 KiB)
+        many_old = "x\n" * 2005
+        many_new = "y\n" * 2005
+        assert len(many_old) + len(many_new) < 256 * 1024
+        note_lines = acp_protocol._format_diff_block(
+            {"type": "diff", "path": "many.txt", "oldText": many_old, "newText": many_new}
+        )
+        assert note_lines == "[diff omitted: file too large for inline preview]"
+        assert calls == 0
+
+        # 3. Single tool lifecycle with non-terminal updates + terminal diff computes unified_diff ONCE
+        session = acp_protocol.ACPSession("agy")
+        session.session_id = "s-diff-once"
+        seen_complete_meta: list[dict[str, Any]] = []
+        session._turn = acp_protocol._TurnState(
+            acp_protocol.TurnCallbacks(
+                on_tool_start=lambda _cid, _n, _s, _m: None,
+                on_tool_progress=lambda _cid, _n, _msg, _m: None,
+                on_tool_complete=lambda _cid, _n, _s, _p, _st, m: seen_complete_meta.append(m),
+            )
+        )
+        diff_block = {"type": "diff", "path": "src/a.py", "oldText": "a = 1\n", "newText": "a = 2\n"}
+        session._handle_session_update({
+            "sessionId": "s-diff-once",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-once",
+                "name": "edit_file",
+                "kind": "edit",
+                "status": "in_progress",
+                "content": [diff_block],
+            },
+        })
+        assert calls == 0  # Non-terminal start must NOT compute diff!
+        session._handle_session_update({
+            "sessionId": "s-diff-once",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-once",
+                "status": "in_progress",
+                "title": "Writing src/a.py",
+                "content": [diff_block],
+            },
+        })
+        assert calls == 0  # Non-terminal progress must NOT compute diff!
+        session._handle_session_update({
+            "sessionId": "s-diff-once",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-once",
+                "status": "completed",
+                "content": [diff_block],
+            },
+        })
+        assert calls == 1  # Computed exactly ONCE on terminal completion!
+        assert len(seen_complete_meta) == 1
+        assert len(seen_complete_meta[0]["diffs"]) == 1
+
+    def test_huge_tool_arg_strings_are_pretruncated_before_redaction(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        observed_lengths: list[int] = []
+        orig_redact = acp_client_mod._redact_text_for_display
+
+        def _spy_redact(text: str, *, code_file: bool = False) -> str:
+            observed_lengths.append(len(text))
+            return orig_redact(text, code_file=code_file)
+
+        monkeypatch.setattr(acp_client_mod, "_redact_text_for_display", _spy_redact)
+
+        gh_pat = "ghp_1234567890abcdef1234567890abcdef"
+        huge_body = f"prefix {gh_pat} " + ("x" * (500 * 1024))
+        display_args = acp_client_mod.build_display_tool_args(
+            "write_file",
+            "",
+            {"raw_input": {"path": "big.txt", "content": huge_body}},
+        )
+        assert observed_lengths, "expected _redact_text_for_display to be invoked"
+        assert max(observed_lengths) <= 4000
+        assert gh_pat not in display_args["content"]
+        assert len(display_args["content"]) <= 1000

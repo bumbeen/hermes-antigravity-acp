@@ -13,6 +13,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import os
 from pathlib import Path
 import secrets
 import sys
@@ -27,6 +28,21 @@ RPC_PATH = "/rpc"
 
 CatalogProvider = Callable[[Any], list[dict[str, Any]]]
 ToolDispatcher = Callable[[str, dict[str, Any], Any, dict[str, Any]], dict[str, Any]]
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _resolve_shim_python(python_exe: str | None = None) -> str:
+    candidate = str(python_exe or sys.executable)
+    if _is_windows() and candidate:
+        normalized = candidate.replace("\\", "/")
+        if normalized.rsplit("/", 1)[-1].lower() == "pythonw.exe":
+            sibling = Path(candidate).with_name("python.exe")
+            if sibling.is_file():
+                return str(sibling)
+    return candidate
 
 
 def _error_mcp_result(message: str) -> dict[str, Any]:
@@ -307,12 +323,13 @@ class LoopbackMCPBridge:
         shim_path = Path(__file__).resolve().with_name("mcp_stdio_shim.py")
         return {
             "name": server_name,
-            "command": str(python_exe or sys.executable),
+            "command": _resolve_shim_python(python_exe),
             "args": ["-B", str(shim_path)],
             "env": [
                 {"name": "HERMES_ACP_BRIDGE_URL", "value": self.url},
                 {"name": "HERMES_ACP_BRIDGE_TOKEN", "value": self._token},
                 {"name": "HERMES_ACP_SERVER_NAME", "value": server_name},
+                {"name": "PYTHONUTF8", "value": "1"},
             ],
         }
 

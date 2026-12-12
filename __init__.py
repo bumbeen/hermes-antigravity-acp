@@ -206,20 +206,25 @@ def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] |
             "should_fallback": True,
         }
 
-    is_auth = bool(getattr(error, "is_auth_required", False)) or (
-        getattr(error, "code", None) == -32000
+    is_auth = (
+        bool(getattr(error, "is_auth_required", False))
+        or getattr(error, "code", None) == -32000
+        or getattr(error, "status_code", None) == 401
     )
     if is_auth or "authentication required" in lower or "not logged in" in lower:
         return {
             "reason": "auth_permanent",
+            "status_code": 401,
             "retryable": False,
             "should_fallback": False,
             "error_context": {"display_message": _LOGIN_HINT},
         }
 
     code = getattr(error, "code", None)
+    status_code = getattr(error, "status_code", None)
     if (
         code == 429
+        or status_code == 429
         or "rate limit" in lower
         or "too many requests" in lower
         or "resource_exhausted" in lower
@@ -228,6 +233,20 @@ def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] |
         return {
             "reason": "rate_limit",
             "status_code": 429,
+            "retryable": True,
+            "should_fallback": True,
+        }
+
+    if (
+        "connection closed" in lower
+        or "acp stream failed" in lower
+        or "process is not running" in lower
+        or "exited unexpectedly" in lower
+        or (err_type == "ACPError" and status_code == 503)
+    ):
+        return {
+            "reason": "server_error",
+            "status_code": 503,
             "retryable": True,
             "should_fallback": True,
         }
@@ -251,7 +270,7 @@ def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] |
 def _resolve_gemini_dir(settings: _config.PluginSettings) -> Path:
     """Resolve the active Antigravity/Gemini state directory without spawning ``agy``."""
     if settings.gemini_dir:
-        return Path(settings.gemini_dir).expanduser()
+        return _config.expand_path(settings.gemini_dir)
     if os.name != "nt" and os.environ.get("HERMES_ANTIGRAVITY_ACP_USE_ENV_HOME") != "1":
         with suppress(Exception):
             import pwd
@@ -482,9 +501,10 @@ def antigravity_auth_handler(action: str, args: Any) -> bool:
                 f"Run `{binary} login` in a terminal, then check `hermes auth status {_config.PROVIDER_ID}`."
             )
             return True
-        cmd = [binary, "login"]
+        login_args = ["login"]
         if getattr(args, "no_browser", False):
-            cmd.append("--no-browser")
+            login_args.append("--no-browser")
+        cmd = _process_supervisor.prepare_subprocess_argv(binary, login_args)
         proc = subprocess.run(
             cmd,
             env=_process_supervisor.build_clean_agy_env(),
@@ -509,8 +529,9 @@ def antigravity_auth_handler(action: str, args: Any) -> bool:
                 f"Run `{binary} logout` in a terminal."
             )
             return True
+        cmd = _process_supervisor.prepare_subprocess_argv(binary, ["logout"])
         proc = subprocess.run(
-            [binary, "logout"],
+            cmd,
             env=_process_supervisor.build_clean_agy_env(),
             check=False,
         )

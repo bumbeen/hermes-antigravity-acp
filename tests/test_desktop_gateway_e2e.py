@@ -420,7 +420,7 @@ class TestHermesPluginsCLIAndLayouts:
         row = next((item for item in listed if item.get("name") == "antigravity-acp"), None)
         assert row is not None, f"antigravity-acp missing from plugins list: {listed}"
         assert row["status"] == "enabled"
-        assert row["version"] == "0.2.0"
+        assert row["version"] == "0.3.0"
 
         # Verify `providers` loads from the installed copy with zero load errors.
         _write_desktop_config(hermes_home, fake["binary"], set_default_provider=False)
@@ -601,8 +601,8 @@ class TestDesktopTuiGatewayE2E:
             ]
             assert len(todo_completes) == 2
 
-            # 2. Tool-card preview subtitle, intermediate tool.progress, and inline_diff on edit
-            gw.call("prompt.submit", {"session_id": sid, "text": "@@tool_progress_and_diff"})
+            # 2. Tool-card preview subtitle, intermediate tool.progress, and inline_diff on real agy edit_file
+            gw.call("prompt.submit", {"session_id": sid, "text": "@@tool_progress_and_diff edit_file"})
             frames2, complete2 = gw.recv_until(
                 lambda f: _event_type(f) == "message.complete",
                 timeout=20.0,
@@ -632,6 +632,22 @@ class TestDesktopTuiGatewayE2E:
             assert patch_completes[0].get("inline_diff"), f"missing inline_diff: {patch_completes[0]}"
             assert isinstance(patch_completes[0].get("result"), dict)
             assert "+    return 'hello world'" in patch_completes[0]["result"]["diff"]
+
+            # 3. Denied/failed edit must NOT render inline_diff and must preserve its error text
+            gw.call("prompt.submit", {"session_id": sid, "text": "@@tool_edit_failed edit_file"})
+            frames3, complete3 = gw.recv_until(
+                lambda f: _event_type(f) == "message.complete",
+                timeout=20.0,
+            )
+            assert complete3 is not None, f"missing message.complete; stderr={gw.stderr_tail()}"
+            events3 = [(_event_type(f), _event_payload(f)) for f in frames3 if _event_type(f)]
+            failed_completes = [
+                p for name, p in events3 if name == "tool.complete" and p.get("tool_id") == "tc-edit-fail-1"
+            ]
+            assert len(failed_completes) == 1
+            assert failed_completes[0].get("name") == "patch"
+            assert not failed_completes[0].get("inline_diff"), f"failed edit must not emit inline_diff: {failed_completes[0]}"
+            assert "Permission denied by user" in json.dumps(failed_completes[0])
 
     def test_desktop_interactive_approval_allow_and_deny(
         self,

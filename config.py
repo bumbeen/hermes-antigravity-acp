@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
+import ntpath
 import os
 from pathlib import Path
 import shlex
@@ -16,7 +17,9 @@ logger = logging.getLogger(__name__)
 
 PROVIDER_ID = "antigravity-acp"
 BRIDGE_SERVER_NAME = "hermes-antigravity-acp"
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.3.0"
+
+_WINDOWS_EXECUTABLE_EXTS: tuple[str, ...] = (".exe", ".cmd", ".bat")
 
 HERMES_ATTACHMENT_CACHE_SPECS: tuple[tuple[str, str], ...] = (
     ("cache/documents", "document_cache"),
@@ -284,17 +287,36 @@ def parse_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
     )
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def expand_path_vars(raw: str) -> str:
+    """Expand environment variables in *raw* (supporting ``%VAR%`` on Windows and ``$VAR`` everywhere)."""
+    if _is_windows():
+        return ntpath.expandvars(raw)
+    return os.path.expandvars(raw)
+
+
+def expand_path(raw: Path | str) -> Path:
+    """Expand environment variables and ``~`` in *raw* into a :class:`Path`."""
+    expanded = expand_path_vars(str(raw))
+    if _is_windows() and os.sep == "/" and "\\" in expanded:
+        expanded = expanded.replace("\\", "/")
+    return Path(expanded).expanduser()
+
+
 def resolve_hermes_home(hermes_home: Path | str | None = None) -> Path:
     """Resolve the active Hermes home directory without mutating global state."""
     if hermes_home is not None:
-        return Path(hermes_home).expanduser()
+        return expand_path(hermes_home)
     try:
         from hermes_constants import get_hermes_home
-        return Path(get_hermes_home()).expanduser()
+        return expand_path(get_hermes_home())
     except Exception:
         env_home = os.environ.get("HERMES_HOME", "").strip()
         if env_home:
-            return Path(env_home).expanduser()
+            return expand_path(env_home)
         return Path.home() / ".hermes"
 
 
@@ -375,19 +397,105 @@ def load_settings(hermes_home: Path | None = None) -> PluginSettings:
     return parse_settings(_extract_plugin_settings(cfg))
 
 
+def _resolve_windows_file_candidate(expanded: Path) -> str | None:
+    """Return an absolute Windows runnable binary (``.exe``/``.cmd``/``.bat``), never a POSIX shim."""
+    suffix = expanded.suffix.lower()
+    if suffix in _WINDOWS_EXECUTABLE_EXTS:
+        return os.path.abspath(str(expanded)) if expanded.is_file() else None
+    if not suffix:
+        for ext in _WINDOWS_EXECUTABLE_EXTS:
+            sibling = Path(f"{expanded}{ext}")
+            if sibling.is_file():
+                return os.path.abspath(str(sibling))
+    return None
+
+
 def _resolve_candidate_binary(candidate: str) -> str | None:
     cleaned = candidate.strip()
     if not cleaned:
         return None
-    expanded = Path(cleaned).expanduser()
-    has_sep = os.sep in cleaned or (os.altsep is not None and os.altsep in cleaned)
-    if has_sep or bool(os.path.splitdrive(cleaned)[0]) or cleaned.startswith("~"):
-        if expanded.is_file() and (os.name == "nt" or os.access(expanded, os.X_OK)):
+    var_expanded = expand_path_vars(cleaned).strip()
+    if not var_expanded:
+        return None
+    expanded = expand_path(var_expanded)
+    is_win = _is_windows()
+    has_sep = (
+        os.sep in var_expanded
+        or (os.altsep is not None and os.altsep in var_expanded)
+        or (is_win and ("\\" in var_expanded or "/" in var_expanded))
+    )
+    has_drive = bool(
+        ntpath.splitdrive(var_expanded)[0] if is_win else os.path.splitdrive(var_expanded)[0]
+    )
+    if has_sep or has_drive or var_expanded.startswith("~"):
+        if is_win:
+            return _resolve_windows_file_candidate(expanded)
+        if expanded.is_file() and os.access(expanded, os.X_OK):
             # Preserve symlink names (e.g. mise/asdf shims dispatch on argv[0]).
             return os.path.abspath(str(expanded))
         return None
-    found = shutil.which(cleaned)
+
+    if is_win:
+        lower = var_expanded.lower()
+        if lower.endswith(_WINDOWS_EXECUTABLE_EXTS):
+            found = shutil.which(var_expanded)
+            if found and found.lower().endswith(_WINDOWS_EXECUTABLE_EXTS):
+                return os.path.abspath(found)
+            return None
+        for ext in _WINDOWS_EXECUTABLE_EXTS:
+            found = shutil.which(f"{var_expanded}{ext}")
+            if found and found.lower().endswith(_WINDOWS_EXECUTABLE_EXTS):
+                return os.path.abspath(found)
+        found = shutil.which(var_expanded)
+        if found:
+            return _resolve_windows_file_candidate(Path(found))
+        return None
+
+    found = shutil.which(var_expanded)
     return os.path.abspath(found) if found else None
+
+
+def _windows_gui_fallback_dirs() -> list[Path]:
+    specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("APPDATA", ("npm",)),
+        ("LOCALAPPDATA", ("Programs",)),
+        ("LOCALAPPDATA", ("mise", "shims")),
+        ("USERPROFILE", (".local", "bin")),
+        ("USERPROFILE", ("scoop", "shims")),
+        ("LOCALAPPDATA", ("Microsoft", "WinGet", "Links")),
+        ("USERPROFILE", (".bun", "bin")),
+        ("LOCALAPPDATA", ("Volta", "bin")),
+        ("USERPROFILE", (".hermes", "bin")),
+    )
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for env_key, parts in specs:
+        base = os.environ.get(env_key, "").strip()
+        if not base and env_key == "USERPROFILE":
+            base = str(Path.home())
+        if not base:
+            continue
+        candidate_dir = Path(base).joinpath(*parts)
+        key = str(candidate_dir)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(candidate_dir)
+    return dirs
+
+
+def _posix_gui_fallback_paths() -> tuple[Path, ...]:
+    home = Path.home()
+    return (
+        Path("/opt/homebrew/bin/agy"),
+        Path("/usr/local/bin/agy"),
+        home / ".local" / "share" / "mise" / "shims" / "agy",
+        home / ".local" / "bin" / "agy",
+        home / ".npm-global" / "bin" / "agy",
+        home / ".bun" / "bin" / "agy",
+        home / ".volta" / "bin" / "agy",
+        home / ".asdf" / "shims" / "agy",
+        home / ".hermes" / "bin" / "agy",
+    )
 
 
 def resolve_agy_binary(
@@ -402,8 +510,9 @@ def resolve_agy_binary(
       3. Explicit ``command_override`` (when non-empty and either not the bare
          default ``"agy"`` or ``settings.binary`` is unset)
       4. ``settings.binary`` (if non-empty)
-      5. ``shutil.which("agy")``
-      6. Common user shim fallback (``~/.local/share/mise/shims/agy``)
+      5. ``shutil.which("agy")`` (enforcing ``.exe``/``.cmd``/``.bat`` on Windows)
+      6. Well-known GUI Desktop fallback directories (Homebrew, mise, npm, bun,
+         Volta, asdf, scoop, WinGet, ``~/.hermes/bin``)
     """
     settings_binary = settings.binary.strip() if (settings is not None and settings.binary) else ""
     cleaned_override = command_override.strip() if isinstance(command_override, str) else ""
@@ -423,22 +532,19 @@ def resolve_agy_binary(
         if isinstance(raw, str) and raw.strip():
             return _resolve_candidate_binary(raw)
 
-    found = shutil.which("agy")
-    if found:
-        return os.path.abspath(found)
+    path_found = _resolve_candidate_binary("agy")
+    if path_found:
+        return path_found
 
-    if os.name == "nt":
-        for name in ("agy.exe", "agy.cmd", "agy.bat"):
-            win_found = shutil.which(name)
-            if win_found:
-                return os.path.abspath(win_found)
+    if _is_windows():
+        for directory in _windows_gui_fallback_dirs():
+            for ext in _WINDOWS_EXECUTABLE_EXTS:
+                candidate = directory / f"agy{ext}"
+                if candidate.is_file():
+                    return os.path.abspath(str(candidate))
         return None
 
-    fallback_paths = (
-        Path.home() / ".local" / "share" / "mise" / "shims" / "agy",
-        Path.home() / ".local" / "bin" / "agy",
-    )
-    for path in fallback_paths:
+    for path in _posix_gui_fallback_paths():
         if path.is_file() and os.access(path, os.X_OK):
             return os.path.abspath(str(path))
     return None
@@ -463,16 +569,16 @@ def resolve_workspace_dir(
 ) -> Path:
     """Resolve a safe existing workspace directory for an ACP session."""
     if isinstance(session_cwd, str) and session_cwd.strip():
-        candidate = Path(session_cwd.strip()).expanduser()
+        candidate = expand_path(session_cwd.strip())
         if candidate.is_dir():
             return candidate.resolve()
 
     if settings.workspace_dir:
-        configured = Path(settings.workspace_dir).expanduser()
+        configured = expand_path(settings.workspace_dir)
         configured.mkdir(parents=True, exist_ok=True)
         return configured.resolve()
 
-    default_dir = Path(hermes_home).expanduser() / "plugin-data" / PROVIDER_ID / "workspace"
+    default_dir = expand_path(hermes_home) / "plugin-data" / PROVIDER_ID / "workspace"
     default_dir.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         with suppress(OSError):

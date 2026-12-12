@@ -507,6 +507,74 @@ class FakeAgyServer:
             await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
             return
 
+        failed_edit_match = re.search(r"@@tool_edit_failed(?:\s+(\S+))?", full_prompt)
+        if failed_edit_match:
+            tool_name = failed_edit_match.group(1) or "edit_file"
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-edit-fail-1",
+                "name": tool_name,
+                "title": "Edit src/app.py",
+                "kind": "edit",
+                "status": "in_progress",
+                "rawInput": {"TargetFile": "src/app.py"},
+                "locations": [{"path": "src/app.py", "line": 1}],
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "src/app.py",
+                        "oldText": "x = 1\n",
+                        "newText": "x = 2\n",
+                    }
+                ],
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-edit-fail-1",
+                "status": "failed",
+                "rawOutput": {"error": "Permission denied by user"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "EDIT_FAILED_DONE"},
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        crash_once_match = re.search(r"@@crash_once_before_delta\s+(\S+)", full_prompt)
+        if crash_once_match:
+            flag_path = Path(crash_once_match.group(1))
+            if not flag_path.exists():
+                flag_path.write_text("crashed\n", encoding="utf-8")
+                os._exit(1)
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"RECOVERED_AFTER_CRASH:turn={sess['turn_count']}"},
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        def _record_attempt(path_str: str | None) -> None:
+            if not path_str:
+                return
+            with Path(path_str).open("a", encoding="utf-8") as fh:
+                fh.write("attempt\n")
+
+        crash_always_match = re.search(r"@@crash_always_before_delta(?:\s+(\S+))?", full_prompt)
+        if crash_always_match:
+            _record_attempt(crash_always_match.group(1))
+            os._exit(1)
+
+        crash_after_match = re.search(r"@@crash_after_delta(?:\s+(\S+))?", full_prompt)
+        if crash_after_match:
+            _record_attempt(crash_after_match.group(1))
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "PARTIAL_BEFORE_CRASH"},
+            })
+            await asyncio.sleep(0.05)
+            os._exit(1)
+
         if "@@tool" in full_prompt:
             await self.send_update(sid, {
                 "sessionUpdate": "agent_thought_chunk",

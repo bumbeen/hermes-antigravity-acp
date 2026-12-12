@@ -141,9 +141,23 @@ plugins:
         share_hermes_attachment_dirs: true
 ```
 
-### Persistent Sessions & Live Mode Sync
+### Persistent Sessions, Native `/branch` Forking & Live Mode Sync
 - **Cross-restart session resume (`persist_sessions: true`):** Opaque Antigravity session IDs and transcript fingerprints are persisted under `<hermes_home>/cache/antigravity-acp/`. Restarting Hermes or reopening a conversation automatically resumes the existing Antigravity session via `session/resume` without resending prior history or losing the prompt cache.
+- **Native `/branch` session forking & graceful close:** Branched Hermes conversations fork directly from the parent Antigravity session via ACP `session/fork` (when supported by `agy`) while preserving prompt cache continuity, and idle or evicted sessions shut down cleanly via `session/close`.
 - **Live mode & `/yolo` sync:** Changes to `default_mode` apply to live pooled sessions between turns with zero restart overhead, while Hermes `/yolo` and `approvals.mode: off` stay strictly live per-tool-call through Hermes's approval gate.
+
+### Live Plan Checklists, Redacted Tool Cards & Inline Edit Diffs
+- **Live task checklists:** Antigravity ACP `plan` updates sync live into Hermes's task store (`todo_list` / Desktop task panel) with monotonic revision tracking and clean fallbacks when no task store is attached.
+- **Redacted tool cards & mid-tool progress:** Tool arguments, titles, locations, and intermediate progress updates are redacted before reaching Hermes UIs (covering credentials, headers, tokens, and API keys) and bounded against oversized payloads.
+- **Inline unified edit diffs:** Successful native Antigravity file edits (`edit_file`, `replace_file_content`, `multi_replace_file_content`, `kind: "edit"`) surface capped unified diffs inline in Hermes Desktop, TUI, and CLI, while denied or failed edits report their actual error message without rendering a fake diff.
+
+### Usage, Cache Hits, Thinking Tokens & `/usage` Parity
+- **Per-turn token accounting:** Accurately reports prompt, completion, cached-read, cache-write, and thinking/reasoning tokens per turn, syncing the live context window advertised by `agy` directly to Hermes without double-counting multi-tool turns.
+- **Subscription-included cost & `/usage`:** Reports Antigravity usage as subscription-included (`$0` / `included`) and integrates with Hermes `/usage` to display your active Antigravity plan, CLI version, and available model count.
+
+### Cross-Platform Support & Resilience (Linux, macOS, Windows)
+- **Desktop GUI binary discovery & Windows `.cmd` support:** Automatically discovers `agy` across common macOS, Linux, and Windows GUI install paths (Homebrew, mise, npm, bun, Volta, asdf, Scoop, WinGet, `~/.hermes/bin`), expands `$VAR`/`%VAR%` paths, prefers Windows `.exe`/`.cmd`/`.bat` executables over extensionless POSIX shims, wraps `.cmd`/`.bat` shims via `cmd.exe`, and cleans up full Windows child process trees (`taskkill /T`).
+- **Clean `/stop` interrupts & pre-delta crash recovery:** User interrupts (`/stop` / Desktop stop) cancel the active ACP turn cleanly via `session/cancel` without spurious retries or error logs, and an unexpected `agy` transport crash before the first output delta automatically invalidates the dead session and retries once on a fresh or resumed session.
 
 ### Multimodal & Attachment Parity
 - **Images (`image_url`, `input_image`, `image`):** Base64 data URLs and safe local image paths or `file://` URIs (checked against Hermes's file-safety rules, image MIME type, and a 15 MB size limit) are sent as native ACP image blocks whenever the active session advertises image input; remote HTTP/HTTPS URLs and blocked/oversized paths fall back cleanly to safe text references.
@@ -174,7 +188,7 @@ Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
 
 ## Troubleshooting
 
-- **`Antigravity CLI (agy) was not found`:** Ensure `agy` is installed and on `PATH`, or set `plugins.entries.antigravity-acp.settings.binary` / `HERMES_ANTIGRAVITY_ACP_COMMAND`.
+- **`Antigravity CLI (agy) was not found`:** Ensure `agy` is installed and on `PATH`, or set `plugins.entries.antigravity-acp.settings.binary` / `HERMES_ANTIGRAVITY_ACP_COMMAND` (environment variables such as `%APPDATA%\npm\agy.cmd` and `$HOME/.local/bin/agy` are supported).
 - **`Antigravity CLI is installed but not signed in`:** Run `agy login` as the same OS user running Hermes.
 - **Session pool full:** Raise `max_concurrent_sessions` if you run many simultaneous chats, or wait for active turns to finish (idle sessions are evicted automatically).
 - **Auxiliary calls (titles/summaries) failing or unwanted:** Set `aux_model` to a fast model (such as `gemini-4-hydrogen`) or set `allow_aux_calls: false` so Hermes falls back to another configured auxiliary provider.
