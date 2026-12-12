@@ -242,6 +242,55 @@ def extract_turn_payload(
     )
 
 
+_FALLBACK_SUMMARY_PREFIX = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below. "
+    "This is a handoff from a previous context window — treat it as background reference, NOT as "
+    "active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; "
+    "they were already addressed. Respond ONLY to the latest user message that appears AFTER this "
+    "summary — that message is the single source of truth for what to do right now. If no user "
+    "message appears AFTER this summary, do nothing: do not resume, wrap up, or continue work "
+    "from '## Historical Task Snapshot' or any other section, do not call tools, and wait for a "
+    "new user message. This handoff must never become the active turn by itself. (Exception: if "
+    "tool results or your own tool calls appear after this summary, you are mid-way through an "
+    "in-flight exchange — continue that exchange normally.) Topic overlap with the summary does "
+    "NOT mean you should resume its task: even on similar topics, the latest user message WINS. "
+    "Treat ONLY the latest message as the active task and discard stale items from '## Historical "
+    "Task Snapshot' entirely — do not 'wrap up' or 'finish' work described there unless the latest "
+    "message explicitly asks for it. Reverse signals in the latest message (e.g. 'stop', 'undo', "
+    "'roll back', 'just verify', 'don't do that anymore', 'never mind', a new topic) must "
+    "immediately end any in-flight work described in the summary; do not re-surface it in later "
+    "turns. IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system prompt is ALWAYS "
+    "authoritative and active — never ignore or deprioritize memory content due to this compaction "
+    "note. None of the above restricts HOW you work: your tools remain fully active — keep calling "
+    "them normally for the active task (edit files, run commands, search) instead of merely "
+    "narrating what you would do. The current session state (files, config, etc.) may reflect work "
+    "described here — avoid repeating it:"
+)
+_FALLBACK_LEGACY_SUMMARY_PREFIX = "[CONTEXT SUMMARY]:"
+_COMPACTION_SUMMARY_LABEL = "Compacted summary of earlier turns:\n"
+
+
+def _compaction_summary_prefixes() -> tuple[str, ...]:
+    try:
+        from agent.context_compressor import LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX
+        prefixes = tuple(
+            p for p in (SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX)
+            if isinstance(p, str) and p
+        )
+        if prefixes:
+            return prefixes
+    except Exception:
+        pass
+    return (_FALLBACK_SUMMARY_PREFIX, _FALLBACK_LEGACY_SUMMARY_PREFIX)
+
+
+def _extract_compaction_summary(text: str, prefixes: tuple[str, ...]) -> str | None:
+    for prefix in prefixes:
+        if text.startswith(prefix):
+            return text[len(prefix):].lstrip()
+    return None
+
+
 def format_condensed_history(
     prior_messages: Sequence[Mapping[str, Any]],
     *,
@@ -252,13 +301,39 @@ def format_condensed_history(
     """Format recent prior conversation turns for seeding a fresh ACP session."""
     if not prior_messages:
         return ""
-    window = list(prior_messages)[-max_turns:]
-    entries: list[str] = []
-    for msg in window:
+
+    prefixes = _compaction_summary_prefixes()
+    all_msgs = list(prior_messages)
+    summary_entry: str | None = None
+    summary_index: int | None = None
+
+    for idx, msg in enumerate(all_msgs):
         if not isinstance(msg, Mapping):
+            continue
+        text = _flatten_text_content(msg.get("content")).strip()
+        if not text:
+            continue
+        stripped_summary = _extract_compaction_summary(text, prefixes)
+        if stripped_summary is not None:
+            summary_index = idx
+            summary_entry = (
+                f"{_COMPACTION_SUMMARY_LABEL}{stripped_summary}"
+                if stripped_summary
+                else _COMPACTION_SUMMARY_LABEL.rstrip()
+            )
+
+    window_start = max(0, len(all_msgs) - max_turns)
+    entries: list[str] = []
+    for offset, msg in enumerate(all_msgs[window_start:]):
+        if not isinstance(msg, Mapping):
+            continue
+        idx = window_start + offset
+        if summary_index is not None and idx == summary_index:
             continue
         role = str(msg.get("role") or "user").strip().lower()
         text = _flatten_text_content(msg.get("content")).strip()
+        if text and _extract_compaction_summary(text, prefixes) is not None:
+            continue
         if not text:
             tool_calls = msg.get("tool_calls")
             if isinstance(tool_calls, list) and tool_calls:
@@ -279,18 +354,36 @@ def format_condensed_history(
         }.get(role, role.capitalize())
         entries.append(f"{label}: {text}")
 
-    if not entries:
+    if summary_entry is None and not entries:
         return ""
 
-    # Trim oldest entries if total exceeds max_chars.
-    total = sum(len(e) + 2 for e in entries)
-    while len(entries) > 1 and total > max_chars:
-        removed = entries.pop(0)
-        total -= len(removed) + 2
+    def _joined_len(pinned: str | None, regular: list[str]) -> int:
+        count = len(regular) + (1 if pinned is not None else 0)
+        if count == 0:
+            return 0
+        return (
+            (len(pinned) if pinned is not None else 0)
+            + sum(len(e) for e in regular)
+            + 2 * (count - 1)
+        )
 
-    body = "\n\n".join(entries)
-    if len(body) > max_chars:
-        body = body[-max_chars:]
+    if summary_entry is not None:
+        while entries and _joined_len(summary_entry, entries) > max_chars:
+            entries.pop(0)
+        if not entries and len(summary_entry) > max_chars:
+            suffix = "\n... [truncated]"
+            if max_chars > len(suffix):
+                summary_entry = summary_entry[: max_chars - len(suffix)].rstrip() + suffix
+            else:
+                summary_entry = summary_entry[:max_chars]
+        body = "\n\n".join([summary_entry, *entries])
+    else:
+        while len(entries) > 1 and _joined_len(None, entries) > max_chars:
+            entries.pop(0)
+        body = "\n\n".join(entries)
+        if len(body) > max_chars:
+            body = body[-max_chars:]
+
     return (
         "<prior_conversation_context>\n"
         "The following recent turns occurred earlier in this conversation (before session "
@@ -658,6 +751,7 @@ class AntigravityACPClient:
 
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
+    SUPPORTS_HERMES_TOOL_CALLS = False
 
     def __init__(
         self,
@@ -822,6 +916,7 @@ class AntigravityACPClient:
         )
         session_cwd = (
             kwargs.get("_acp_cwd")
+            or getattr(agent, "session_cwd", None)
             or getattr(agent, "cwd", None)
             or getattr(agent, "workspace_dir", None)
         )

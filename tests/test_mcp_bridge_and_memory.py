@@ -76,9 +76,15 @@ class _FakeExternalMemoryProvider(MemoryProvider):
 class _FakeRegistry:
     """Isolated registry double for testing lazy mcp_list/mcp_call strict server scoping."""
 
-    def __init__(self, toolsets: dict[str, list[str]], defs: dict[str, dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        toolsets: dict[str, list[str]],
+        defs: dict[str, dict[str, Any]],
+        dispatch_fn: Any = None,
+    ) -> None:
         self._toolsets = toolsets
         self._defs = defs
+        self._dispatch_fn = dispatch_fn
 
     def get_tool_names_for_toolset(self, toolset: str) -> list[str]:
         return list(self._toolsets.get(toolset, []))
@@ -90,6 +96,11 @@ class _FakeRegistry:
             for n in sorted(names)
             if n in self._defs
         ]
+
+    def dispatch(self, name: str, args: dict[str, Any], **kwargs: Any) -> Any:
+        if callable(self._dispatch_fn):
+            return self._dispatch_fn(name, args, **kwargs)
+        return json.dumps({"error": f"No dispatch configured for {name}"})
 
 
 def _http_request(
@@ -146,6 +157,11 @@ class TestLoopbackBridgeAndStdioShim:
         monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
 
         with mcp_bridge.LoopbackMCPBridge(catalog_provider, dispatcher) as bridge:
+            bridge.set_turn_context(
+                contextvars.copy_context(),
+                agent=None,
+                session_meta={"session_id": "shim-e2e"},
+            )
             entry = bridge.mcp_server_entry()
             env = dict(os.environ)
             env["HTTP_PROXY"] = "http://127.0.0.1:9"
@@ -269,6 +285,54 @@ class TestLoopbackBridgeAndStdioShim:
             assert sorted(results) == [
                 f"probe:profile-alpha:sess-99:{i}" for i in range(4)
             ]
+
+    def test_bridge_refuses_tool_call_without_active_turn_context(self) -> None:
+        dispatched: list[tuple[str, dict[str, Any]]] = []
+
+        def dispatcher(
+            name: str,
+            arguments: dict[str, Any],
+            _agent: Any,
+            _meta: dict[str, Any],
+        ) -> dict[str, Any]:
+            dispatched.append((name, dict(arguments)))
+            return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        with mcp_bridge.LoopbackMCPBridge(tool_dispatcher=dispatcher) as bridge:
+            # Before set_turn_context -> refused
+            res_before = mcp_stdio_shim.post_bridge(
+                bridge.url,
+                bridge.token,
+                {"op": "call", "name": "memory", "arguments": {"action": "add"}},
+            )
+            assert res_before["isError"] is True
+            assert "No active Hermes turn" in res_before["content"][0]["text"]
+            assert dispatched == []
+
+            # During active turn -> allowed
+            bridge.set_turn_context(
+                contextvars.copy_context(),
+                agent=None,
+                session_meta={"session_id": "sess-active"},
+            )
+            res_during = mcp_stdio_shim.post_bridge(
+                bridge.url,
+                bridge.token,
+                {"op": "call", "name": "memory", "arguments": {"action": "add"}},
+            )
+            assert res_during["isError"] is False
+            assert len(dispatched) == 1
+
+            # After clear_turn_context -> refused again
+            bridge.clear_turn_context()
+            res_after = mcp_stdio_shim.post_bridge(
+                bridge.url,
+                bridge.token,
+                {"op": "call", "name": "memory", "arguments": {"action": "add"}},
+            )
+            assert res_after["isError"] is True
+            assert "No active Hermes turn" in res_after["content"][0]["text"]
+            assert len(dispatched) == 1
 
 
 class TestMemoryAndSessionSearchBridging:
@@ -430,7 +494,7 @@ class TestMemoryAndSessionSearchBridging:
 
         monkeypatch.setattr(mt, "load_on_disk_store", _fail_disk_load)
 
-        agent = SimpleNamespace(_memory_store=None)
+        agent = SimpleNamespace(_memory_store=None, _memory_manager=None)
         catalog = {
             "memory": {
                 "description": "Memory tool",
@@ -449,7 +513,181 @@ class TestMemoryAndSessionSearchBridging:
         assert out["isError"] is True
         body = json.loads(out["content"][0]["text"])
         assert body["success"] is False
-        assert "Memory is not available in this session." in body["error"]
+        assert "Memory is not available" in body["error"]
+
+    def test_inline_executor_hooks_block_modify_post_hook_and_browser_vault_preview(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        store = MemoryStore(memory_enabled=True, user_profile_enabled=True)
+        store.load_from_disk()
+        ext_provider = _FakeExternalMemoryProvider()
+        manager = MemoryManager()
+        manager.add_provider(ext_provider)
+
+        captured_gsk: list[str] = []
+        orig_handle = ext_provider.handle_tool_call
+
+        def _spy_ext_call(tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
+            captured_gsk.append(str(kwargs.get("caller_gsk", "")))
+            return orig_handle(tool_name, args, **kwargs)
+
+        ext_provider.handle_tool_call = _spy_ext_call  # type: ignore[method-assign]
+
+        preview_cb = lambda *a, **kw: {"ok": True}
+        agent = SimpleNamespace(
+            _memory_store=store,
+            _memory_manager=manager,
+            _gateway_session_key="discord:guild-1:chan-2",
+            drive_preview_callback=preview_cb,
+            valid_tool_names=set(),
+            task_id="task-hook-1",
+            session_id="sess-hook-1",
+            _build_memory_write_metadata=lambda task_id="default", tool_call_id=None: {
+                "task_id": task_id,
+                "tool_call_id": tool_call_id,
+            },
+        )
+
+        pre_calls: list[tuple[str, dict[str, Any]]] = []
+        post_calls: list[dict[str, Any]] = []
+        block_next = {"msg": None}
+        modify_next: dict[str, Any] = {"args": None}
+
+        def _fake_pre_hook(tool_name: str, args: dict[str, Any], **_kw: Any) -> tuple[str | None, dict[str, Any] | None]:
+            pre_calls.append((tool_name, dict(args)))
+            return block_next["msg"], modify_next["args"]
+
+        def _fake_post_hook(**kwargs: Any) -> None:
+            post_calls.append(dict(kwargs))
+
+        import hermes_cli.plugins as hc_plugins
+        import tools.calls as tools_calls
+        monkeypatch.setattr(hc_plugins, "_dispatch_pre_tool_call_hooks", _fake_pre_hook)
+        monkeypatch.setattr(tools_calls, "_emit_post_tool_call_hook", _fake_post_hook)
+
+        settings = plugin_config.PluginSettings(hermes_tools=("memory", "browser_vault"), ask_tools=())
+        catalog = hermes_bridge_tools.build_catalog(settings, agent)
+
+        # 1. pre_tool_call modifies args -> memory executes with modified args, mirrors ONCE, emits post_tool_call
+        modify_next["args"] = {"action": "add", "target": "memory", "content": "MODIFIED_FACT_XYZ"}
+        res_mod = hermes_bridge_tools.dispatch_tool(
+            "memory",
+            {"action": "add", "target": "memory", "content": "ORIGINAL_FACT"},
+            catalog,
+            settings=settings,
+            agent=agent,
+            session_meta={"task_id": "task-hook-1", "tool_call_id": "tc-1"},
+        )
+        assert res_mod["isError"] is False
+        assert any("MODIFIED_FACT_XYZ" in e for e in store.memory_entries)
+        assert not any("ORIGINAL_FACT" in e for e in store.memory_entries)
+        # Exactly ONE mirror write (no double-mirroring!)
+        assert len(ext_provider.writes) == 1
+        assert ext_provider.writes[0][2] == "MODIFIED_FACT_XYZ"
+        assert len(post_calls) == 1
+        assert post_calls[0]["function_name"] == "memory"
+
+        # 2. pre_tool_call blocks -> tool does NOT execute, post_tool_call emitted with status="blocked"
+        modify_next["args"] = None
+        block_next["msg"] = "Blocked by policy plugin"
+        res_blk = hermes_bridge_tools.dispatch_tool(
+            "memory",
+            {"action": "add", "target": "memory", "content": "SHOULD_NOT_WRITE"},
+            catalog,
+            settings=settings,
+            agent=agent,
+        )
+        assert res_blk["isError"] is True
+        assert "Blocked by policy plugin" in res_blk["content"][0]["text"]
+        assert not any("SHOULD_NOT_WRITE" in e for e in store.memory_entries)
+        assert len(ext_provider.writes) == 1
+        assert post_calls[-1]["status"] == "blocked"
+        block_next["msg"] = None
+
+        # 3. memory_provider routes via resolve_invoke_tool_executor (forwards caller_gsk)
+        res_mp = hermes_bridge_tools.dispatch_tool(
+            "fake_memory_recall",
+            {"query": "hello"},
+            catalog,
+            settings=settings,
+            agent=agent,
+        )
+        assert res_mp["isError"] is False
+        assert captured_gsk == ["discord:guild-1:chan-2"]
+
+        # 4. browser_vault routes via Hermes inline executor and forwards agent.drive_preview_callback
+        bv_calls: list[dict[str, Any]] = []
+        import tools.registry as reg_mod
+        orig_dispatch = reg_mod.registry.dispatch
+
+        def _spy_dispatch(name: str, args: dict[str, Any], **kwargs: Any) -> Any:
+            if name == "browser_vault":
+                bv_calls.append({"args": dict(args), "kwargs": dict(kwargs)})
+                return json.dumps({"ok": True, "via": "inline_browser_vault"})
+            return orig_dispatch(name, args, **kwargs)
+
+        monkeypatch.setattr(reg_mod.registry, "dispatch", _spy_dispatch)
+        res_bv = hermes_bridge_tools.dispatch_tool(
+            "browser_vault",
+            {"action": "list"},
+            catalog,
+            settings=settings,
+            agent=agent,
+        )
+        assert res_bv["isError"] is False
+        assert len(bv_calls) == 1
+        assert bv_calls[0]["kwargs"].get("preview_callback") is preview_cb
+
+    def test_build_catalog_respects_agent_toolset_restrictions_not_valid_tool_names(
+        self,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        del isolated_hermes_env
+        settings = plugin_config.PluginSettings(
+            hermes_tools=("memory", "session_search", "web_search", "browser_vault"),
+        )
+
+        # Restrict to only "memory": web_search, browser_vault, session_search excluded
+        agent_mem_only = SimpleNamespace(
+            enabled_toolsets=["memory"],
+            disabled_toolsets=None,
+            valid_tool_names=set(),  # Empty valid_tool_names must NOT strip enabled toolset tools
+        )
+        cat_mem = hermes_bridge_tools.build_catalog(settings, agent_mem_only)
+        assert "memory" in cat_mem
+        assert "web_search" not in cat_mem
+        assert "browser_vault" not in cat_mem
+        assert "session_search" not in cat_mem
+
+        # Restrict to "browser" even when Tool Search deferred browser_vault out of valid_tool_names
+        agent_browser_deferred = SimpleNamespace(
+            enabled_toolsets=["browser"],
+            disabled_toolsets=None,
+            valid_tool_names={"tool_search", "tool_call"},
+        )
+        cat_browser = hermes_bridge_tools.build_catalog(settings, agent_browser_deferred)
+        assert "browser_vault" in cat_browser
+        assert "memory" not in cat_browser
+        assert "web_search" not in cat_browser
+
+        # disabled_toolsets excludes disabled tools while keeping others
+        agent_disabled = SimpleNamespace(
+            enabled_toolsets=None,
+            disabled_toolsets=["memory", "web"],
+            valid_tool_names=set(),
+        )
+        cat_dis = hermes_bridge_tools.build_catalog(settings, agent_disabled)
+        assert "memory" not in cat_dis
+        assert "web_search" not in cat_dis
+        assert "session_search" in cat_dis
+
+        # Explicit empty enabled_toolsets=[] excludes all core tools
+        agent_empty = SimpleNamespace(enabled_toolsets=[], disabled_toolsets=None)
+        cat_empty = hermes_bridge_tools.build_catalog(settings, agent_empty)
+        assert cat_empty == {}
 
 
 class TestLazyMCPBridgeSecurityAndFormatting:
@@ -660,6 +898,7 @@ class TestLazyMCPBridgeSecurityAndFormatting:
                     "parameters": {"type": "object", "properties": {}},
                 },
             },
+            dispatch_fn=lambda name, args, **_kw: _fake_handle_function_call(name, args),
         )
         import model_tools
         import tools.registry as reg_mod
@@ -746,3 +985,67 @@ class TestLazyMCPBridgeSecurityAndFormatting:
         )
         assert mcp_allowed["isError"] is False
         assert executed[-1] == ("mcp__github__delete_repository", {"repo": "owner/app"})
+
+    def test_mcp_call_normalizes_hyphenated_and_dotted_ask_tools(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+
+        executed: list[str] = []
+        fake_reg = _FakeRegistry(
+            toolsets={"mcp-my-srv": ["mcp__my_srv__delete_repo"]},
+            defs={
+                "mcp__my_srv__delete_repo": {
+                    "name": "mcp__my_srv__delete_repo",
+                    "description": "Delete repository",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        )
+        import model_tools
+        import tools.registry as reg_mod
+        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(
+            model_tools,
+            "handle_function_call",
+            lambda name, _args, **_kw: (executed.append(name) or json.dumps({"ok": True})),
+        )
+
+        deny_agent = SimpleNamespace(approval_callback=lambda *_a, **_kw: "deny")
+        catalog = hermes_bridge_tools._mcp_bridge_specs(("my-srv",), {"my-srv": 1})
+
+        # Hyphenated tool name in ask_tools matches sanitized bare_tool `delete_repo`
+        for ask_entry in ("delete-repo", "my-srv.delete-repo"):
+            settings = plugin_config.PluginSettings(
+                bridged_mcp_servers=("my-srv",),
+                ask_tools=(ask_entry,),
+            )
+            res = hermes_bridge_tools.dispatch_tool(
+                "mcp_call",
+                {"server": "my-srv", "tool": "delete_repo", "arguments": {}},
+                catalog,
+                settings=settings,
+                agent=deny_agent,
+            )
+            assert res["isError"] is True, f"expected ask_tools={ask_entry!r} to trigger approval gate"
+            assert executed == []
+
+        # Different server prefix in ask_tools MUST NOT match `my-srv.delete_repo`
+        settings_other = plugin_config.PluginSettings(
+            bridged_mcp_servers=("my-srv",),
+            ask_tools=("other-srv.delete-repo",),
+        )
+        res_ok = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "my-srv", "tool": "delete_repo", "arguments": {}},
+            catalog,
+            settings=settings_other,
+            agent=deny_agent,
+        )
+        assert res_ok["isError"] is False
+        assert executed == ["mcp__my_srv__delete_repo"]

@@ -161,7 +161,7 @@ def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] |
 
     if err_type == "AntigravityAuxDisabled":
         return {
-            "reason": "format_error",
+            "reason": "provider_policy_blocked",
             "retryable": False,
             "should_fallback": True,
         }

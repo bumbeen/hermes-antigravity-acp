@@ -35,8 +35,9 @@ PermissionHandler = Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[s
 ElicitationHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]]
 
 SECRET_FIELD_RE = re.compile(
-    r"password|passphrase|passcode|\bpin\b|secret|secret.?key|token|api.?key|private.?key|"
-    r"credit.?card|2fa|otp|totp|cvc|cvv|ssn|recovery.?code|backup.?code|seed.?phrase|mnemonic",
+    r"password|passphrase|passcode|(?<![a-z])pin(?=[^a-z]|code|num|$)|secret|secret.?key|token|api.?key|private.?key|"
+    r"credit.?card|2fa|otp|totp|cvc|cvv|ssn|recovery.?code|backup.?code|seed.?phrase|mnemonic|"
+    r"(?:verification|one.?time|security|auth(?:entication)?|mfa|sms|login)[ _-]?code",
     re.IGNORECASE,
 )
 
@@ -92,6 +93,7 @@ _PREVIEW_KEYS: tuple[str, ...] = (
 )
 
 _MAX_TRACKED_TOOL_CALLS = 512
+CANCEL_GRACE_SECONDS: float = 10.0
 
 
 class ACPError(RuntimeError):
@@ -247,6 +249,7 @@ class _TurnState:
         self.completed_tools: set[str] = set()
         self.auto_approved: list[str] = []
         self.cancelled: bool = False
+        self.cancelled_at: float | None = None
 
 
 class ACPSession:
@@ -848,7 +851,11 @@ class ACPSession:
         if self._is_turn_cancelled():
             return {"action": "cancel"}
         # Only form mode is supported, and secret-like fields are strictly auto-declined.
-        if params.get("mode") != "form":
+        mode = params.get("mode")
+        if mode is None:
+            if not isinstance(params.get("requestedSchema"), Mapping):
+                return {"action": "decline"}
+        elif mode != "form":
             return {"action": "decline"}
         if is_secret_elicitation(params):
             return {"action": "decline"}
@@ -1134,12 +1141,31 @@ class ACPSession:
             poll_slice = min(keepalive_step, 1.0)
             if inactivity_timeout > 0:
                 poll_slice = min(poll_slice, max(0.05, inactivity_timeout / 4.0))
+            cancel_grace = max(0.0, float(CANCEL_GRACE_SECONDS))
+            if cancel_grace > 0:
+                poll_slice = min(poll_slice, max(0.02, cancel_grace / 4.0))
 
             while not fut.done():
                 try:
                     await asyncio.wait_for(asyncio.shield(fut), timeout=poll_slice)
                 except TimeoutError:
                     now = time.monotonic()
+                    if not turn.cancelled and (
+                        self._turn_cancelled or (cancel_check is not None and cancel_check())
+                    ):
+                        turn.cancelled = True
+                        if turn.cancelled_at is None:
+                            turn.cancelled_at = now
+                        with suppress(Exception):
+                            await self.cancel_turn()
+
+                    if turn.cancelled:
+                        if turn.cancelled_at is None:
+                            turn.cancelled_at = now
+                        if (now - turn.cancelled_at) >= max(0.0, float(CANCEL_GRACE_SECONDS)):
+                            return TurnResult(stop_reason="cancelled", interrupted=True)
+                        continue
+
                     if keepalive_interval > 0 and (now - last_keepalive) >= keepalive_interval:
                         last_keepalive = now
                         _safe_invoke(cb.on_keepalive)
@@ -1151,6 +1177,7 @@ class ACPSession:
 
                     if inactivity_timeout > 0 and (now - self._last_activity) >= inactivity_timeout:
                         turn.cancelled = True
+                        turn.cancelled_at = now
                         with suppress(Exception):
                             await self.cancel_turn()
                         raise ACPError(
@@ -1190,6 +1217,8 @@ class ACPSession:
         self._turn_cancelled = True
         if self._turn is not None:
             self._turn.cancelled = True
+            if self._turn.cancelled_at is None:
+                self._turn.cancelled_at = time.monotonic()
 
         for rid, (kind, cancel_fut) in list(self._pending_interactions.items()):
             payload = (
@@ -1218,6 +1247,8 @@ class ACPSession:
         self._turn_cancelled = True
         if self._turn is not None:
             self._turn.cancelled = True
+            if self._turn.cancelled_at is None:
+                self._turn.cancelled_at = time.monotonic()
         for _rid, (_kind, cancel_fut) in list(self._pending_interactions.items()):
             if not cancel_fut.done():
                 cancel_fut.set_result(None)

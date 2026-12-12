@@ -15,6 +15,11 @@ import math
 import re
 from typing import Any
 
+try:
+    from .acp_protocol import SECRET_FIELD_RE
+except ImportError:
+    from acp_protocol import SECRET_FIELD_RE
+
 logger = logging.getLogger(__name__)
 
 BRIDGE_SERVER_NAME = "hermes-antigravity-acp"
@@ -27,11 +32,7 @@ _MAX_REASON_LEN = 160
 _MAX_CLARIFY_QUESTIONS = 5
 _MAX_CLARIFY_CHOICES = 4
 
-SENSITIVE_ELICITATION_RE = re.compile(
-    r"password|passphrase|passcode|\bpin\b|secret|secret.?key|token|api.?key|private.?key|"
-    r"credit.?card|2fa|otp|totp|cvc|cvv|ssn|recovery.?code|backup.?code|seed.?phrase|mnemonic",
-    re.IGNORECASE,
-)
+SENSITIVE_ELICITATION_RE = SECRET_FIELD_RE
 
 
 def _setting(settings: Any, key: str, default: Any = None) -> Any:
@@ -269,6 +270,9 @@ def sanitize_tool_label(
     call_map = call if isinstance(call, Mapping) else {}
     mcp = extract_mcp_call(call_map, allowed_servers=allowed_servers)
     is_unknown = False
+    raw_kind = str(call_map.get("kind") or "").strip().lower()
+    raw_title = call_map.get("title")
+    raw_input = call_map.get("rawInput")
 
     if mcp is not None:
         server, tool = mcp
@@ -279,13 +283,19 @@ def sanitize_tool_label(
         cleaned = _SAFE_NAME_RE.sub("", raw_name)[:64]
         if cleaned:
             tool_name = cleaned
-            rule_key = f"agy:{tool_name}"
+            if raw_kind == "execute":
+                digest = hashlib.sha256(
+                    json.dumps([raw_title, raw_input], sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()[:12]
+                rule_key = f"agy:{tool_name}:{digest}"
+            else:
+                rule_key = f"agy:{tool_name}"
         else:
             tool_name = "unknown_tool"
             rule_key = ""
             is_unknown = True
 
-    title = _sanitize_display_fragment(call_map.get("title"))
+    title = _sanitize_display_fragment(raw_title)
     kind = _SAFE_NAME_RE.sub("", str(call_map.get("kind") or ""))[:32]
 
     parts: list[str] = []
@@ -302,7 +312,12 @@ def sanitize_tool_label(
     if len(safe_reason) > _MAX_REASON_LEN:
         safe_reason = safe_reason[: _MAX_REASON_LEN - 1].rstrip() + "…"
     if is_unknown:
-        digest = hashlib.sha256(safe_reason.encode("utf-8")).hexdigest()[:12]
+        if raw_kind == "execute":
+            digest = hashlib.sha256(
+                json.dumps([raw_title, raw_input], sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:12]
+        else:
+            digest = hashlib.sha256(safe_reason.encode("utf-8")).hexdigest()[:12]
         rule_key = f"agy:unknown:{digest}"
     return tool_name, rule_key, safe_reason
 
@@ -510,8 +525,11 @@ def handle_elicitation_sync(
     if not isinstance(params, Mapping):
         return {"action": "decline"}
 
-    mode = params.get("mode", "form")
-    if mode != "form":
+    mode = params.get("mode")
+    if mode is None:
+        if not isinstance(params.get("requestedSchema"), Mapping):
+            return {"action": "decline"}
+    elif mode != "form":
         return {"action": "decline"}
 
     message = str(params.get("message") or "").strip()
@@ -526,7 +544,7 @@ def handle_elicitation_sync(
         serialized_probe = json.dumps([schema, message], ensure_ascii=False)
     except (TypeError, ValueError):
         return {"action": "decline"}
-    if SENSITIVE_ELICITATION_RE.search(serialized_probe):
+    if SECRET_FIELD_RE.search(serialized_probe):
         return {"action": "decline"}
 
     properties = schema.get("properties")

@@ -335,6 +335,8 @@ class LoopbackMCPBridge:
         if dispatcher is None:
             return _error_mcp_result("No Hermes tool dispatcher is configured")
         ctx_copy, agent, session_meta = self.get_turn_context()
+        if ctx_copy is None and agent is None and not session_meta:
+            return _error_mcp_result("No active Hermes turn; tool call refused")
         try:
             if ctx_copy is not None:
                 result = ctx_copy.run(dispatcher, name, arguments, agent, session_meta)

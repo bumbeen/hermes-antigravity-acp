@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import threading
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -417,12 +418,29 @@ def build_catalog(settings: Any = None, agent: Any = None) -> dict[str, dict[str
 
     catalog: dict[str, dict[str, Any]] = {}
     registry = None
+    model_tools_mod = None
     try:
-        importlib.import_module("model_tools")  # triggers built-in + plugin tool discovery
+        model_tools_mod = importlib.import_module("model_tools")  # triggers built-in + plugin tool discovery
         from tools.registry import registry as _registry
         registry = _registry
     except Exception as exc:
         logger.warning("antigravity-acp: could not load Hermes tool registry (%s)", type(exc).__name__)
+
+    if agent is not None and requested_set:
+        enabled_ts = getattr(agent, "enabled_toolsets", None)
+        disabled_ts = getattr(agent, "disabled_toolsets", None)
+        if enabled_ts is not None or disabled_ts:
+            select_fn = getattr(model_tools_mod, "_select_tool_names", None) if model_tools_mod is not None else None
+            if callable(select_fn):
+                try:
+                    allowed_by_toolsets = select_fn(enabled_ts, disabled_ts, quiet_mode=True)
+                    if allowed_by_toolsets is not None:
+                        requested_set &= set(allowed_by_toolsets)
+                except Exception as exc:
+                    logger.warning(
+                        "antigravity-acp: model_tools._select_tool_names failed (%s)",
+                        type(exc).__name__,
+                    )
 
     if registry is not None and requested_set:
         try:
@@ -643,111 +661,151 @@ def _session_call_kwargs(
     return kwargs
 
 
-def _dispatch_memory_builtin(
+def _emit_post_tool_call_safe(
+    *,
+    function_name: str,
+    function_args: dict[str, Any],
+    result: Any,
+    hook_ids: Mapping[str, str],
+    duration_ms: int = 0,
+    status: str | None = None,
+    error_type: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    try:
+        from tools.calls import _emit_post_tool_call_hook
+
+        _emit_post_tool_call_hook(
+            function_name=function_name,
+            function_args=function_args,
+            result=result,
+            task_id=hook_ids.get("task_id", ""),
+            session_id=hook_ids.get("session_id", ""),
+            tool_call_id=hook_ids.get("tool_call_id", ""),
+            turn_id=hook_ids.get("turn_id", ""),
+            api_request_id=hook_ids.get("api_request_id", ""),
+            conversation_id=hook_ids.get("conversation_id", ""),
+            duration_ms=duration_ms,
+            status=status,
+            error_type=error_type,
+            error_message=error_message,
+        )
+    except Exception as exc:
+        logger.debug("antigravity-acp: post_tool_call hook failed for %s: %s", function_name, exc)
+
+
+def _dispatch_via_inline_executor(
+    name: str,
     arguments: dict[str, Any],
     agent: Any,
     session_meta: Mapping[str, Any] | None,
-) -> Any:
+) -> tuple[bool, Any]:
+    """Run an agent-bound inline tool via Hermes's ``resolve_invoke_tool_executor``
+    wrapped with ``pre_tool_call`` and ``post_tool_call`` hooks.
+
+    Hermes's built-in ``_memory`` inline executor already invokes
+    ``agent._memory_manager.notify_memory_tool_write(...)``, so memory writes
+    are mirrored exactly once without double-mirroring.
+    """
+    try:
+        from agent.inline_tool_executors import (
+            InlineToolContext,
+            resolve_invoke_tool_executor,
+            tool_hook_ids,
+        )
+    except Exception:
+        return False, None
+
+    inline_executor = resolve_invoke_tool_executor(agent, name)
+    if inline_executor is None:
+        return False, None
+
+    meta = session_meta or {}
+    effective_task_id = str(meta.get("task_id") or getattr(agent, "task_id", None) or "default")
+    raw_tc_id = meta.get("tool_call_id")
+    tool_call_id = str(raw_tc_id) if raw_tc_id else None
+    hook_ids = dict(tool_hook_ids(agent, effective_task_id, tool_call_id))
+    if not hook_ids.get("session_id") and meta.get("session_id"):
+        hook_ids["session_id"] = str(meta["session_id"])
+    if not hook_ids.get("conversation_id") and meta.get("conversation_id"):
+        hook_ids["conversation_id"] = str(meta["conversation_id"])
+
+    call_args = dict(arguments)
+    block_message: str | None = None
+    try:
+        from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
+
+        block_message, modified_args = _dispatch_pre_tool_call_hooks(
+            name,
+            call_args,
+            task_id=hook_ids["task_id"],
+            session_id=hook_ids["session_id"],
+            tool_call_id=hook_ids["tool_call_id"],
+            turn_id=hook_ids["turn_id"],
+            api_request_id=hook_ids["api_request_id"],
+        )
+        if modified_args is not None:
+            call_args = dict(modified_args)
+    except Exception as exc:
+        logger.debug("antigravity-acp: pre_tool_call hook failed for %s: %s", name, exc)
+
+    if block_message is not None:
+        blocked = json.dumps({"error": block_message}, ensure_ascii=False)
+        _emit_post_tool_call_safe(
+            function_name=name,
+            function_args=call_args,
+            result=blocked,
+            hook_ids=hook_ids,
+            duration_ms=0,
+            status="blocked",
+            error_type="plugin_block",
+            error_message=block_message,
+        )
+        return True, blocked
+
+    started = time.monotonic()
+    ctx = InlineToolContext(
+        effective_task_id=effective_task_id,
+        tool_call_id=tool_call_id,
+    )
+    try:
+        result = inline_executor(agent, call_args, ctx)
+    except Exception as exc:
+        duration_ms = int((time.monotonic() - started) * 1000)
+        _emit_post_tool_call_safe(
+            function_name=name,
+            function_args=call_args,
+            result=json.dumps({"error": str(exc)}, ensure_ascii=False),
+            hook_ids=hook_ids,
+            duration_ms=duration_ms,
+            status="error",
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        raise
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    _emit_post_tool_call_safe(
+        function_name=name,
+        function_args=call_args,
+        result=result,
+        hook_ids=hook_ids,
+        duration_ms=duration_ms,
+    )
+    return True, result
+
+
+def _dispatch_memory_agentless(arguments: dict[str, Any]) -> Any:
     from tools.memory_tool import load_on_disk_store, memory_tool
 
-    if agent is not None:
-        store = getattr(agent, "_memory_store", None)
-        if store is None:
-            return json.dumps(
-                {"success": False, "error": "Memory is not available in this session."},
-                ensure_ascii=False,
-            )
-    else:
-        store = load_on_disk_store()
-
-    result = memory_tool(
+    return memory_tool(
         action=arguments.get("action"),
         target=arguments.get("target"),
         content=arguments.get("content"),
         old_text=arguments.get("old_text"),
         new_text=arguments.get("new_text"),
         operations=arguments.get("operations"),
-        store=store,
-    )
-
-    # Mirror successful writes to external memory providers, matching
-    # agent/inline_tool_executors.py:_memory().
-    memory_manager = getattr(agent, "_memory_manager", None) if agent is not None else None
-    if memory_manager is not None and hasattr(memory_manager, "notify_memory_tool_write"):
-        meta = session_meta or {}
-        build_meta = getattr(agent, "_build_memory_write_metadata", None)
-        if callable(build_meta):
-            eff_task_id = meta.get("task_id") or getattr(agent, "task_id", None) or "default"
-            tc_id = meta.get("tool_call_id")
-
-            def _meta_builder() -> Any:
-                return build_meta(task_id=eff_task_id, tool_call_id=tc_id)
-
-            meta_builder: Any = _meta_builder
-        else:
-            meta_builder = None
-        memory_manager.notify_memory_tool_write(
-            result,
-            arguments,
-            build_metadata=meta_builder,
-        )
-    return result
-
-
-def _dispatch_memory_provider(name: str, arguments: dict[str, Any], agent: Any) -> Any:
-    memory_manager = getattr(agent, "_memory_manager", None) if agent is not None else None
-    if memory_manager is None or not hasattr(memory_manager, "handle_tool_call"):
-        return json.dumps(
-            {"success": False, "error": f"Memory provider is not active for tool '{name}'"},
-            ensure_ascii=False,
-        )
-    return memory_manager.handle_tool_call(name, arguments)
-
-
-def _dispatch_session_search(
-    arguments: dict[str, Any],
-    agent: Any,
-    session_meta: Mapping[str, Any] | None,
-) -> Any:
-    if agent is not None and callable(getattr(agent, "_get_session_db_for_recall", None)):
-        from tools.session_search_tool import session_search
-
-        session_db = agent._get_session_db_for_recall()
-        persistence = getattr(agent, "persistence", None)
-        if not session_db and persistence is None:
-            try:
-                from storage_user_copy import format_session_db_unavailable
-                msg = format_session_db_unavailable()
-            except Exception:
-                msg = "Session database is unavailable."
-            return json.dumps({"success": False, "error": msg}, ensure_ascii=False)
-
-        meta = session_meta or {}
-        current_sid = getattr(agent, "session_id", None) or meta.get("session_id")
-        return session_search(
-            query=arguments.get("query", ""),
-            role_filter=arguments.get("role_filter"),
-            limit=arguments.get("limit"),
-            db=session_db,
-            current_session_id=current_sid,
-            session_id=arguments.get("session_id"),
-            around_message_id=arguments.get("around_message_id"),
-            window=arguments.get("window", 5),
-            sort=arguments.get("sort"),
-            profile=arguments.get("profile"),
-            detail=arguments.get("detail", "adaptive"),
-            after=arguments.get("after"),
-            before=arguments.get("before"),
-            exclude_session_ids=arguments.get("exclude_session_ids"),
-            persistence=persistence,
-        )
-
-    from model_tools import handle_function_call
-
-    return handle_function_call(
-        "session_search",
-        dict(arguments),
-        **_session_call_kwargs(agent, session_meta),
+        store=load_on_disk_store(),
     )
 
 
@@ -864,12 +922,15 @@ def _dispatch_mcp_call(
         return {"error": "'arguments' must be a JSON object"}
 
     ask_tools = _resolved_ask_tools(settings)
-    if (
-        bare_tool in ask_tools
-        or registry_name in ask_tools
-        or f"{server}.{bare_tool}" in ask_tools
-        or f"{server}__{bare_tool}" in ask_tools
-    ):
+    ask_norm = {re.sub(r"[^A-Za-z0-9_]", "_", t) for t in ask_tools}
+    candidates = (
+        bare_tool,
+        registry_name,
+        f"{server}.{bare_tool}",
+        f"{server}__{bare_tool}",
+    )
+    candidates_norm = {re.sub(r"[^A-Za-z0-9_]", "_", c) for c in candidates}
+    if any(c in ask_tools for c in candidates) or bool(candidates_norm & ask_norm):
         denied = _enforce_ask_tool_approval(
             server,
             bare_tool,
@@ -941,12 +1002,44 @@ def dispatch_tool(
             return denied
 
     try:
-        if dispatch_kind == "memory_builtin":
-            raw = _dispatch_memory_builtin(args, agent, session_meta)
+        is_inline_tool = (
+            dispatch_kind in ("memory_builtin", "memory_provider", "session_search")
+            or registry_name == "browser_vault"
+        )
+        if agent is not None and is_inline_tool:
+            inline_name = registry_name if dispatch_kind == "registry" else name
+            handled, raw = _dispatch_via_inline_executor(inline_name, args, agent, session_meta)
+            if not handled:
+                if dispatch_kind == "memory_provider":
+                    raw = json.dumps(
+                        {"success": False, "error": f"Memory provider is not active for tool '{name}'"},
+                        ensure_ascii=False,
+                    )
+                elif dispatch_kind == "memory_builtin":
+                    raw = _dispatch_memory_agentless(args)
+                else:
+                    from model_tools import handle_function_call
+
+                    raw = handle_function_call(
+                        inline_name,
+                        args,
+                        **_session_call_kwargs(agent, session_meta),
+                    )
+        elif dispatch_kind == "memory_builtin":
+            raw = _dispatch_memory_agentless(args)
         elif dispatch_kind == "memory_provider":
-            raw = _dispatch_memory_provider(name, args, agent)
+            raw = json.dumps(
+                {"success": False, "error": f"Memory provider is not active for tool '{name}'"},
+                ensure_ascii=False,
+            )
         elif dispatch_kind == "session_search":
-            raw = _dispatch_session_search(args, agent, session_meta)
+            from model_tools import handle_function_call
+
+            raw = handle_function_call(
+                "session_search",
+                args,
+                **_session_call_kwargs(agent, session_meta),
+            )
         elif dispatch_kind == "mcp_list":
             raw = _dispatch_mcp_list(args, settings)
         elif dispatch_kind == "mcp_call":

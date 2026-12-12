@@ -13,7 +13,7 @@ This plugin is designed to stay strictly within Google Antigravity's intended us
 - **Unmodified official CLI only:** Launches `agy acp` as a normal local subprocess using your existing OS user login (`agy login`).
 - **True persistent stateful ACP sessions:** Follows the standard `initialize` → `session/new` → `session/prompt` (and `session/resume`) lifecycle. Never fakes a stateless completions proxy or scrapes `<tool_call>` tags.
 - **No credential extraction or proxying:** Never reads, exports, relays, or intercepts Antigravity OAuth tokens, cookies, or refresh credentials. Strips unrelated API keys (`GEMINI_*`, `GOOGLE_*`, `OPENAI_*`, `ANTHROPIC_*`, etc.) from the spawned `agy` environment.
-- **Human-in-the-loop approval for native tools:** Native `agy` tools (`run_command`, `write_file`, `edit_file`, etc.) **never** auto-approve; every native permission request escalates through Hermes's own interactive approval gate (`approval.gate.request_tool_approval`). Form elicitations requesting secrets/passwords/OTPs are automatically declined.
+- **Human-in-the-loop approval for native tools:** Under `default_mode: default` (the default) and `plan`, native `agy` tools (`run_command`, `write_file`, `edit_file`, etc.) **never** auto-approve; every native permission request escalates through Hermes's own interactive approval gate (`approval.gate.request_tool_approval`). Setting `default_mode: accept-edits` or `default_mode: auto` instructs `agy` itself to auto-approve edits or all native tools internally. Form elicitations requesting secrets/passwords/OTPs are automatically declined.
 
 ---
 
@@ -80,6 +80,8 @@ plugins:
         # Default thinking effort: "", "low", "medium", "high", "xhigh"
         default_thinking: ""
         # ACP permission mode: "default", "accept-edits", "auto", "plan"
+        # ("default"/"plan" enforce Hermes human-in-the-loop approval;
+        # "accept-edits"/"auto" auto-approve native edits/tools inside `agy`)
         default_mode: "default"
         # Optional `--gemini-dir` passed to `agy acp` (empty = ~/.gemini)
         gemini_dir: ""
@@ -123,11 +125,12 @@ Built-in Hermes `memory` (both `memory` and `user` targets), `session_search`, a
 
 ### `extra_mcp_servers` vs `bridged_mcp_servers` (`agy`'s 127-Tool Cap)
 Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
-- Use **`extra_mcp_servers`** for small local stdio or unauthenticated HTTP MCP servers you want attached directly to `agy acp`.
-- Use **`bridged_mcp_servers`** for large MCP servers or OAuth-authenticated Hermes `mcp_servers` entries. All listed servers share just **2 compact bridge tools** (`mcp_list` and `mcp_call`), keeping tool counts well below 127 while reusing Hermes's existing MCP connections and OAuth sessions.
+- Use **`extra_mcp_servers`** for small local stdio or unauthenticated HTTP MCP servers you want attached directly to `agy acp`. Note that Hermes `tools.include` / `tools.exclude` filters do not apply to directly attached `extra_mcp_servers`; use `bridged_mcp_servers` when tool filtering is needed.
+- Use **`bridged_mcp_servers`** for large MCP servers, OAuth-authenticated Hermes `mcp_servers` entries, or servers requiring `tools.include` / `tools.exclude` filtering. All listed servers share just **2 compact bridge tools** (`mcp_list` and `mcp_call`), keeping tool counts well below 127 while reusing Hermes's existing MCP connections and OAuth sessions.
 
 ### Approval Policy
-- **Native `agy` tools** (`run_command`, `write_file`, `edit_file`, etc.) always prompt via Hermes's approval gate — never auto-approved.
+- **Native `agy` tools** (`run_command`, `write_file`, `edit_file`, etc.) prompt via Hermes's approval gate under `default_mode: default` and `plan` — the plugin never auto-approves native tools. Setting `default_mode: accept-edits` or `default_mode: auto` enables `agy`'s own internal auto-approval for native edits or all native tools.
+- **Grant scopes:** Native shell/execute commands (`kind == "execute"`) are scoped per-command (keyed by raw title and input), while edit/write and MCP tools are scoped per-tool.
 - **Bridged Hermes MCP tools** auto-approve when `auto_approve_mcp: true`, except tools listed in `ask_tools` (default: `["computer_use", "browser_vault"]`).
 - **`extra_mcp_servers`** require approval unless their server name is explicitly added to `auto_approve_servers`.
 

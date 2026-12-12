@@ -1,6 +1,9 @@
 """Security matrix tests for ACP permissions, label sanitization, Hermes approval gate, and elicitation."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -8,6 +11,7 @@ import pytest
 
 from approval import gate as approval_gate
 
+import acp_protocol
 import config as plugin_config
 import permissions
 
@@ -259,19 +263,88 @@ class TestPermissionPolicyMatrix:
 class TestSanitizeToolLabel:
     def test_zero_raw_input_leakage_and_control_char_stripping(self) -> None:
         secret_cmd = "curl -H 'Authorization: Bearer SUPER_SECRET_VALUE_999' https://internal.example"
+        raw_title = "Run\x1b[31m\nshell\tcommand"
+        raw_input = {"CommandLine": secret_cmd, "password": "top-secret-password"}
         tool_name, rule_key, safe_reason = permissions.sanitize_tool_label({
             "name": "run_command",
-            "title": "Run\x1b[31m\nshell\tcommand",
+            "title": raw_title,
             "kind": "execute",
-            "rawInput": {"CommandLine": secret_cmd, "password": "top-secret-password"},
+            "rawInput": raw_input,
         })
+        expected_digest = hashlib.sha256(
+            json.dumps([raw_title, raw_input], sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:12]
         assert tool_name == "run_command"
-        assert rule_key == "agy:run_command"
+        assert rule_key == f"agy:run_command:{expected_digest}"
         assert "SUPER_SECRET_VALUE_999" not in safe_reason
         assert "top-secret-password" not in safe_reason
         assert "curl" not in safe_reason
         assert "\n" not in safe_reason
         assert "\x1b" not in safe_reason
+
+    def test_execute_commands_get_per_command_rule_keys_not_blanket_approval(
+        self,
+        isolated_hermes_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+
+        # Identical >160-char display prefix, differing only past 160 chars & in rawInput
+        long_prefix = "Run shell command " + ("x" * 170)
+        cmd_safe = {
+            "name": "run_command",
+            "title": f"{long_prefix} ls",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "ls -la"},
+        }
+        cmd_danger = {
+            "name": "run_command",
+            "title": f"{long_prefix} rm",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "rm -rf /tmp/important"},
+        }
+        _, key_safe, reason_safe = permissions.sanitize_tool_label(cmd_safe)
+        _, key_danger, reason_danger = permissions.sanitize_tool_label(cmd_danger)
+        # Display text truncates identically, yet rule keys MUST differ!
+        assert reason_safe == reason_danger
+        assert key_safe.startswith("agy:run_command:")
+        assert key_danger.startswith("agy:run_command:")
+        assert key_safe != key_danger
+
+        # Native edit tools stay at tool-level scope; MCP tools stay at tool-level scope
+        _, edit_key_1, _ = permissions.sanitize_tool_label({
+            "name": "write_file",
+            "title": "Write a.txt",
+            "kind": "edit",
+            "rawInput": {"TargetFile": "/tmp/a.txt"},
+        })
+        _, edit_key_2, _ = permissions.sanitize_tool_label({
+            "name": "write_file",
+            "title": "Write b.txt",
+            "kind": "edit",
+            "rawInput": {"TargetFile": "/tmp/b.txt"},
+        })
+        assert edit_key_1 == "agy:write_file"
+        assert edit_key_2 == "agy:write_file"
+
+        # Clicking "always" on one shell command MUST NOT auto-approve a different shell command
+        prompts: list[str] = []
+
+        def _always_then_deny(command: str, _desc: str, **_kw: Any) -> str:
+            prompts.append(command)
+            return "always" if len(prompts) == 1 else "deny"
+
+        agent = SimpleNamespace(approval_callback=_always_then_deny)
+        assert permissions.escalate_permission_sync(cmd_safe, STANDARD_OPTIONS, agent) == "allow_once"
+        # Same command reuses the permanent grant
+        assert permissions.escalate_permission_sync(cmd_safe, STANDARD_OPTIONS, agent) == "allow_once"
+        assert len(prompts) == 1
+        # Different shell command MUST prompt again (and here gets denied)
+        assert permissions.escalate_permission_sync(cmd_danger, STANDARD_OPTIONS, agent) == "reject_once"
+        assert len(prompts) == 2
 
     def test_mcp_tool_label_uses_server_and_tool_namespace(self) -> None:
         tool_name, rule_key, safe_reason = permissions.sanitize_tool_label(
@@ -535,3 +608,100 @@ class TestElicitationHandling:
 
         # Missing clarify_callback declines
         assert permissions.handle_elicitation_sync(params, SimpleNamespace()) == {"action": "decline"}
+
+    def test_secret_field_regex_single_source_of_truth_and_broadened_patterns(self) -> None:
+        assert permissions.SECRET_FIELD_RE is acp_protocol.SECRET_FIELD_RE
+        assert permissions.SENSITIVE_ELICITATION_RE is acp_protocol.SECRET_FIELD_RE
+
+        must_match = (
+            "card_pin",
+            "pin_code",
+            "pinCode",
+            "pinNumber",
+            "verification_code",
+            "verificationCode",
+            "one_time_code",
+            "one-time code",
+            "oneTimeCode",
+            "security_code",
+            "auth_code",
+            "authentication_code",
+            "mfa_code",
+            "sms_code",
+            "login_code",
+            "loginCode",
+        )
+        for field_name in must_match:
+            params = {
+                "mode": "form",
+                "message": "Enter value",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {field_name: {"type": "string"}},
+                },
+            }
+            assert acp_protocol.is_secret_elicitation(params) is True, f"expected secret match for {field_name!r}"
+            agent = SimpleNamespace(
+                clarify_callback=lambda _q: {"outcome": "submitted", "answers": {"q0": "leaked"}}
+            )
+            assert permissions.handle_elicitation_sync(params, agent) == {"action": "decline"}, field_name
+
+        must_not_match = ("spinner", "Pinterest", "opinions", "zip_code", "error_code")
+        for safe_name in must_not_match:
+            params = {
+                "mode": "form",
+                "message": f"Configure {safe_name}",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {safe_name: {"type": "string"}},
+                },
+            }
+            assert acp_protocol.is_secret_elicitation(params) is False, f"false positive for {safe_name!r}"
+            agent = SimpleNamespace(
+                clarify_callback=lambda _q: {"outcome": "submitted", "answers": {"q0": "ok"}}
+            )
+            assert permissions.handle_elicitation_sync(params, agent) == {
+                "action": "accept",
+                "content": {safe_name: "ok"},
+            }, safe_name
+
+    def test_elicitation_mode_alignment_between_protocol_and_permissions(self) -> None:
+        valid_schema = {
+            "type": "object",
+            "properties": {"branch": {"type": "string"}},
+        }
+        agent = SimpleNamespace(
+            clarify_callback=lambda _q: {"outcome": "submitted", "answers": {"q0": "main"}}
+        )
+
+        async def _run_protocol(params: dict[str, Any]) -> dict[str, Any]:
+            sess = acp_protocol.ACPSession(
+                "agy",
+                elicitation_handler=lambda p: permissions.handle_elicitation_sync(p, agent),
+            )
+            return await sess._handle_elicitation_request(1, params)
+
+        # Omitted mode or mode=None with dict requestedSchema -> treated as "form" and accepted
+        for params in (
+            {"message": "Pick branch", "requestedSchema": valid_schema},
+            {"mode": None, "message": "Pick branch", "requestedSchema": valid_schema},
+        ):
+            assert permissions.handle_elicitation_sync(params, agent) == {
+                "action": "accept",
+                "content": {"branch": "main"},
+            }
+            assert asyncio.run(_run_protocol(params)) == {
+                "action": "accept",
+                "content": {"branch": "main"},
+            }
+
+        # Omitted/None mode WITHOUT dict requestedSchema, or unknown/empty modes -> declined by both
+        for bad_params in (
+            {"message": "No schema"},
+            {"mode": None, "message": "No schema"},
+            {"mode": None, "message": "Bad schema", "requestedSchema": "not-a-dict"},
+            {"mode": "oauth", "message": "Unknown mode", "requestedSchema": valid_schema},
+            {"mode": "", "message": "Empty mode", "requestedSchema": valid_schema},
+        ):
+            assert permissions.handle_elicitation_sync(bad_params, agent) == {"action": "decline"}
+            assert asyncio.run(_run_protocol(bad_params)) == {"action": "decline"}

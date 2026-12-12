@@ -119,6 +119,7 @@ def _settings_session_fingerprint(
     payload = {
         "binary": str(binary),
         "cwd": str(cwd),
+        "default_mode": settings.default_mode,
         "gemini_dir": settings.gemini_dir,
         "include_default_customizations": settings.include_default_customizations,
         "hermes_tools": list(settings.resolved_hermes_tools()),
@@ -133,7 +134,16 @@ def _settings_session_fingerprint(
 
 
 def _load_hermes_config(hermes_home: Path | None = None) -> Mapping[str, Any]:
-    if hermes_home is None:
+    use_readonly = hermes_home is None
+    if not use_readonly:
+        try:
+            from hermes_constants import get_hermes_home
+            active_home = Path(get_hermes_home()).expanduser().resolve()
+            target_home = Path(hermes_home).expanduser().resolve()
+            use_readonly = target_home == active_home
+        except Exception:
+            use_readonly = False
+    if use_readonly:
         try:
             from hermes_cli.config import load_config_readonly
             cfg = load_config_readonly()
@@ -177,7 +187,12 @@ class _AsyncLoopThread:
 
     def ensure_started(self) -> asyncio.AbstractEventLoop:
         with self._lock:
-            if self._loop is not None and not self._loop.is_closed() and self._thread is not None and self._thread.is_alive():
+            if (
+                self._loop is not None
+                and not self._loop.is_closed()
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
                 return self._loop
             self._stopped = False
             self._ready.clear()
@@ -185,11 +200,11 @@ class _AsyncLoopThread:
             thread = threading.Thread(target=self._run_loop, name=self._name, daemon=True)
             self._thread = thread
             thread.start()
-        self._ready.wait(timeout=10.0)
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            raise RuntimeError("Failed to start Antigravity ACP background event loop")
-        return loop
+            self._ready.wait(timeout=10.0)
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                raise RuntimeError("Failed to start Antigravity ACP background event loop")
+            return loop
 
     @property
     def is_running(self) -> bool:
@@ -599,7 +614,10 @@ class ACPSessionPool:
             pooled_ref = holder["pooled"]
             if pooled_ref is None:
                 return []
-            catalog = pooled_ref.refresh_catalog(active_agent)
+            if active_agent is not None:
+                catalog = pooled_ref.refresh_catalog(active_agent)
+            else:
+                catalog = pooled_ref.get_catalog_snapshot()
             return _bridge_tools.public_catalog(catalog)
 
         def _tool_dispatcher(

@@ -951,3 +951,322 @@ class TestAuditHardeningRegressions:
             assert perm_reqs == [], f"cancelled turn must not trigger MCP approvals; saw {perm_reqs}"
         finally:
             pool.shutdown_all_sync()
+
+    def test_default_mode_change_invalidates_session_fingerprint_and_restarts_session(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        import config as plugin_config
+
+        fp_default = pool_mod._settings_session_fingerprint(
+            plugin_config.PluginSettings(default_mode="default"),
+            "/usr/bin/agy",
+            Path("/tmp"),
+            [],
+        )
+        fp_accept = pool_mod._settings_session_fingerprint(
+            plugin_config.PluginSettings(default_mode="accept-edits"),
+            "/usr/bin/agy",
+            Path("/tmp"),
+            [],
+        )
+        fp_auto = pool_mod._settings_session_fingerprint(
+            plugin_config.PluginSettings(default_mode="auto"),
+            "/usr/bin/agy",
+            Path("/tmp"),
+            [],
+        )
+        assert len({fp_default, fp_accept, fp_auto}) == 3
+
+        fake = make_fake_agy(name="agy-mode-fp")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        key = (pool_mod.resolve_home_key(hermes_home), "sess-mode-switch")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            r1 = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "turn one"}],
+                stream=False,
+                _acp_session_id="sess-mode-switch",
+            )
+            with pool._lock:
+                first_pooled = pool._sessions[key]
+            assert first_pooled.acp.selected_mode == "default"
+
+            (hermes_home / "config.yaml").write_text(
+                "plugins:\n"
+                "  entries:\n"
+                "    antigravity-acp:\n"
+                "      settings:\n"
+                "        default_mode: accept-edits\n",
+                encoding="utf-8",
+            )
+            r2 = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {"role": "user", "content": "turn one"},
+                    {"role": "assistant", "content": r1.choices[0].message.content},
+                    {"role": "user", "content": "turn two"},
+                ],
+                stream=False,
+                _acp_session_id="sess-mode-switch",
+            )
+            assert "turn=1" in r2.choices[0].message.content
+            with pool._lock:
+                second_pooled = pool._sessions[key]
+            assert second_pooled is not first_pooled
+            assert second_pooled.acp is not first_pooled.acp
+            assert second_pooled.acp.selected_mode == "accept-edits"
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_async_loop_thread_ensure_started_serializes_concurrent_cold_callers(self) -> None:
+        loop_thread = pool_mod._AsyncLoopThread(name="test-race-loop")
+        orig_run_loop = loop_thread._run_loop
+        started_loops = 0
+        count_lock = threading.Lock()
+
+        def _slow_run_loop() -> None:
+            nonlocal started_loops
+            with count_lock:
+                started_loops += 1
+            time.sleep(0.05)
+            orig_run_loop()
+
+        loop_thread._run_loop = _slow_run_loop  # type: ignore[method-assign]
+        barrier = threading.Barrier(8, timeout=5.0)
+        results: list[asyncio.AbstractEventLoop] = []
+        res_lock = threading.Lock()
+
+        def _caller() -> None:
+            barrier.wait()
+            lp = loop_thread.ensure_started()
+            with res_lock:
+                results.append(lp)
+
+        threads = [threading.Thread(target=_caller) for _ in range(8)]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            assert len(results) == 8
+            assert len({id(lp) for lp in results}) == 1
+            assert started_loops == 1
+        finally:
+            loop_thread.stop()
+
+    def test_prompt_enforces_cancel_grace_deadline_when_server_ignores_cancel(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(acp_protocol, "CANCEL_GRACE_SECONDS", 0.15)
+
+        async def _exercise() -> tuple[acp_protocol.TurnResult, float, bool]:
+            sess = acp_protocol.ACPSession("agy")
+            sess.session_id = "stub-sid"
+            sent: list[dict[str, Any]] = []
+
+            async def _fake_send(payload: Any) -> None:
+                sent.append(dict(payload))
+
+            monkeypatch.setattr(sess, "_send", _fake_send)
+            sess.proc = SimpleNamespace(returncode=None, stdin=object())  # type: ignore[assignment]
+            # Simulate a stuck interactive wait flag as well: cancel grace MUST still unwind!
+            sess._waiting_for_user_count = 1
+
+            async def _cancel_soon() -> None:
+                await asyncio.sleep(0.05)
+                await sess.cancel_turn()
+
+            canceller = asyncio.create_task(_cancel_soon())
+            t0 = time.monotonic()
+            res = await sess.prompt(
+                [{"type": "text", "text": "hang forever"}],
+                inactivity_timeout=60.0,
+                keepalive_interval=10.0,
+            )
+            elapsed = time.monotonic() - t0
+            await canceller
+            return res, elapsed, sess._turn is None
+
+        result, elapsed, turn_cleared = asyncio.run(_exercise())
+        assert result.stop_reason == "cancelled"
+        assert result.interrupted is True
+        assert turn_cleared is True
+        assert elapsed < 1.0
+
+    def test_load_hermes_config_expands_env_vars_for_active_home_and_reads_foreign_home_raw(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        hermes_home = isolated_hermes_env["hermes_home"]
+        monkeypatch.setenv("TEST_ACP_MCP_SECRET", "expanded-val-77")
+        (hermes_home / "config.yaml").write_text(
+            "mcp_servers:\n"
+            "  local_demo:\n"
+            "    command: echo\n"
+            "    env:\n"
+            "      API_TOKEN: ${TEST_ACP_MCP_SECRET}\n",
+            encoding="utf-8",
+        )
+
+        # Passing active hermes_home explicitly (just like client.py does) MUST still use load_config_readonly()
+        active_cfg = pool_mod._load_hermes_config(hermes_home)
+        assert active_cfg["mcp_servers"]["local_demo"]["env"]["API_TOKEN"] == "expanded-val-77"
+
+        # Passing a distinct foreign hermes_home reads that foreign config.yaml directly
+        other_home = isolated_hermes_env["tmp_path"] / "other_hermes"
+        other_home.mkdir()
+        (other_home / "config.yaml").write_text(
+            "mcp_servers:\n"
+            "  foreign_srv:\n"
+            "    command: true\n",
+            encoding="utf-8",
+        )
+        foreign_cfg = pool_mod._load_hermes_config(other_home)
+        assert "foreign_srv" in foreign_cfg.get("mcp_servers", {})
+        assert "local_demo" not in foreign_cfg.get("mcp_servers", {})
+
+    def test_session_cwd_on_agent_takes_precedence_over_cwd_and_workspace_dir(
+        self,
+        make_fake_agy: Any,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-session-cwd")
+        dir_session = tmp_path / "dir_session_cwd"
+        dir_cwd = tmp_path / "dir_cwd"
+        dir_ws = tmp_path / "dir_workspace"
+        for d in (dir_session, dir_cwd, dir_ws):
+            d.mkdir()
+
+        fake_agent = SimpleNamespace(
+            session_id="sess-cwd-check",
+            session_cwd=str(dir_session),
+            cwd=str(dir_cwd),
+            workspace_dir=str(dir_ws),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "check cwd"}],
+                stream=False,
+                _acp_session_id="sess-cwd-check",
+            )
+            session_news = [m for m in fake["read_log"]() if m.get("method") == "session/new"]
+            assert len(session_news) == 1
+            assert Path(session_news[0]["params"]["cwd"]).resolve() == dir_session.resolve()
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_format_condensed_history_preserves_compaction_summary_untruncated_and_pinned(self) -> None:
+        from agent.context_compressor import LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX
+
+        # 3000-char summary body (> default max_entry_chars=2000) with Hermes boilerplate prefix
+        summary_body = "CRITICAL_DECISION_ALPHA: " + ("detail " * 430) + "CRITICAL_TAIL_OMEGA"
+        assert len(summary_body) > 2500
+
+        prior = [{"role": "user", "content": f"{SUMMARY_PREFIX}\n\n{summary_body}"}]
+        # Add 30 subsequent turns (> max_turns=24) with large text so max_chars trimming triggers
+        for i in range(30):
+            prior.append({
+                "role": "user" if i % 2 == 0 else "assistant",
+                "content": f"Turn {i}: " + ("filler " * 80),
+            })
+
+        formatted = acp_client_mod.format_condensed_history(
+            prior,
+            max_turns=24,
+            max_chars=4500,
+            max_entry_chars=2000,
+        )
+        # Long Hermes boilerplate prefix replaced by short label
+        assert "[CONTEXT COMPACTION — REFERENCE ONLY]" not in formatted
+        assert "Compacted summary of earlier turns:\n" in formatted
+        # Full summary body preserved (exempt from max_entry_chars AND oldest-first max_chars trimming)
+        assert "CRITICAL_DECISION_ALPHA" in formatted
+        assert "CRITICAL_TAIL_OMEGA" in formatted
+        # Summary appears BEFORE the newest surviving turn
+        assert formatted.index("CRITICAL_DECISION_ALPHA") < formatted.index("Turn 29:")
+        # Older turns were trimmed to satisfy max_chars while summary stayed pinned
+        assert "Turn 6:" not in formatted
+
+        # Legacy prefix also detected and swapped cleanly
+        legacy = acp_client_mod.format_condensed_history([
+            {"role": "user", "content": f"{LEGACY_SUMMARY_PREFIX} Legacy summary body 123"},
+            {"role": "assistant", "content": "Acknowledged."},
+        ])
+        assert LEGACY_SUMMARY_PREFIX not in legacy
+        assert "Compacted summary of earlier turns:\nLegacy summary body 123" in legacy
+
+    def test_initial_agentless_tools_list_preserves_prebuilt_agent_catalog(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        fake = make_fake_agy(name="agy-catalog-preserve")
+        from agent.memory_manager import MemoryManager
+        from agent.memory_provider import MemoryProvider
+
+        class _SchemaOnlyProvider(MemoryProvider):
+            @property
+            def name(self) -> str:
+                return "schema-only-ext"
+
+            def is_available(self) -> bool:
+                return True
+
+            def initialize(self, session_id: str, **kwargs: Any) -> None:
+                del session_id, kwargs
+
+            def get_tool_schemas(self) -> list[dict[str, Any]]:
+                return [{
+                    "type": "function",
+                    "function": {
+                        "name": "ext_recall_marker",
+                        "description": "External recall tool",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }]
+
+        mgr = MemoryManager()
+        mgr.add_provider(_SchemaOnlyProvider())
+        agent = SimpleNamespace(
+            _memory_manager=mgr,
+            enabled_toolsets=["memory"],
+            disabled_toolsets=None,
+        )
+
+        import config as plugin_config
+        pool = pool_mod.ACPSessionPool()
+        try:
+            settings = plugin_config.PluginSettings(hermes_tools=("memory", "web_search"))
+            pooled, _ = pool.run_sync(
+                pool.ensure_session(
+                    home_key=pool_mod.resolve_home_key(isolated_hermes_env["hermes_home"]),
+                    session_id="sess-cat-preserve",
+                    settings=settings,
+                    binary=str(fake["binary"]),
+                    cwd=isolated_hermes_env["tmp_path"],
+                    system_prompt="",
+                    prior_messages=[],
+                    agent=agent,
+                ),
+                timeout=15.0,
+            )
+            # Bridge has NO active turn context yet (active_agent is None), just like agy's initial tools/list
+            listed = pooled.bridge._handle_catalog()
+            names = {t["name"] for t in listed.get("tools", [])}
+            assert "ext_recall_marker" in names
+            assert "memory" in names
+            assert "web_search" not in names
+        finally:
+            pool.shutdown_all_sync()

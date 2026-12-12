@@ -108,7 +108,8 @@ class TestStockHermesPluginIntegration:
         assert fetched is not None
         assert "gemini-4-neon" in fetched
 
-        # Verify AIAgent constructs the plugin client and _should_stream(agent) is True
+        # Verify AIAgent constructs the plugin client, _should_stream(agent) is True,
+        # and SUPPORTS_HERMES_TOOL_CALLS is False on the client class & instance.
         agent = AIAgent(
             provider="antigravity-acp",
             model="gemini-4-neon",
@@ -119,6 +120,8 @@ class TestStockHermesPluginIntegration:
             skip_background_review=True,
         )
         assert _should_stream(agent) is True
+        assert getattr(agent.client, "SUPPORTS_HERMES_TOOL_CALLS", None) is False
+        assert getattr(type(agent.client), "SUPPORTS_HERMES_TOOL_CALLS", None) is False
 
         # Verify build_api_kwargs_extras and classify_api_error on the registered profile
         _, top_main = profile.build_api_kwargs_extras(
@@ -140,6 +143,21 @@ class TestStockHermesPluginIntegration:
         assert profile.classify_api_error(RuntimeError("model 'foo' is unavailable"))["reason"] == "model_not_found"
 
         import client as acp_client_mod
+        assert acp_client_mod.AntigravityACPClient.SUPPORTS_HERMES_TOOL_CALLS is False
+
+        aux_verdict = profile.classify_api_error(acp_client_mod.AntigravityAuxDisabled("aux disabled"))
+        assert aux_verdict is not None
+        assert aux_verdict["reason"] == "provider_policy_blocked"
+        assert aux_verdict["should_fallback"] is True
+        assert aux_verdict["retryable"] is False
+
+        from agent.auxiliary_error_policy import Failure, classify_attempt, fallback_label, ladder_accepts
+        aux_err = acp_client_mod.AntigravityAuxDisabled("aux disabled")
+        aux_classified = classify_attempt(aux_err, "antigravity-acp", model="gemini-4-hydrogen")
+        aux_failure = Failure(error=aux_err, verdict=aux_classified)
+        assert fallback_label(aux_failure) == "provider policy blocked"
+        assert ladder_accepts(aux_failure) is True
+
         cancel_verdict = profile.classify_api_error(acp_client_mod.AntigravityTurnCancelled("cancelled"))
         assert cancel_verdict is not None
         assert cancel_verdict["retryable"] is False
