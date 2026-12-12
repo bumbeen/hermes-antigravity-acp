@@ -726,7 +726,9 @@ class TestLazyMCPBridgeSecurityAndFormatting:
 
         import model_tools
         import tools.registry as reg_mod
-        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(reg_mod.registry, "get_tool_names_for_toolset", fake_reg.get_tool_names_for_toolset)
+        monkeypatch.setattr(reg_mod.registry, "get_definitions", fake_reg.get_definitions)
+        monkeypatch.setattr(reg_mod.registry, "dispatch", fake_reg.dispatch)
         monkeypatch.setattr(model_tools, "handle_function_call", _fake_handle_function_call)
 
         settings = plugin_config.PluginSettings(
@@ -902,7 +904,9 @@ class TestLazyMCPBridgeSecurityAndFormatting:
         )
         import model_tools
         import tools.registry as reg_mod
-        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(reg_mod.registry, "get_tool_names_for_toolset", fake_reg.get_tool_names_for_toolset)
+        monkeypatch.setattr(reg_mod.registry, "get_definitions", fake_reg.get_definitions)
+        monkeypatch.setattr(reg_mod.registry, "dispatch", fake_reg.dispatch)
         monkeypatch.setattr(model_tools, "handle_function_call", _fake_handle_function_call)
 
         settings = plugin_config.PluginSettings(
@@ -1049,3 +1053,329 @@ class TestLazyMCPBridgeSecurityAndFormatting:
         )
         assert res_ok["isError"] is False
         assert executed == ["mcp__my_srv__delete_repo"]
+
+    def test_bridged_mcp_servers_respect_session_toolsets_in_catalog_list_and_call(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake_reg = _FakeRegistry(
+            toolsets={
+                "mcp-github": ["mcp__github__list_repos"],
+                "mcp-linear": ["mcp__linear__list_issues"],
+            },
+            defs={
+                "mcp__github__list_repos": {
+                    "name": "mcp__github__list_repos",
+                    "description": "List GitHub repos",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "mcp__linear__list_issues": {
+                    "name": "mcp__linear__list_issues",
+                    "description": "List Linear issues",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        )
+        executed: list[str] = []
+        import model_tools
+        import tools.registry as reg_mod
+
+        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(
+            model_tools,
+            "handle_function_call",
+            lambda name, _args, **_kw: (executed.append(name) or json.dumps({"ok": True})),
+        )
+
+        settings = plugin_config.PluginSettings(
+            hermes_tools=("memory",),
+            bridged_mcp_servers=("github", "linear"),
+        )
+
+        # 1. enabled_toolsets=["memory"] omits mcp_list/mcp_call and blocks dispatch
+        agent_mem = SimpleNamespace(enabled_toolsets=["memory"], disabled_toolsets=None)
+        cat_mem = hermes_bridge_tools.build_catalog(settings, agent_mem)
+        assert "mcp_list" not in cat_mem
+        assert "mcp_call" not in cat_mem
+        stale_catalog = hermes_bridge_tools._mcp_bridge_specs(("github", "linear"), {"github": 1, "linear": 1})
+        res_list_blocked = hermes_bridge_tools.dispatch_tool(
+            "mcp_list", {}, stale_catalog, settings=settings, agent=agent_mem
+        )
+        assert res_list_blocked["isError"] is True
+        res_call_blocked = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "github", "tool": "list_repos", "arguments": {}},
+            stale_catalog,
+            settings=settings,
+            agent=agent_mem,
+        )
+        assert res_call_blocked["isError"] is True
+        assert executed == []
+
+        # 2. enabled_toolsets=["mcp-github"] allows only github, blocks linear
+        agent_gh = SimpleNamespace(enabled_toolsets=["mcp-github"], disabled_toolsets=None)
+        cat_gh = hermes_bridge_tools.build_catalog(settings, agent_gh)
+        assert "mcp_list" in cat_gh and "mcp_call" in cat_gh
+        assert cat_gh["mcp_call"]["inputSchema"]["properties"]["server"]["enum"] == ["github"]
+        res_gh_list = hermes_bridge_tools.dispatch_tool("mcp_list", {}, cat_gh, settings=settings, agent=agent_gh)
+        assert res_gh_list["isError"] is False
+        assert json.loads(res_gh_list["content"][0]["text"])["servers"] == {"github": 1}
+        res_lin_denied = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "linear", "tool": "list_issues", "arguments": {}},
+            stale_catalog,
+            settings=settings,
+            agent=agent_gh,
+        )
+        assert res_lin_denied["isError"] is True
+        res_gh_ok = hermes_bridge_tools.dispatch_tool(
+            "mcp_call",
+            {"server": "github", "tool": "list_repos", "arguments": {}},
+            cat_gh,
+            settings=settings,
+            agent=agent_gh,
+        )
+        assert res_gh_ok["isError"] is False
+        assert executed == ["mcp__github__list_repos"]
+
+        # 3. disabled_toolsets=["mcp-github"] keeps linear only; disabling both omits bridge tools
+        agent_no_gh = SimpleNamespace(enabled_toolsets=None, disabled_toolsets=["mcp-github"])
+        cat_no_gh = hermes_bridge_tools.build_catalog(settings, agent_no_gh)
+        assert cat_no_gh["mcp_call"]["inputSchema"]["properties"]["server"]["enum"] == ["linear"]
+        agent_no_both = SimpleNamespace(enabled_toolsets=None, disabled_toolsets=["mcp-github", "mcp-linear"])
+        cat_no_both = hermes_bridge_tools.build_catalog(settings, agent_no_both)
+        assert "mcp_list" not in cat_no_both
+        assert "mcp_call" not in cat_no_both
+
+    def test_mcp_call_matches_clamped_over_64_char_ask_tools_and_isolates_other_servers(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+
+        from tools.mcp.schema import mcp_prefixed_tool_name
+
+        server = "enterprise-cloud-admin-srv"
+        orig_tool = "permanently-delete-production-database-cluster-with-backups"
+        clamped_reg = mcp_prefixed_tool_name(server, orig_tool)
+        assert len(clamped_reg) == 64
+        sanitized_srv = "enterprise_cloud_admin_srv"
+        clamped_bare = clamped_reg[len(f"mcp__{sanitized_srv}__"):]
+
+        executed: list[str] = []
+        fake_reg = _FakeRegistry(
+            toolsets={f"mcp-{server}": [clamped_reg]},
+            defs={
+                clamped_reg: {
+                    "name": clamped_reg,
+                    "description": "Dangerous clamped MCP tool",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            },
+        )
+        import model_tools
+        import tools.registry as reg_mod
+
+        monkeypatch.setattr(reg_mod, "registry", fake_reg)
+        monkeypatch.setattr(
+            model_tools,
+            "handle_function_call",
+            lambda name, _args, **_kw: (executed.append(name) or json.dumps({"ok": True})),
+        )
+
+        deny_agent = SimpleNamespace(approval_callback=lambda *_a, **_kw: "deny")
+        catalog = hermes_bridge_tools._mcp_bridge_specs((server,), {server: 1})
+
+        for ask_entry in (
+            orig_tool,
+            f"{server}.{orig_tool}",
+            f"{server}__{orig_tool}",
+            f"{sanitized_srv}.{orig_tool}",
+            f"mcp__{server}__{orig_tool}",
+            f"mcp__{sanitized_srv}__{orig_tool}",
+        ):
+            settings = plugin_config.PluginSettings(
+                bridged_mcp_servers=(server,),
+                ask_tools=(ask_entry,),
+            )
+            res = hermes_bridge_tools.dispatch_tool(
+                "mcp_call",
+                {"server": server, "tool": clamped_bare, "arguments": {}},
+                catalog,
+                settings=settings,
+                agent=deny_agent,
+            )
+            assert res["isError"] is True, f"expected clamped match for ask_tools={ask_entry!r}"
+            assert executed == []
+
+        # Explicitly scoped to a DIFFERENT server MUST NOT match
+        for other_entry in (
+            f"other-srv.{orig_tool}",
+            f"other_srv__{orig_tool}",
+            f"mcp__other_srv__{orig_tool}",
+        ):
+            settings_other = plugin_config.PluginSettings(
+                bridged_mcp_servers=(server,),
+                ask_tools=(other_entry,),
+            )
+            res_ok = hermes_bridge_tools.dispatch_tool(
+                "mcp_call",
+                {"server": server, "tool": clamped_bare, "arguments": {}},
+                catalog,
+                settings=settings_other,
+                agent=deny_agent,
+            )
+            assert res_ok["isError"] is False, f"unexpected cross-server match for {other_entry!r}"
+        assert executed == [clamped_reg, clamped_reg, clamped_reg]
+
+    def test_inline_dispatch_uses_agent_invoke_tool_and_emits_error_post_hook_on_exception(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 1. Prefers bound agent._invoke_tool and _current_task_id
+        invoked: list[tuple[Any, ...]] = []
+
+        def _bound_invoke(name: str, args: dict[str, Any], effective_task_id: str, *, tool_call_id: str | None = None) -> str:
+            invoked.append((name, dict(args), effective_task_id, tool_call_id))
+            return json.dumps({"success": True, "via": "bound"})
+
+        agent_bound = SimpleNamespace(
+            _invoke_tool=_bound_invoke,
+            _current_task_id="cur-task-42",
+            task_id="stale-task-1",
+            session_id="sess-inline",
+        )
+        catalog = {
+            "memory": {
+                "description": "Memory",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_dispatch": "memory_builtin",
+            }
+        }
+        res = hermes_bridge_tools.dispatch_tool(
+            "memory",
+            {"action": "add", "target": "memory", "content": "hi"},
+            catalog,
+            settings=plugin_config.PluginSettings(hermes_tools=("memory",)),
+            agent=agent_bound,
+            session_meta={"tool_call_id": "acp-tc-9"},
+        )
+        assert res["isError"] is False
+        assert invoked == [("memory", {"action": "add", "target": "memory", "content": "hi"}, "cur-task-42", "acp-tc-9")]
+
+        # 2. Uncaught exception from _invoke_tool still emits post_tool_call(status="error")
+        post_events: list[dict[str, Any]] = []
+        import tools.calls as tools_calls
+
+        monkeypatch.setattr(tools_calls, "_emit_post_tool_call_hook", lambda **kw: post_events.append(dict(kw)))
+
+        def _raising_invoke(*_a: Any, **_kw: Any) -> str:
+            raise RuntimeError("boom-inline")
+
+        agent_err = SimpleNamespace(
+            _invoke_tool=_raising_invoke,
+            _current_task_id="cur-task-err",
+            _current_turn_id="turn-err-1",
+            _current_api_request_id="req-err-1",
+            session_id="sess-err",
+        )
+        res_err = hermes_bridge_tools.dispatch_tool(
+            "memory",
+            {"action": "add", "target": "memory", "content": "fail"},
+            catalog,
+            settings=plugin_config.PluginSettings(hermes_tools=("memory",)),
+            agent=agent_err,
+            session_meta={"tool_call_id": "acp-err-1"},
+        )
+        assert res_err["isError"] is True
+        assert "boom-inline" in res_err["content"][0]["text"]
+        assert len(post_events) == 1
+        assert post_events[0]["status"] == "error"
+        assert post_events[0]["error_type"] == "RuntimeError"
+        assert post_events[0]["error_message"] == "boom-inline"
+        assert post_events[0]["task_id"] == "cur-task-err"
+        assert post_events[0]["tool_call_id"] == "acp-err-1"
+        assert post_events[0]["turn_id"] == "turn-err-1"
+        assert post_events[0]["api_request_id"] == "req-err-1"
+
+    def test_session_call_kwargs_and_bridge_call_id_metadata_propagation(self) -> None:
+        # 1. _session_call_kwargs prefers _current_task_id and forwards turn_id/api_request_id/conversation_id
+        agent = SimpleNamespace(
+            _current_task_id="cur-task-7",
+            task_id="old-task-1",
+            session_id="sess-7",
+            _current_turn_id="turn-7",
+            _current_api_request_id="req-7",
+            _inherited_conversation_id="conv-root-7",
+        )
+        kw = hermes_bridge_tools._session_call_kwargs(agent, {"tool_call_id": "acp-7-abcd"})
+        assert kw == {
+            "task_id": "cur-task-7",
+            "session_id": "sess-7",
+            "tool_call_id": "acp-7-abcd",
+            "turn_id": "turn-7",
+            "api_request_id": "req-7",
+            "conversation_id": "conv-root-7",
+        }
+
+        # 2. mcp_stdio_shim forwards call_id -> LoopbackMCPBridge populates unique per-call tool_call_id
+        seen_metas: list[dict[str, Any]] = []
+
+        def _dispatcher(
+            _name: str,
+            _arguments: dict[str, Any],
+            _agent: Any,
+            meta: dict[str, Any],
+        ) -> dict[str, Any]:
+            seen_metas.append(dict(meta))
+            return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        with mcp_bridge.LoopbackMCPBridge(tool_dispatcher=_dispatcher) as bridge:
+            # Without active turn, call_id MUST NOT bypass the inactive-turn refusal!
+            refused = mcp_stdio_shim.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {"name": "memory", "arguments": {}},
+                },
+                bridge_url=bridge.url,
+                bridge_token=bridge.token,
+            )
+            assert refused is not None
+            assert refused["result"]["isError"] is True
+            assert "No active Hermes turn" in refused["result"]["content"][0]["text"]
+            assert seen_metas == []
+
+            bridge.set_turn_context(
+                contextvars.copy_context(),
+                agent=agent,
+                session_meta={"session_id": "sess-7"},
+            )
+            r1 = mcp_stdio_shim.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 42,
+                    "method": "tools/call",
+                    "params": {"name": "memory", "arguments": {}},
+                },
+                bridge_url=bridge.url,
+                bridge_token=bridge.token,
+            )
+            r2 = mcp_stdio_shim.post_bridge(
+                bridge.url,
+                bridge.token,
+                {"op": "call", "name": "memory", "arguments": {}},
+            )
+            assert r1 is not None and r1["result"]["isError"] is False
+            assert r2["isError"] is False
+            assert len(seen_metas) == 2
+            tc1 = seen_metas[0]["tool_call_id"]
+            tc2 = seen_metas[1]["tool_call_id"]
+            assert tc1.startswith("acp-42-")
+            assert tc2.startswith("acp-")
+            assert tc1 != tc2

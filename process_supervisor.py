@@ -360,20 +360,8 @@ def _pid_alive_posix(pid: int, proc: Any = None) -> bool:
             return False
     try:
         waited_pid, _ = os.waitpid(pid, os.WNOHANG)
-        if waited_pid == pid:
-            return False
-    except ChildProcessError:
-        pass
-    except OSError:
-        pass
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
+        return waited_pid == 0
+    except (ChildProcessError, OSError):
         return False
 
 

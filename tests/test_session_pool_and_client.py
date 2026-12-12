@@ -1270,3 +1270,147 @@ class TestAuditHardeningRegressions:
             assert "web_search" not in names
         finally:
             pool.shutdown_all_sync()
+
+    def test_format_condensed_history_handles_merged_after_tail_and_historical_summaries(self) -> None:
+        from session_rules.turns import (
+            SUMMARY_PREFIX,
+            _HISTORICAL_SUMMARY_PREFIXES,
+            _MERGED_PRIOR_CONTEXT_HEADER,
+            _MERGED_SUMMARY_DELIMITER,
+        )
+
+        # 1. Merged-after-tail row inside max_turns window: pins summary AND retains carried tail text
+        merged_content = (
+            f"{_MERGED_PRIOR_CONTEXT_HEADER}\n\n"
+            "CARRIED_TAIL_MESSAGE_42\n\n"
+            f"{_MERGED_SUMMARY_DELIMITER}\n\n"
+            f"{SUMMARY_PREFIX}\n\n"
+            "MERGED_SUMMARY_BODY_99"
+        )
+        formatted_in_window = acp_client_mod.format_condensed_history(
+            [
+                {"role": "assistant", "content": merged_content},
+                {"role": "user", "content": "LATEST_FOLLOWUP_TURN"},
+            ],
+            max_turns=24,
+        )
+        assert _MERGED_PRIOR_CONTEXT_HEADER not in formatted_in_window
+        assert _MERGED_SUMMARY_DELIMITER not in formatted_in_window
+        assert "[CONTEXT COMPACTION — REFERENCE ONLY]" not in formatted_in_window
+        assert "Compacted summary of earlier turns:\nMERGED_SUMMARY_BODY_99" in formatted_in_window
+        assert "Assistant: CARRIED_TAIL_MESSAGE_42" in formatted_in_window
+        assert "User: LATEST_FOLLOWUP_TURN" in formatted_in_window
+        assert formatted_in_window.index("MERGED_SUMMARY_BODY_99") < formatted_in_window.index("CARRIED_TAIL_MESSAGE_42")
+
+        # 2. Merged-after-tail row OUTSIDE max_turns window: summary still pinned, old carried tail dropped
+        prior_old = [{"role": "assistant", "content": merged_content}] + [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"Recent turn {i}"}
+            for i in range(6)
+        ]
+        formatted_outside = acp_client_mod.format_condensed_history(prior_old, max_turns=4)
+        assert "MERGED_SUMMARY_BODY_99" in formatted_outside
+        assert "CARRIED_TAIL_MESSAGE_42" not in formatted_outside
+        assert "Recent turn 5" in formatted_outside
+
+        # 3. Historical summary prefix recognized and stripped
+        hist_prefix = _HISTORICAL_SUMMARY_PREFIXES[0]
+        hist_formatted = acp_client_mod.format_condensed_history([
+            {"role": "user", "content": f"{hist_prefix}\n\nHIST_BODY_77"},
+            {"role": "assistant", "content": "Noted."},
+        ])
+        assert "[CONTEXT COMPACTION — REFERENCE ONLY]" not in hist_formatted
+        assert "Compacted summary of earlier turns:\nHIST_BODY_77" in hist_formatted
+
+    def test_client_session_meta_prefers_current_task_id_over_task_id(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-cur-task-id")
+        seen_meta: list[dict[str, Any]] = []
+
+        import hermes_bridge_tools
+        orig_dispatch = hermes_bridge_tools.dispatch_tool
+
+        def _spy_dispatch(
+            name: str,
+            arguments: Any,
+            catalog: Any,
+            settings: Any = None,
+            agent: Any = None,
+            session_meta: Any = None,
+        ) -> dict[str, Any]:
+            seen_meta.append(dict(session_meta or {}))
+            return orig_dispatch(name, arguments, catalog, settings=settings, agent=agent, session_meta=session_meta)
+
+        monkeypatch.setattr(hermes_bridge_tools, "dispatch_tool", _spy_dispatch)
+
+        fake_agent = SimpleNamespace(
+            session_id="sess-cur-task",
+            _current_task_id="live-turn-task-88",
+            task_id="stale-attr-task-1",
+            _memory_store=None,
+            _memory_manager=None,
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": '@@call_bridge memory {"action": "add", "target": "memory", "content": "x"}',
+                    }
+                ],
+                stream=False,
+                _acp_session_id="sess-cur-task",
+            )
+            assert seen_meta
+            assert seen_meta[0]["task_id"] == "live-turn-task-88"
+            assert seen_meta[0]["tool_call_id"].startswith("acp-")
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_posix_pid_alive_strict_child_probe_and_close_unregisters_exited_pid(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import os
+        import process_supervisor
+
+        # 1. _pid_alive_posix must NEVER call os.kill(pid, 0) after ChildProcessError
+        kill_called = False
+
+        def _forbid_kill(_pid: int, _sig: int) -> None:
+            nonlocal kill_called
+            kill_called = True
+            raise AssertionError("os.kill must not be called in _pid_alive_posix")
+
+        def _raise_echild(_pid: int, _opts: int) -> tuple[int, int]:
+            raise ChildProcessError("No child processes")
+
+        monkeypatch.setattr(os, "kill", _forbid_kill)
+        monkeypatch.setattr(os, "waitpid", _raise_echild)
+        assert process_supervisor._pid_alive_posix(999999) is False
+        assert kill_called is False
+
+        # Running child (waitpid returns 0) -> True; reaped child (waitpid returns pid) -> False
+        monkeypatch.setattr(os, "waitpid", lambda _pid, _opts: (0, 0))
+        assert process_supervisor._pid_alive_posix(4242) is True
+        monkeypatch.setattr(os, "waitpid", lambda pid, _opts: (pid, 0))
+        assert process_supervisor._pid_alive_posix(4242) is False
+
+        # 2. ACPSession.close() unregisters an already-exited proc.pid from _LIVE_PIDS
+        fake_pid = 87654321
+        process_supervisor.register_live_pid(fake_pid)
+        try:
+            sess = acp_protocol.ACPSession("agy")
+            sess.proc = SimpleNamespace(pid=fake_pid, returncode=0, stdin=None)  # type: ignore[assignment]
+            asyncio.run(sess.close())
+            with process_supervisor._LIVE_LOCK:
+                assert fake_pid not in process_supervisor._LIVE_PIDS
+        finally:
+            process_supervisor.unregister_live_pid(fake_pid)

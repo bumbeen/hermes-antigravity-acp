@@ -192,6 +192,26 @@ class TestBinaryAndWorkspaceDiscovery:
         non_exec.chmod(0o644)
         assert plugin_config.resolve_agy_binary(command_override=str(non_exec)) is None
 
+    def test_bare_command_name_never_shadowed_by_cwd_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cwd_dir = tmp_path / "untrusted-repo"
+        cwd_agy = _make_executable(cwd_dir / "agy")
+        path_dir = tmp_path / "trusted-path"
+        path_agy = _make_executable(path_dir / "agy")
+
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setenv("PATH", str(path_dir))
+
+        # Bare "agy" in settings.binary or command_override MUST resolve via PATH, never ./agy in CWD
+        assert plugin_config.resolve_agy_binary(plugin_config.PluginSettings(binary="agy")) == str(path_agy)
+        assert plugin_config.resolve_agy_binary(command_override="agy") == str(path_agy)
+
+        # Explicit relative path "./agy" with path separator resolves to the CWD executable
+        assert plugin_config.resolve_agy_binary(plugin_config.PluginSettings(binary="./agy")) == str(cwd_agy)
+
     def test_resolve_extra_args(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ARGS", "--flag 'hello world' --verbose")
         assert plugin_config.resolve_extra_args() == ("--flag", "hello world", "--verbose")

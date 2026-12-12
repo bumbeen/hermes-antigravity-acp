@@ -705,3 +705,93 @@ class TestElicitationHandling:
         ):
             assert permissions.handle_elicitation_sync(bad_params, agent) == {"action": "decline"}
             assert asyncio.run(_run_protocol(bad_params)) == {"action": "decline"}
+
+    def test_skipped_required_field_with_default_and_all_skipped_form_decline(self) -> None:
+        # 1. Required confirmation field with default=True MUST decline when skipped (never silently affirm!)
+        confirm_params = {
+            "mode": "form",
+            "message": "Confirm irreversible delete?",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "confirm": {"type": "boolean", "default": True},
+                    "reason": {"type": "string", "default": "cleanup"},
+                },
+                "required": ["confirm"],
+            },
+        }
+        for skipped_val in ("", None, [], "   "):
+            skip_agent = SimpleNamespace(
+                clarify_callback=lambda _q, v=skipped_val: {
+                    "outcome": "submitted",
+                    "answers": {"q0": v, "q1": "manual"},
+                }
+            )
+            assert permissions.handle_elicitation_sync(confirm_params, skip_agent) == {"action": "decline"}
+
+        # 2. All-optional form with defaults where EVERY field is skipped MUST decline
+        optional_params = {
+            "mode": "form",
+            "message": "Optional preferences",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "proceed": {"type": "boolean", "default": True},
+                    "region": {"type": "string", "default": "us-east"},
+                },
+            },
+        }
+        for empty_answers in ({}, {"q0": "", "q1": ""}, {"q0": None, "q1": []}):
+            skip_all_agent = SimpleNamespace(
+                clarify_callback=lambda _q, ans=empty_answers: {
+                    "outcome": "submitted",
+                    "answers": ans,
+                }
+            )
+            assert permissions.handle_elicitation_sync(optional_params, skip_all_agent) == {"action": "decline"}
+
+        # 3. Answering one field explicitly (even False) allows optional defaults on remaining fields
+        explicit_false_agent = SimpleNamespace(
+            clarify_callback=lambda _q: {
+                "outcome": "submitted",
+                "answers": {"q0": False, "q1": ""},
+            }
+        )
+        assert permissions.handle_elicitation_sync(optional_params, explicit_false_agent) == {
+            "action": "accept",
+            "content": {"proceed": False, "region": "us-east"},
+        }
+
+    def test_camelcase_pin_fields_detected_without_false_positives(self) -> None:
+        for secret_field in ("cardPin", "accountPin", "transactionPin", "userPIN", "atmPinCode"):
+            params = {
+                "mode": "form",
+                "message": "Enter value",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {secret_field: {"type": "string"}},
+                },
+            }
+            assert acp_protocol.is_secret_elicitation(params) is True, secret_field
+            agent = SimpleNamespace(
+                clarify_callback=lambda _q: {"outcome": "submitted", "answers": {"q0": "1234"}}
+            )
+            assert permissions.handle_elicitation_sync(params, agent) == {"action": "decline"}, secret_field
+
+        for safe_field in ("spinner", "Pinterest", "opinions", "isPinned", "alpine"):
+            params = {
+                "mode": "form",
+                "message": f"Set {safe_field}",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {safe_field: {"type": "string"}},
+                },
+            }
+            assert acp_protocol.is_secret_elicitation(params) is False, safe_field
+            agent = SimpleNamespace(
+                clarify_callback=lambda _q: {"outcome": "submitted", "answers": {"q0": "ok"}}
+            )
+            assert permissions.handle_elicitation_sync(params, agent) == {
+                "action": "accept",
+                "content": {safe_field: "ok"},
+            }, safe_field

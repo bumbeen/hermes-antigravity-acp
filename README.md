@@ -35,7 +35,7 @@ Install directly from a local checkout or Git URL using the stock Hermes plugin 
 ```bash
 hermes plugins install --enable /path/to/hermes-antigravity-acp
 # or from a git repository:
-hermes plugins install --enable https://github.com/<owner>/hermes-antigravity-acp
+hermes plugins install --enable https://github.com/bumbeen/hermes-antigravity-acp
 ```
 
 Or drop/symlink the repository into `~/.hermes/plugins/model-providers/antigravity-acp`.

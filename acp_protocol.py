@@ -21,6 +21,7 @@ try:
         build_clean_agy_env,
         spawn_agy_process,
         terminate_process_tree,
+        unregister_live_pid,
     )
 except ImportError:
     from config import PLUGIN_VERSION, PluginSettings, resolve_extra_args
@@ -29,13 +30,14 @@ except ImportError:
         build_clean_agy_env,
         spawn_agy_process,
         terminate_process_tree,
+        unregister_live_pid,
     )
 
 PermissionHandler = Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[str | None] | str | None]
 ElicitationHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]]
 
 SECRET_FIELD_RE = re.compile(
-    r"password|passphrase|passcode|(?<![a-z])pin(?=[^a-z]|code|num|$)|secret|secret.?key|token|api.?key|private.?key|"
+    r"password|passphrase|passcode|(?:(?<![a-z])pin|(?-i:(?<=[a-z])(?:Pin|PIN)))(?=[^a-z]|code|num|$)|secret|secret.?key|token|api.?key|private.?key|"
     r"credit.?card|2fa|otp|totp|cvc|cvv|ssn|recovery.?code|backup.?code|seed.?phrase|mnemonic|"
     r"(?:verification|one.?time|security|auth(?:entication)?|mfa|sms|login)[ _-]?code",
     re.IGNORECASE,
@@ -1267,6 +1269,8 @@ class ACPSession:
                     await terminate_process_tree(proc, grace_seconds=4.0)
                 else:
                     await terminate_process_tree(proc, grace_seconds=0.1)
+            else:
+                unregister_live_pid(proc.pid)
 
         tasks = [
             t

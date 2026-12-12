@@ -568,6 +568,7 @@ def handle_elicitation_sync(
         return {"action": "decline"}
 
     collected: dict[str, Any] = {}
+    answered_any = False
     first_batch = True
 
     for start in range(0, len(prop_items), _MAX_CLARIFY_QUESTIONS):
@@ -602,16 +603,25 @@ def handle_elicitation_sync(
 
         for qid, (prop_name, prop_schema) in qid_map.items():
             raw_answer = answers.get(qid)
-            if raw_answer is None or raw_answer == "":
+            is_skipped = (
+                raw_answer is None
+                or raw_answer == ""
+                or raw_answer == []
+                or (isinstance(raw_answer, str) and not raw_answer.strip())
+            )
+            if is_skipped:
+                if prop_name in required_fields:
+                    return {"action": "decline"}
                 if "default" in prop_schema:
                     collected[prop_name] = prop_schema["default"]
-                elif prop_name in required_fields:
-                    return {"action": "decline"}
                 continue
 
             ok, coerced = _coerce_elicitation_value(raw_answer, prop_schema)
             if not ok:
                 return {"action": "decline"}
+            answered_any = True
             collected[prop_name] = coerced
 
+    if not answered_any:
+        return {"action": "decline"}
     return {"action": "accept", "content": collected}

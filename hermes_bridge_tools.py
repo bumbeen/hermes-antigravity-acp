@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 import copy
+import hashlib
 import importlib
 import json
 import logging
@@ -187,6 +188,135 @@ def _resolved_bridged_servers(settings: Any) -> tuple[str, ...]:
             seen.add(name)
             out.append(name)
     return tuple(out)
+
+
+def _sanitize_mcp_component(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", str(value or ""))
+
+
+def _mcp_prefixed_name(server_name: str, tool_name: str) -> str:
+    try:
+        from tools.mcp.schema import mcp_prefixed_tool_name
+
+        return mcp_prefixed_tool_name(server_name, tool_name)
+    except Exception:
+        full = (
+            f"{HERMES_MCP_PREFIX}{_sanitize_mcp_component(server_name)}"
+            f"__{_sanitize_mcp_component(tool_name)}"
+        )
+        if len(full) <= 64:
+            return full
+        suffix = "_" + hashlib.sha256(full.encode("utf-8")).hexdigest()[:8]
+        return full[: 64 - len(suffix)] + suffix
+
+
+def _allowed_bridged_servers(
+    settings: Any,
+    agent: Any,
+    *,
+    registry: Any = None,
+    allowed_tool_names: set[str] | None = None,
+) -> tuple[str, ...]:
+    servers = _resolved_bridged_servers(settings)
+    if not servers or agent is None:
+        return servers
+    enabled_ts = getattr(agent, "enabled_toolsets", None)
+    disabled_ts = getattr(agent, "disabled_toolsets", None)
+    if enabled_ts is None and not disabled_ts:
+        return servers
+
+    try:
+        from tools.toolsets import is_parked_mcp_tool_selected
+    except Exception:
+        is_parked_mcp_tool_selected = None
+
+    if callable(is_parked_mcp_tool_selected):
+        return tuple(
+            server
+            for server in servers
+            if is_parked_mcp_tool_selected(
+                f"{HERMES_MCP_PREFIX}{server}____probe__",
+                server,
+                enabled_ts,
+                disabled_ts,
+            )
+        )
+
+    if allowed_tool_names is None:
+        return servers
+
+    allowed: list[str] = []
+    for server in servers:
+        if registry is not None:
+            server_map = bridged_mcp_names(registry, (server,)).get(server, {})
+            if any(reg_name in allowed_tool_names for reg_name in server_map.values()):
+                allowed.append(server)
+                continue
+        prefixes = (
+            f"{HERMES_MCP_PREFIX}{server}__",
+            f"{HERMES_MCP_PREFIX}{_sanitize_mcp_component(server)}__",
+        )
+        if any(tool_name.startswith(prefixes) for tool_name in allowed_tool_names):
+            allowed.append(server)
+    return tuple(allowed)
+
+
+def _matches_mcp_ask_tools(
+    server: str,
+    bare_tool: str,
+    registry_name: str,
+    ask_tools: Iterable[str],
+) -> bool:
+    ask_set = {str(t).strip() for t in ask_tools if isinstance(t, str) and t.strip()}
+    if not ask_set:
+        return False
+
+    sanitized_server = _sanitize_mcp_component(server)
+    sanitized_bare = _sanitize_mcp_component(bare_tool)
+    exact_candidates = {
+        bare_tool,
+        registry_name,
+        f"{server}.{bare_tool}",
+        f"{server}__{bare_tool}",
+        f"{sanitized_server}.{bare_tool}",
+        f"{sanitized_server}__{bare_tool}",
+        f"{HERMES_MCP_PREFIX}{server}__{bare_tool}",
+        f"{HERMES_MCP_PREFIX}{sanitized_server}__{bare_tool}",
+    }
+    if exact_candidates & ask_set:
+        return True
+
+    own_prefixes = tuple(
+        dict.fromkeys((
+            f"{HERMES_MCP_PREFIX}{server}__",
+            f"{HERMES_MCP_PREFIX}{sanitized_server}__",
+            f"{server}.",
+            f"{server}__",
+            f"{sanitized_server}.",
+            f"{sanitized_server}__",
+        ))
+    )
+
+    for entry in ask_set:
+        candidate_tool: str | None = None
+        for prefix in own_prefixes:
+            if entry.startswith(prefix):
+                candidate_tool = entry[len(prefix):]
+                break
+        if candidate_tool is None:
+            if "." in entry or "__" in entry:
+                continue
+            candidate_tool = entry
+        if not candidate_tool:
+            continue
+        if (
+            candidate_tool == bare_tool
+            or _sanitize_mcp_component(candidate_tool) == sanitized_bare
+            or _mcp_prefixed_name(server, candidate_tool) == registry_name
+        ):
+            return True
+
+    return False
 
 
 def _function_to_spec(
@@ -414,7 +544,6 @@ def build_catalog(settings: Any = None, agent: Any = None) -> dict[str, dict[str
     """Build the full internal tool catalog for this Hermes session."""
     requested = _resolved_tool_names(settings)
     requested_set = set(requested)
-    bridged_servers = _resolved_bridged_servers(settings)
 
     catalog: dict[str, dict[str, Any]] = {}
     registry = None
@@ -426,21 +555,31 @@ def build_catalog(settings: Any = None, agent: Any = None) -> dict[str, dict[str
     except Exception as exc:
         logger.warning("antigravity-acp: could not load Hermes tool registry (%s)", type(exc).__name__)
 
-    if agent is not None and requested_set:
+    allowed_by_toolsets: set[str] | None = None
+    if agent is not None:
         enabled_ts = getattr(agent, "enabled_toolsets", None)
         disabled_ts = getattr(agent, "disabled_toolsets", None)
         if enabled_ts is not None or disabled_ts:
             select_fn = getattr(model_tools_mod, "_select_tool_names", None) if model_tools_mod is not None else None
             if callable(select_fn):
                 try:
-                    allowed_by_toolsets = select_fn(enabled_ts, disabled_ts, quiet_mode=True)
-                    if allowed_by_toolsets is not None:
-                        requested_set &= set(allowed_by_toolsets)
+                    selected = select_fn(enabled_ts, disabled_ts, quiet_mode=True)
+                    if selected is not None:
+                        allowed_by_toolsets = set(selected)
+                        if requested_set:
+                            requested_set &= allowed_by_toolsets
                 except Exception as exc:
                     logger.warning(
                         "antigravity-acp: model_tools._select_tool_names failed (%s)",
                         type(exc).__name__,
                     )
+
+    bridged_servers = _allowed_bridged_servers(
+        settings,
+        agent,
+        registry=registry,
+        allowed_tool_names=allowed_by_toolsets,
+    )
 
     if registry is not None and requested_set:
         try:
@@ -640,15 +779,47 @@ def _format_mcp_output(raw: Any, *, force_error: bool = False) -> dict[str, Any]
     return {"content": [{"type": "text", "text": serialized}], "isError": bool(force_error)}
 
 
+def _agent_task_id(agent: Any, session_meta: Mapping[str, Any] | None = None) -> str | None:
+    meta = session_meta or {}
+    raw = (
+        meta.get("task_id")
+        or getattr(agent, "_current_task_id", None)
+        or getattr(agent, "task_id", None)
+    )
+    return str(raw) if raw else None
+
+
 def _session_call_kwargs(
     agent: Any,
     session_meta: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     meta = session_meta or {}
-    task_id = meta.get("task_id") or getattr(agent, "task_id", None)
+    task_id = _agent_task_id(agent, meta)
     session_id = meta.get("session_id") or getattr(agent, "session_id", None)
     tool_call_id = meta.get("tool_call_id")
+    turn_id = (
+        meta.get("turn_id")
+        or getattr(agent, "_current_turn_id", None)
+        or getattr(agent, "turn_id", None)
+    )
+    api_request_id = (
+        meta.get("api_request_id")
+        or getattr(agent, "_current_api_request_id", None)
+        or getattr(agent, "api_request_id", None)
+    )
     conversation_id = meta.get("conversation_id")
+    if not conversation_id and agent is not None:
+        direct_conv = getattr(agent, "conversation_id", None)
+        if isinstance(direct_conv, str) and direct_conv:
+            conversation_id = direct_conv
+        else:
+            try:
+                from agent.prompt_cache_scope import conversation_id as _resolve_conversation_id
+
+                conversation_id = _resolve_conversation_id(agent)
+            except Exception:
+                conversation_id = getattr(agent, "_inherited_conversation_id", None)
+
     kwargs: dict[str, Any] = {}
     if task_id:
         kwargs["task_id"] = str(task_id)
@@ -656,6 +827,10 @@ def _session_call_kwargs(
         kwargs["session_id"] = str(session_id)
     if tool_call_id:
         kwargs["tool_call_id"] = str(tool_call_id)
+    if turn_id:
+        kwargs["turn_id"] = str(turn_id)
+    if api_request_id:
+        kwargs["api_request_id"] = str(api_request_id)
     if conversation_id:
         kwargs["conversation_id"] = str(conversation_id)
     return kwargs
@@ -700,78 +875,41 @@ def _dispatch_via_inline_executor(
     agent: Any,
     session_meta: Mapping[str, Any] | None,
 ) -> tuple[bool, Any]:
-    """Run an agent-bound inline tool via Hermes's ``resolve_invoke_tool_executor``
-    wrapped with ``pre_tool_call`` and ``post_tool_call`` hooks.
-
-    Hermes's built-in ``_memory`` inline executor already invokes
-    ``agent._memory_manager.notify_memory_tool_write(...)``, so memory writes
-    are mirrored exactly once without double-mirroring.
-    """
+    """Run an agent-bound inline tool via Hermes's ``agent._invoke_tool`` / ``invoke_tool``."""
     try:
-        from agent.inline_tool_executors import (
-            InlineToolContext,
-            resolve_invoke_tool_executor,
-            tool_hook_ids,
-        )
+        from agent.inline_tool_executors import resolve_invoke_tool_executor, tool_hook_ids
     except Exception:
         return False, None
 
-    inline_executor = resolve_invoke_tool_executor(agent, name)
-    if inline_executor is None:
+    if resolve_invoke_tool_executor(agent, name) is None:
         return False, None
 
     meta = session_meta or {}
-    effective_task_id = str(meta.get("task_id") or getattr(agent, "task_id", None) or "default")
+    effective_task_id = _agent_task_id(agent, meta) or "default"
     raw_tc_id = meta.get("tool_call_id")
     tool_call_id = str(raw_tc_id) if raw_tc_id else None
-    hook_ids = dict(tool_hook_ids(agent, effective_task_id, tool_call_id))
-    if not hook_ids.get("session_id") and meta.get("session_id"):
-        hook_ids["session_id"] = str(meta["session_id"])
-    if not hook_ids.get("conversation_id") and meta.get("conversation_id"):
-        hook_ids["conversation_id"] = str(meta["conversation_id"])
-
     call_args = dict(arguments)
-    block_message: str | None = None
-    try:
-        from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
-
-        block_message, modified_args = _dispatch_pre_tool_call_hooks(
-            name,
-            call_args,
-            task_id=hook_ids["task_id"],
-            session_id=hook_ids["session_id"],
-            tool_call_id=hook_ids["tool_call_id"],
-            turn_id=hook_ids["turn_id"],
-            api_request_id=hook_ids["api_request_id"],
-        )
-        if modified_args is not None:
-            call_args = dict(modified_args)
-    except Exception as exc:
-        logger.debug("antigravity-acp: pre_tool_call hook failed for %s: %s", name, exc)
-
-    if block_message is not None:
-        blocked = json.dumps({"error": block_message}, ensure_ascii=False)
-        _emit_post_tool_call_safe(
-            function_name=name,
-            function_args=call_args,
-            result=blocked,
-            hook_ids=hook_ids,
-            duration_ms=0,
-            status="blocked",
-            error_type="plugin_block",
-            error_message=block_message,
-        )
-        return True, blocked
-
     started = time.monotonic()
-    ctx = InlineToolContext(
-        effective_task_id=effective_task_id,
-        tool_call_id=tool_call_id,
-    )
+
+    invoke_bound = getattr(agent, "_invoke_tool", None)
     try:
-        result = inline_executor(agent, call_args, ctx)
+        if callable(invoke_bound):
+            result = invoke_bound(name, call_args, effective_task_id, tool_call_id=tool_call_id)
+        else:
+            from agent.agent_runtime_helpers import invoke_tool
+
+            result = invoke_tool(agent, name, call_args, effective_task_id, tool_call_id=tool_call_id)
     except Exception as exc:
         duration_ms = int((time.monotonic() - started) * 1000)
+        hook_ids = dict(tool_hook_ids(agent, effective_task_id, tool_call_id))
+        if not hook_ids.get("session_id") and meta.get("session_id"):
+            hook_ids["session_id"] = str(meta["session_id"])
+        if not hook_ids.get("turn_id") and meta.get("turn_id"):
+            hook_ids["turn_id"] = str(meta["turn_id"])
+        if not hook_ids.get("api_request_id") and meta.get("api_request_id"):
+            hook_ids["api_request_id"] = str(meta["api_request_id"])
+        if not hook_ids.get("conversation_id") and meta.get("conversation_id"):
+            hook_ids["conversation_id"] = str(meta["conversation_id"])
         _emit_post_tool_call_safe(
             function_name=name,
             function_args=call_args,
@@ -784,14 +922,6 @@ def _dispatch_via_inline_executor(
         )
         raise
 
-    duration_ms = int((time.monotonic() - started) * 1000)
-    _emit_post_tool_call_safe(
-        function_name=name,
-        function_args=call_args,
-        result=result,
-        hook_ids=hook_ids,
-        duration_ms=duration_ms,
-    )
     return True, result
 
 
@@ -809,11 +939,11 @@ def _dispatch_memory_agentless(arguments: dict[str, Any]) -> Any:
     )
 
 
-def _dispatch_mcp_list(arguments: dict[str, Any], settings: Any) -> dict[str, Any]:
+def _dispatch_mcp_list(arguments: dict[str, Any], settings: Any, agent: Any = None) -> dict[str, Any]:
     importlib.import_module("model_tools")
     from tools.registry import registry
 
-    configured = _resolved_bridged_servers(settings)
+    configured = _allowed_bridged_servers(settings, agent, registry=registry)
     if not configured:
         return {"error": "No bridged MCP servers are configured"}
 
@@ -889,7 +1019,7 @@ def _dispatch_mcp_call(
     from model_tools import handle_function_call
     from tools.registry import registry
 
-    configured = _resolved_bridged_servers(settings)
+    configured = _allowed_bridged_servers(settings, agent, registry=registry)
     server = str(arguments.get("server") or "").strip()
     if not server or server not in configured:
         return {"error": f"{server!r} is not a configured bridged MCP server"}
@@ -922,15 +1052,7 @@ def _dispatch_mcp_call(
         return {"error": "'arguments' must be a JSON object"}
 
     ask_tools = _resolved_ask_tools(settings)
-    ask_norm = {re.sub(r"[^A-Za-z0-9_]", "_", t) for t in ask_tools}
-    candidates = (
-        bare_tool,
-        registry_name,
-        f"{server}.{bare_tool}",
-        f"{server}__{bare_tool}",
-    )
-    candidates_norm = {re.sub(r"[^A-Za-z0-9_]", "_", c) for c in candidates}
-    if any(c in ask_tools for c in candidates) or bool(candidates_norm & ask_norm):
+    if _matches_mcp_ask_tools(server, bare_tool, registry_name, ask_tools):
         denied = _enforce_ask_tool_approval(
             server,
             bare_tool,
@@ -1041,7 +1163,7 @@ def dispatch_tool(
                 **_session_call_kwargs(agent, session_meta),
             )
         elif dispatch_kind == "mcp_list":
-            raw = _dispatch_mcp_list(args, settings)
+            raw = _dispatch_mcp_list(args, settings, agent=agent)
         elif dispatch_kind == "mcp_call":
             raw = _dispatch_mcp_call(args, settings, agent, session_meta)
             if isinstance(raw, Mapping) and isinstance(raw.get("content"), list) and "isError" in raw:

@@ -161,7 +161,12 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             elif not isinstance(arguments, dict):
                 self._send_json(400, {"error": "Tool arguments must be a JSON object"})
                 return
-            self._send_json(200, self.server.bridge._handle_call(name, arguments))
+            raw_call_id = body.get("call_id")
+            call_id = str(raw_call_id).strip() if raw_call_id is not None else None
+            self._send_json(
+                200,
+                self.server.bridge._handle_call(name, arguments, call_id=call_id or None),
+            )
             return
 
         self._send_json(400, {"error": f"Unknown op: {op!r}"})
@@ -330,13 +335,25 @@ class LoopbackMCPBridge:
             return {"tools": result}
         return {"tools": []}
 
-    def _handle_call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def _handle_call(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        call_id: str | None = None,
+    ) -> dict[str, Any]:
         dispatcher = self._tool_dispatcher
         if dispatcher is None:
             return _error_mcp_result("No Hermes tool dispatcher is configured")
         ctx_copy, agent, session_meta = self.get_turn_context()
         if ctx_copy is None and agent is None and not session_meta:
             return _error_mcp_result("No active Hermes turn; tool call refused")
+        if not session_meta.get("tool_call_id"):
+            cleaned_call_id = str(call_id).strip() if call_id is not None else ""
+            if cleaned_call_id:
+                session_meta["tool_call_id"] = f"acp-{cleaned_call_id}-{secrets.token_hex(4)}"
+            else:
+                session_meta["tool_call_id"] = f"acp-{secrets.token_hex(8)}"
         try:
             if ctx_copy is not None:
                 result = ctx_copy.run(dispatcher, name, arguments, agent, session_meta)

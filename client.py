@@ -267,27 +267,76 @@ _FALLBACK_SUMMARY_PREFIX = (
     "described here — avoid repeating it:"
 )
 _FALLBACK_LEGACY_SUMMARY_PREFIX = "[CONTEXT SUMMARY]:"
+_FALLBACK_MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
+_FALLBACK_MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
 _COMPACTION_SUMMARY_LABEL = "Compacted summary of earlier turns:\n"
 
 
+def _compaction_summary_markers() -> tuple[tuple[str, ...], str, str]:
+    prefixes_list: list[str] = []
+    prior_header = ""
+    merged_delimiter = ""
+
+    for mod_name in ("session_rules.turns", "agent.context_compressor"):
+        try:
+            mod = __import__(mod_name, fromlist=["SUMMARY_PREFIX"])
+        except Exception:
+            continue
+        raw_candidates: list[Any] = [
+            getattr(mod, "SUMMARY_PREFIX", None),
+            getattr(mod, "LEGACY_SUMMARY_PREFIX", None),
+        ]
+        historical = getattr(mod, "_HISTORICAL_SUMMARY_PREFIXES", None)
+        if isinstance(historical, (tuple, list)):
+            raw_candidates.extend(historical)
+        for item in raw_candidates:
+            if isinstance(item, str) and item and item not in prefixes_list:
+                prefixes_list.append(item)
+        if not prior_header:
+            candidate_header = getattr(mod, "_MERGED_PRIOR_CONTEXT_HEADER", None)
+            if isinstance(candidate_header, str) and candidate_header:
+                prior_header = candidate_header
+        if not merged_delimiter:
+            candidate_delim = getattr(mod, "_MERGED_SUMMARY_DELIMITER", None)
+            if isinstance(candidate_delim, str) and candidate_delim:
+                merged_delimiter = candidate_delim
+        if prefixes_list and prior_header and merged_delimiter:
+            break
+
+    if not prefixes_list:
+        prefixes_list = [_FALLBACK_SUMMARY_PREFIX, _FALLBACK_LEGACY_SUMMARY_PREFIX]
+    if not prior_header:
+        prior_header = _FALLBACK_MERGED_PRIOR_CONTEXT_HEADER
+    if not merged_delimiter:
+        merged_delimiter = _FALLBACK_MERGED_SUMMARY_DELIMITER
+    return tuple(prefixes_list), prior_header, merged_delimiter
+
+
 def _compaction_summary_prefixes() -> tuple[str, ...]:
-    try:
-        from agent.context_compressor import LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX
-        prefixes = tuple(
-            p for p in (SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX)
-            if isinstance(p, str) and p
-        )
-        if prefixes:
-            return prefixes
-    except Exception:
-        pass
-    return (_FALLBACK_SUMMARY_PREFIX, _FALLBACK_LEGACY_SUMMARY_PREFIX)
+    prefixes, _, _ = _compaction_summary_markers()
+    return prefixes
 
 
-def _extract_compaction_summary(text: str, prefixes: tuple[str, ...]) -> str | None:
+def _extract_compaction_summary(
+    text: str,
+    prefixes: tuple[str, ...],
+    *,
+    merged_delimiter: str = _FALLBACK_MERGED_SUMMARY_DELIMITER,
+    prior_header: str = _FALLBACK_MERGED_PRIOR_CONTEXT_HEADER,
+) -> tuple[str, str] | None:
     for prefix in prefixes:
         if text.startswith(prefix):
-            return text[len(prefix):].lstrip()
+            return text[len(prefix):].lstrip(), ""
+    if merged_delimiter and merged_delimiter in text:
+        before, after = text.split(merged_delimiter, 1)
+        after_stripped = after.lstrip()
+        for prefix in prefixes:
+            if after_stripped.startswith(prefix):
+                summary_body = after_stripped[len(prefix):].lstrip()
+                carried_prior = before.strip()
+                if prior_header and carried_prior.startswith(prior_header):
+                    carried_prior = carried_prior[len(prior_header):].lstrip()
+                return summary_body, carried_prior
     return None
 
 
@@ -302,10 +351,10 @@ def format_condensed_history(
     if not prior_messages:
         return ""
 
-    prefixes = _compaction_summary_prefixes()
+    prefixes, prior_header, merged_delimiter = _compaction_summary_markers()
     all_msgs = list(prior_messages)
     summary_entry: str | None = None
-    summary_index: int | None = None
+    extracted_by_index: dict[int, tuple[str, str]] = {}
 
     for idx, msg in enumerate(all_msgs):
         if not isinstance(msg, Mapping):
@@ -313,9 +362,15 @@ def format_condensed_history(
         text = _flatten_text_content(msg.get("content")).strip()
         if not text:
             continue
-        stripped_summary = _extract_compaction_summary(text, prefixes)
-        if stripped_summary is not None:
-            summary_index = idx
+        extracted = _extract_compaction_summary(
+            text,
+            prefixes,
+            merged_delimiter=merged_delimiter,
+            prior_header=prior_header,
+        )
+        if extracted is not None:
+            extracted_by_index[idx] = extracted
+            stripped_summary, _carried_prior = extracted
             summary_entry = (
                 f"{_COMPACTION_SUMMARY_LABEL}{stripped_summary}"
                 if stripped_summary
@@ -328,12 +383,15 @@ def format_condensed_history(
         if not isinstance(msg, Mapping):
             continue
         idx = window_start + offset
-        if summary_index is not None and idx == summary_index:
-            continue
         role = str(msg.get("role") or "user").strip().lower()
-        text = _flatten_text_content(msg.get("content")).strip()
-        if text and _extract_compaction_summary(text, prefixes) is not None:
-            continue
+        extracted = extracted_by_index.get(idx)
+        if extracted is not None:
+            _summary_body, carried_prior = extracted
+            if not carried_prior:
+                continue
+            text = carried_prior
+        else:
+            text = _flatten_text_content(msg.get("content")).strip()
         if not text:
             tool_calls = msg.get("tool_calls")
             if isinstance(tool_calls, list) and tool_calls:
@@ -1120,7 +1178,11 @@ class AntigravityACPClient:
                         approved_ask_calls = _bridge_tools.TurnApprovalTracker()
                         session_meta: dict[str, Any] = {
                             "session_id": session_id,
-                            "task_id": getattr(agent, "task_id", None) or session_id,
+                            "task_id": (
+                                getattr(agent, "_current_task_id", None)
+                                or getattr(agent, "task_id", None)
+                                or session_id
+                            ),
                             "_approved_ask_calls": approved_ask_calls,
                         }
                         pooled.bridge.set_turn_context(turn_ctx, agent, session_meta)

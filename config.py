@@ -314,7 +314,7 @@ def _resolve_candidate_binary(candidate: str) -> str | None:
         return None
     expanded = Path(cleaned).expanduser()
     has_sep = os.sep in cleaned or (os.altsep is not None and os.altsep in cleaned)
-    if has_sep or expanded.is_file():
+    if has_sep or bool(os.path.splitdrive(cleaned)[0]) or cleaned.startswith("~"):
         if expanded.is_file() and (os.name == "nt" or os.access(expanded, os.X_OK)):
             # Preserve symlink names (e.g. mise/asdf shims dispatch on argv[0]).
             return os.path.abspath(str(expanded))

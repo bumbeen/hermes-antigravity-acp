@@ -156,11 +156,19 @@ def handle_request(
             response["result"] = _error_call_result("Tool arguments must be a JSON object")
             return response
 
+        call_payload: dict[str, Any] = {
+            "op": "call",
+            "name": tool_name,
+            "arguments": arguments,
+        }
+        if req_id is not None:
+            call_payload["call_id"] = str(req_id)
+
         try:
             payload = post_bridge(
                 bridge_url,
                 bridge_token,
-                {"op": "call", "name": tool_name, "arguments": arguments},
+                call_payload,
                 wire_limit=wire_limit,
             )
             response["result"] = _normalize_call_result(payload)
