@@ -184,6 +184,75 @@ class TestUsageMappingAndIsolation:
         assert c_inclusive.output_tokens == 12
         assert c_inclusive.reasoning_tokens == 7
 
+    def test_multistep_turn_usage_prompt_tokens_clamped_to_context_fill(self) -> None:
+        # 1. Single-step agy 1.5.30 fixture remains exact (80% cache hit, 2468 uncached input)
+        u_single = acp_client_mod._build_usage_obj(
+            {
+                "used": 12159,
+                "size": 1_048_576,
+                "inputTokens": 2468,
+                "cachedReadTokens": 9665,
+                "outputTokens": 26,
+                "totalTokens": 12159,
+            },
+            emitted_text="ok",
+            emitted_reasoning="",
+        )
+        c_single = normalize_usage(u_single, provider="antigravity-acp")
+        assert c_single.prompt_tokens == 12133
+        assert c_single.cache_read_tokens == 9665
+        assert c_single.cache_write_tokens == 0
+        assert c_single.input_tokens == 2468
+        assert round((c_single.cache_read_tokens / c_single.prompt_tokens) * 100) == 80
+
+        # 2. 5-step multi-tool turn: summed turnUsage exceeds context fill (`used`),
+        #    so prompt_tokens clamps to `used - completion_tokens` (142,500) and cache
+        #    buckets clamp so cached_read + cached_write <= prompt_tokens.
+        u_multi = acp_client_mod._build_usage_obj(
+            {
+                "used": 145_000,
+                "size": 200_000,
+                "inputTokens": 10_000,
+                "cachedReadTokens": 700_000,
+                "outputTokens": 2_500,
+                "totalTokens": 712_500,
+            },
+            emitted_text="done",
+            emitted_reasoning="",
+        )
+        assert u_multi.prompt_tokens == 142_500
+        assert u_multi.completion_tokens == 2_500
+        assert u_multi.prompt_tokens_details.cached_tokens == 142_500
+        c_multi = normalize_usage(u_multi, provider="antigravity-acp")
+        assert c_multi.prompt_tokens == 142_500
+        assert c_multi.cache_read_tokens == 142_500
+        assert c_multi.cache_write_tokens == 0
+        assert c_multi.input_tokens == 0
+        assert c_multi.output_tokens == 2_500
+
+        # 3. Multi-step turn with both cached_read and cached_write: clamp cached_read
+        #    first to <= prompt_tokens, then cached_write to <= prompt_tokens - cached_read.
+        u_mixed_cache = acp_client_mod._build_usage_obj(
+            {
+                "used": 100_000,
+                "inputTokens": 5_000,
+                "cachedReadTokens": 80_000,
+                "cachedWriteTokens": 30_000,
+                "outputTokens": 1_000,
+                "totalTokens": 116_000,
+            },
+            emitted_text="done",
+            emitted_reasoning="",
+        )
+        assert u_mixed_cache.prompt_tokens == 99_000
+        assert u_mixed_cache.prompt_tokens_details.cached_tokens == 80_000
+        assert u_mixed_cache.prompt_tokens_details.cache_write_tokens == 19_000
+        c_mixed = normalize_usage(u_mixed_cache, provider="antigravity-acp")
+        assert c_mixed.prompt_tokens == 99_000
+        assert c_mixed.cache_read_tokens == 80_000
+        assert c_mixed.cache_write_tokens == 19_000
+        assert c_mixed.input_tokens == 0
+
 
 class TestCostContextWindowAndAccountUsage:
     def test_subscription_cost_and_implicit_max_output_tokens(
@@ -301,7 +370,8 @@ class TestCostContextWindowAndAccountUsage:
         assert resp_pinned.usage.context_window == 524_288
         assert pinned_comp.context_length == 128_000
 
-        # 3. Aux turns must not overwrite the main agent's compressor window
+        # 3. Aux turns must not overwrite the main agent's compressor window OR
+        #    the requested model's observed context window when aux_model differs.
         aux_comp = ContextCompressor(
             model="claude-opus-5-5",
             provider="antigravity-acp",
@@ -315,6 +385,15 @@ class TestCostContextWindowAndAccountUsage:
             _config_context_length=None,
         )
         monkeypatch.setattr(sys.modules[client_mod], "_get_active_agent", lambda: aux_agent)
+        config_mod = sys.modules[client_mod]._config
+        orig_load_settings = config_mod.load_settings
+        monkeypatch.setattr(
+            config_mod,
+            "load_settings",
+            lambda *a, **kw: plugin_config.PluginSettings(
+                **{**vars(orig_load_settings(*a, **kw)), "aux_model": "claude-opus-5-5"}
+            ),
+        )
         client.chat.completions.create(
             model="gemini-4-hydrogen",
             messages=[{"role": "user", "content": "@@usage_custom_window"}],
@@ -322,6 +401,11 @@ class TestCostContextWindowAndAccountUsage:
             _acp_is_aux=True,
         )
         assert aux_comp.context_length == 200_000
+        # Observed window (524,288) is recorded ONLY under the aux_model that served
+        # the turn, NEVER overwriting requested_model ("gemini-4-hydrogen", 1M).
+        assert profile.get_model_context_length("claude-opus-5-5") == 524_288
+        assert profile.get_model_context_length("gemini-4-hydrogen") == 1_048_576
+        assert config_mod.get_observed_context_length("gemini-4-hydrogen") is None
 
         # Direct helper sanity check on flat config module
         plugin_config.record_observed_context_length("gemini-custom-test", 2_097_152)

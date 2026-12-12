@@ -1022,6 +1022,15 @@ def _build_usage_obj(
     elif cached_total > 0:
         prompt_tokens = cached_total
 
+    # On multi-tool-call turns, agy's turnUsage sums input/cached tokens across
+    # internal model steps while `used` reflects the true context fill. Clamp
+    # prompt_tokens (and cache buckets) to the true context fill so Hermes does
+    # not trigger spurious compaction.
+    if raw_used is not None and raw_used > 0:
+        prompt_tokens = min(prompt_tokens, max(0, int(raw_used) - completion_tokens))
+        cached_read = min(cached_read, prompt_tokens)
+        cached_write = min(cached_write, max(0, prompt_tokens - cached_read))
+
     if raw_total is not None:
         total_tokens = raw_total
     else:
@@ -1819,8 +1828,9 @@ class AntigravityACPClient:
                 if isinstance(turn_result.usage, Mapping):
                     _acp_protocol.merge_usage_fields(latest_usage, turn_result.usage)
 
+                served_model = effective_model or requested_model
                 _sync_live_context_window(
-                    model_ids=(effective_model or "", requested_model),
+                    model_ids=(served_model,) if served_model else (),
                     size=latest_usage.get("size"),
                     agent=agent,
                     is_aux=is_aux,

@@ -137,6 +137,180 @@ def _load_hermes_config(hermes_home: Path | None = None) -> Mapping[str, Any]:
     return cfg if isinstance(cfg, Mapping) else {}
 
 
+def _nonempty_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+    return None
+
+
+def _parse_model_config(raw: Any) -> Mapping[str, Any]:
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        with suppress(Exception):
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping):
+                return parsed
+    return {}
+
+
+def _extract_branch_parent_from_row(row: Any, session_id: str) -> str | None:
+    """Return the branch parent session ID ONLY when *row* explicitly represents a branch.
+
+    Never returns ``parent_session_id`` for compression continuations, ``/new``
+    resets, or subagent delegations.
+    """
+    if row is None:
+        return None
+
+    if isinstance(row, Mapping):
+        raw_branched = row.get("branched_from") or row.get("_branched_from")
+        raw_model_config = row.get("model_config")
+        raw_lineage = row.get("lineage_kind")
+        raw_parent = row.get("parent_session_id")
+    else:
+        raw_branched = getattr(row, "branched_from", None) or getattr(row, "_branched_from", None)
+        raw_model_config = getattr(row, "model_config", None)
+        raw_lineage = getattr(row, "lineage_kind", None)
+        raw_parent = getattr(row, "parent_session_id", None)
+
+    lineage_val = getattr(raw_lineage, "value", raw_lineage)
+    lineage_str = str(lineage_val).strip().lower() if lineage_val is not None else ""
+    if lineage_str in ("reset", "delegate"):
+        return None
+
+    mc = _parse_model_config(raw_model_config)
+    branched_from = _nonempty_str(raw_branched) or _nonempty_str(mc.get("_branched_from"))
+    parent_sid = _nonempty_str(raw_parent)
+
+    candidate: str | None = None
+    if branched_from:
+        # Guard against a compression continuation of a previously branched
+        # session, which inherits `_branched_from` from the original branch
+        # root while its direct `parent_session_id` points to the compressed
+        # intermediate session.
+        if parent_sid and parent_sid != branched_from:
+            return None
+        candidate = branched_from
+    elif lineage_str == "branch" and parent_sid:
+        candidate = parent_sid
+
+    if not candidate or candidate == session_id:
+        return None
+    return candidate
+
+
+def _lookup_branch_parent_session_id(
+    agent: Any,
+    hermes_home: Path | str | None,
+    session_id: str,
+) -> str | None:
+    """Read-only lookup of a branched session's parent Hermes session ID.
+
+    Checks ``agent.persistence``, ``agent._session_db``, and finally a read-only
+    ``persistence_assembly.open_persistence_reader(hermes_home)`` handle. All
+    errors degrade gracefully to ``None``.
+    """
+    if not session_id:
+        return None
+
+    # 1. Active agent persistence handle (v1.0.0+)
+    persistence = getattr(agent, "persistence", None)
+    if persistence is not None:
+        sessions_repo = getattr(persistence, "sessions", None)
+        get_fn = getattr(sessions_repo, "get", None)
+        if callable(get_fn):
+            try:
+                row = get_fn(session_id)
+                if row is not None:
+                    return _extract_branch_parent_from_row(row, session_id)
+            except Exception as exc:
+                logger.debug(
+                    "antigravity-acp: branch lookup via agent.persistence failed for %s: %s",
+                    session_id,
+                    exc,
+                )
+
+    # 2. Legacy/wrapper agent._session_db handle
+    session_db = getattr(agent, "_session_db", None)
+    if session_db is not None:
+        get_session_fn = getattr(session_db, "get_session", None)
+        if callable(get_session_fn):
+            try:
+                row = get_session_fn(session_id)
+                if row is not None:
+                    return _extract_branch_parent_from_row(row, session_id)
+            except Exception as exc:
+                logger.debug(
+                    "antigravity-acp: branch lookup via agent._session_db failed for %s: %s",
+                    session_id,
+                    exc,
+                )
+
+    # 3. Read-only fallback via persistence_assembly.open_persistence_reader
+    try:
+        from persistence_assembly import open_persistence_reader
+    except Exception:
+        return None
+
+    resolved_home = _config.resolve_hermes_home(hermes_home)
+    try:
+        reader_cm = open_persistence_reader(resolved_home)
+        if hasattr(reader_cm, "__enter__") and hasattr(reader_cm, "__exit__"):
+            with reader_cm as reader:
+                row = reader.sessions.get(session_id)
+        else:
+            try:
+                row = reader_cm.sessions.get(session_id)
+            finally:
+                close_fn = getattr(reader_cm, "close", None)
+                if callable(close_fn):
+                    with suppress(Exception):
+                        close_fn()
+        if row is not None:
+            return _extract_branch_parent_from_row(row, session_id)
+    except Exception as exc:
+        logger.debug(
+            "antigravity-acp: branch lookup via open_persistence_reader failed for %s: %s",
+            session_id,
+            exc,
+        )
+    return None
+
+
+def _record_matches_session(
+    candidate: _session_store.SessionRecord,
+    *,
+    binary: str,
+    gemini_dir: str,
+    cwd: Path,
+    config_fp: str,
+    system_prompt_fp: str,
+    prior_messages: Sequence[Mapping[str, Any]],
+    prior_transcript_fp: str,
+) -> bool:
+    """Return True iff *candidate* matches all 6 session fields and the exact transcript."""
+    prior_count = len(prior_messages)
+    return (
+        bool(candidate.acp_session_id)
+        and candidate.binary == str(binary)
+        and candidate.gemini_dir == gemini_dir
+        and candidate.cwd == str(cwd)
+        and candidate.config_fp == config_fp
+        and candidate.system_prompt_fp == system_prompt_fp
+        and candidate.committed_history_count > 0
+        and candidate.committed_history_count == prior_count
+        and bool(candidate.committed_transcript_fp)
+        and candidate.committed_transcript_fp == prior_transcript_fp
+        and (
+            not candidate.committed_last_assistant_fp
+            or last_assistant_fingerprint(prior_messages)
+            == candidate.committed_last_assistant_fp
+        )
+    )
+
+
 class _AsyncLoopThread:
     """Lazy-started dedicated daemon thread hosting an asyncio event loop."""
 
@@ -551,33 +725,26 @@ class ACPSessionPool:
 
             store: _session_store.SessionStore | None = None
             resume_record: _session_store.SessionRecord | None = None
+            fork_record: _session_store.SessionRecord | None = None
+            branch_parent_id: str | None = None
             if settings.persist_sessions:
                 store = _session_store.SessionStore(resolved_home)
                 if had_needs_reset or not prior_messages:
                     await asyncio.to_thread(store.delete, home_key, session_id)
                 else:
+                    prior_transcript_fp = _session_store.transcript_fingerprint(prior_messages)
                     candidate = await asyncio.to_thread(store.load, home_key, session_id)
                     if candidate is not None:
-                        prior_count = len(prior_messages)
-                        prior_transcript_fp = _session_store.transcript_fingerprint(prior_messages)
-                        matches = (
-                            bool(candidate.acp_session_id)
-                            and candidate.binary == str(binary)
-                            and candidate.gemini_dir == settings.gemini_dir
-                            and candidate.cwd == str(cwd)
-                            and candidate.config_fp == config_fp
-                            and candidate.system_prompt_fp == system_fp
-                            and candidate.committed_history_count > 0
-                            and candidate.committed_history_count == prior_count
-                            and bool(candidate.committed_transcript_fp)
-                            and candidate.committed_transcript_fp == prior_transcript_fp
-                            and (
-                                not candidate.committed_last_assistant_fp
-                                or last_assistant_fingerprint(prior_messages)
-                                == candidate.committed_last_assistant_fp
-                            )
-                        )
-                        if matches:
+                        if _record_matches_session(
+                            candidate,
+                            binary=str(binary),
+                            gemini_dir=settings.gemini_dir,
+                            cwd=cwd,
+                            config_fp=config_fp,
+                            system_prompt_fp=system_fp,
+                            prior_messages=prior_messages,
+                            prior_transcript_fp=prior_transcript_fp,
+                        ):
                             resume_record = candidate
                         else:
                             logger.debug(
@@ -587,9 +754,69 @@ class ACPSessionPool:
                             )
                             await asyncio.to_thread(store.delete, home_key, session_id)
 
+                    if existing is None and resume_record is None:
+                        branch_parent_id = await asyncio.to_thread(
+                            _lookup_branch_parent_session_id,
+                            agent,
+                            resolved_home,
+                            session_id,
+                        )
+                        if branch_parent_id and branch_parent_id != session_id:
+                            parent_key = (home_key, branch_parent_id)
+                            live_parent_busy = False
+                            live_parent_snapshot: _session_store.SessionRecord | None = None
+                            with self._lock:
+                                live_parent = self._sessions.get(parent_key)
+                                if live_parent is not None:
+                                    if (
+                                        live_parent.in_use
+                                        or live_parent.needs_reset
+                                        or live_parent.turn_lock.locked()
+                                    ):
+                                        live_parent_busy = True
+                                    elif (
+                                        live_parent.acp_session_id
+                                        and live_parent.committed_history_count > 0
+                                    ):
+                                        now_ts = time.time()
+                                        live_parent_snapshot = _session_store.SessionRecord(
+                                            home_key=home_key,
+                                            session_id=branch_parent_id,
+                                            acp_session_id=live_parent.acp_session_id,
+                                            binary=live_parent.binary,
+                                            gemini_dir=live_parent.settings.gemini_dir,
+                                            cwd=str(live_parent.cwd),
+                                            config_fp=live_parent.config_fp,
+                                            system_prompt_fp=live_parent.system_prompt_fp,
+                                            committed_history_count=live_parent.committed_history_count,
+                                            committed_transcript_fp=live_parent.committed_transcript_fp,
+                                            committed_last_assistant_fp=live_parent.committed_last_assistant_fp,
+                                            created_at=now_ts,
+                                            last_used_at=now_ts,
+                                        )
+                            if not live_parent_busy:
+                                parent_candidate = await asyncio.to_thread(
+                                    store.load,
+                                    home_key,
+                                    branch_parent_id,
+                                )
+                                if parent_candidate is None:
+                                    parent_candidate = live_parent_snapshot
+                                if parent_candidate is not None and _record_matches_session(
+                                    parent_candidate,
+                                    binary=str(binary),
+                                    gemini_dir=settings.gemini_dir,
+                                    cwd=cwd,
+                                    config_fp=config_fp,
+                                    system_prompt_fp=system_fp,
+                                    prior_messages=prior_messages,
+                                    prior_transcript_fp=prior_transcript_fp,
+                                ):
+                                    fork_record = parent_candidate
+
             await self._reserve_creation_slot(settings.max_concurrent_sessions, key=key)
             displaced: PooledACPSession | None = None
-            resumed = False
+            hydrated = False
             try:
                 pooled: PooledACPSession | None = None
                 if resume_record is not None:
@@ -617,7 +844,7 @@ class ACPSessionPool:
                         pooled.committed_last_assistant_fp = resume_record.committed_last_assistant_fp
                         pooled.committed_transcript_fp = resume_record.committed_transcript_fp
                         pooled.system_prompt_fp = resume_record.system_prompt_fp
-                        resumed = True
+                        hydrated = True
                     except (ACPError, TimeoutError, OSError) as exc:
                         if isinstance(exc, ACPError) and exc.is_auth_required:
                             raise
@@ -629,6 +856,43 @@ class ACPSessionPool:
                         )
                         if store is not None:
                             await asyncio.to_thread(store.delete, home_key, session_id)
+                        pooled = None
+                elif fork_record is not None:
+                    try:
+                        pooled = await self._create_session(
+                            key=key,
+                            settings=settings,
+                            binary=binary,
+                            cwd=cwd,
+                            system_prompt=system_prompt,
+                            system_prompt_fp=system_fp,
+                            config_fp=config_fp,
+                            extra_mcp_entries=extra_mcp_entries,
+                            extra_server_names=extra_server_names,
+                            model=model,
+                            thinking=thinking,
+                            mode=mode,
+                            extra_args=extra_args,
+                            agent=agent,
+                            turn_ctx=turn_ctx,
+                            fork_session_id=fork_record.acp_session_id,
+                            additional_directories=additional_dirs,
+                        )
+                        pooled.committed_history_count = fork_record.committed_history_count
+                        pooled.committed_last_assistant_fp = fork_record.committed_last_assistant_fp
+                        pooled.committed_transcript_fp = fork_record.committed_transcript_fp
+                        pooled.system_prompt_fp = fork_record.system_prompt_fp
+                        hydrated = True
+                    except (ACPError, TimeoutError, OSError) as exc:
+                        if isinstance(exc, ACPError) and exc.is_auth_required:
+                            raise
+                        logger.debug(
+                            "antigravity-acp: session/fork failed for %s from parent %s (%s); "
+                            "falling back to fresh session/new",
+                            key,
+                            branch_parent_id,
+                            exc,
+                        )
                         pooled = None
 
                 if pooled is None:
@@ -667,7 +931,7 @@ class ACPSessionPool:
                 await displaced.close()
 
             self._ensure_reaper_running()
-            return pooled, (False if resumed else bool(prior_messages))
+            return pooled, (False if hydrated else bool(prior_messages))
 
     async def _create_session(
         self,
@@ -688,6 +952,7 @@ class ACPSessionPool:
         agent: Any,
         turn_ctx: contextvars.Context | None = None,
         resume_session_id: str | None = None,
+        fork_session_id: str | None = None,
         additional_directories: Sequence[str] | None = None,
     ) -> PooledACPSession:
         holder: dict[str, PooledACPSession | None] = {"pooled": None}
@@ -804,6 +1069,7 @@ class ACPSessionPool:
                 mcp_servers=mcp_servers,
                 system_prompt=system_prompt,
                 resume_session_id=resume_session_id,
+                fork_session_id=fork_session_id,
                 model=model,
                 thinking=thinking,
                 mode=mode or settings.default_mode,

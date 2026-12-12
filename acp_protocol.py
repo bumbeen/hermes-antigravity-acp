@@ -391,6 +391,7 @@ class ACPSession:
         self._answered_requests: set[Any] = set()
         self._waiting_for_user_count = 0
         self._last_activity = time.monotonic()
+        self._closing = False
         self._closed = False
         self._failed = False
 
@@ -433,14 +434,34 @@ class ACPSession:
         sp = ag.get("systemPrompt")
         return isinstance(sp, Mapping) and sp.get("append") is True
 
-    @property
-    def supports_additional_directories(self) -> bool:
+    def _session_capabilities(self) -> Mapping[str, Any]:
         sc = self.agent_capabilities.get("sessionCapabilities")
         if not isinstance(sc, Mapping):
             sc = self.agent_capabilities.get("session_capabilities")
-        if not isinstance(sc, Mapping) or "additionalDirectories" not in sc:
+        return sc if isinstance(sc, Mapping) else {}
+
+    @property
+    def supports_additional_directories(self) -> bool:
+        sc = self._session_capabilities()
+        if "additionalDirectories" not in sc:
             return False
         val = sc.get("additionalDirectories")
+        return val is not False and val is not None
+
+    @property
+    def supports_fork(self) -> bool:
+        sc = self._session_capabilities()
+        if "fork" not in sc:
+            return False
+        val = sc.get("fork")
+        return val is not False and val is not None
+
+    @property
+    def supports_close(self) -> bool:
+        sc = self._session_capabilities()
+        if "close" not in sc:
+            return False
+        val = sc.get("close")
         return val is not False and val is not None
 
     @property
@@ -536,6 +557,7 @@ class ACPSession:
         if self.proc is not None and self.proc.returncode is None:
             raise ACPError("ACPSession is already open")
 
+        self._closing = False
         self._closed = False
         self._failed = False
         launch_cwd = str(cwd) if cwd is not None else self.cwd
@@ -1002,19 +1024,22 @@ class ACPSession:
         mcp_servers: list[dict[str, Any]] | None = None,
         system_prompt: str = "",
         resume_session_id: str | None = None,
+        fork_session_id: str | None = None,
         model: str | None = None,
         thinking: str | None = None,
         mode: str | None = None,
         additional_directories: Sequence[str | Path] | None = None,
         timeout: float = 60.0,
     ) -> dict[str, Any]:
-        """Create a new ACP session or resume an existing one, then apply mode/model/thinking."""
+        """Create, resume, or fork an ACP session, then apply mode/model/thinking."""
+        if resume_session_id and fork_session_id:
+            raise ACPError("resume_session_id and fork_session_id are mutually exclusive")
+
         params: dict[str, Any] = {
             "cwd": str(cwd),
             "mcpServers": list(mcp_servers or []),
         }
-        sc = self.agent_capabilities.get("sessionCapabilities")
-        sc_map = sc if isinstance(sc, Mapping) else {}
+        sc_map = self._session_capabilities()
 
         if additional_directories and self.supports_additional_directories:
             cleaned_dirs = [str(d) for d in additional_directories if str(d).strip()]
@@ -1028,16 +1053,21 @@ class ACPSession:
                         "systemPrompt": {"append": system_prompt},
                     }
                 }
-            elif not resume_session_id:
+            elif not resume_session_id and not fork_session_id:
                 self._pending_first_prompt = system_prompt
 
         self._replaying = True
         try:
-            if resume_session_id:
+            if fork_session_id:
+                if not self.supports_fork:
+                    raise ACPError("This agy version does not support session/fork")
+                params["sessionId"] = fork_session_id
+                method = "session/fork"
+            elif resume_session_id:
                 params["sessionId"] = resume_session_id
                 if "resume" in sc_map:
                     method = "session/resume"
-                elif self.agent_capabilities.get("loadSession"):
+                elif self.agent_capabilities.get("loadSession") or self.agent_capabilities.get("load_session"):
                     method = "session/load"
                 else:
                     raise ACPError("This agy version cannot resume existing sessions")
@@ -1047,9 +1077,18 @@ class ACPSession:
         finally:
             self._replaying = False
 
-        sid = result.get("sessionId") or resume_session_id
-        if not isinstance(sid, str) or not sid:
-            raise ACPError(f"{method} returned no sessionId")
+        if fork_session_id:
+            sid = result.get("sessionId")
+            if not isinstance(sid, str) or not sid:
+                raise ACPError("session/fork returned no sessionId")
+            if sid == fork_session_id:
+                raise ACPError(
+                    "session/fork returned the parent sessionId instead of a distinct forked sessionId"
+                )
+        else:
+            sid = result.get("sessionId") or resume_session_id
+            if not isinstance(sid, str) or not sid:
+                raise ACPError(f"{method} returned no sessionId")
 
         self.session_id = sid
         self.session_state = dict(result)
@@ -1370,48 +1409,66 @@ class ACPSession:
                 })
 
     async def close(self) -> None:
-        """Close stdin, cancel background reader/stderr tasks, and terminate the process tree."""
-        self._closed = True
-        self._turn_cancelled = True
-        if self._turn is not None:
-            self._turn.cancelled = True
-            if self._turn.cancelled_at is None:
-                self._turn.cancelled_at = time.monotonic()
-        for _rid, (_kind, cancel_fut) in list(self._pending_interactions.items()):
-            if not cancel_fut.done():
-                cancel_fut.set_result(None)
-        self._pending_interactions.clear()
-        self._fail_waiters(ACPError("Antigravity ACP session closed"))
-
-        proc = self.proc
-        if proc is not None:
-            if proc.stdin is not None:
+        """Gracefully close the active ACP session (when supported), then terminate the process tree."""
+        should_graceful_close = (
+            not self._closing
+            and self.is_alive
+            and bool(self.session_id)
+            and self.supports_close
+            and self._turn is None
+            and not self._turn_cancelled
+        )
+        self._closing = True
+        try:
+            if should_graceful_close:
                 with suppress(Exception):
-                    proc.stdin.close()
-            if proc.returncode is None:
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=1.5)
-                except TimeoutError:
-                    await terminate_process_tree(proc, grace_seconds=4.0)
+                    await self.request(
+                        "session/close",
+                        {"sessionId": self.session_id},
+                        timeout=2.0,
+                    )
+        finally:
+            self._closed = True
+            self._turn_cancelled = True
+            if self._turn is not None:
+                self._turn.cancelled = True
+                if self._turn.cancelled_at is None:
+                    self._turn.cancelled_at = time.monotonic()
+            for _rid, (_kind, cancel_fut) in list(self._pending_interactions.items()):
+                if not cancel_fut.done():
+                    cancel_fut.set_result(None)
+            self._pending_interactions.clear()
+            self._fail_waiters(ACPError("Antigravity ACP session closed"))
+
+            proc = self.proc
+            if proc is not None:
+                if proc.stdin is not None:
+                    with suppress(Exception):
+                        proc.stdin.close()
+                if proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    except TimeoutError:
+                        await terminate_process_tree(proc, grace_seconds=4.0)
+                    else:
+                        await terminate_process_tree(proc, grace_seconds=0.1)
                 else:
-                    await terminate_process_tree(proc, grace_seconds=0.1)
-            else:
-                unregister_live_pid(proc.pid)
+                    unregister_live_pid(proc.pid)
 
-        tasks = [
-            t
-            for t in (self._reader_task, self._stderr_task, *list(self._request_tasks))
-            if t is not None and not t.done()
-        ]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            tasks = [
+                t
+                for t in (self._reader_task, self._stderr_task, *list(self._request_tasks))
+                if t is not None and not t.done()
+            ]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
-        self._reader_task = None
-        self._stderr_task = None
-        self._request_tasks.clear()
-        self.proc = None
+            self._reader_task = None
+            self._stderr_task = None
+            self._request_tasks.clear()
+            self.proc = None
 
 
 def _extract_probe_models(session: ACPSession) -> list[dict[str, Any]]:

@@ -1016,3 +1016,151 @@ class TestLiveAgyRealInferenceE2E:
         while time.monotonic() < deadline and any(_pid_is_alive(pid) for pid in pids_t2):
             time.sleep(0.1)
         assert [pid for pid in pids_t2 if _pid_is_alive(pid)] == []
+
+    def test_live_agy_cross_process_session_fork_recalls_token_and_keeps_parent_resumable(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if not shutil.which("agy"):
+            pytest.skip("`agy` CLI is not installed on PATH")
+
+        monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_USE_ENV_HOME", raising=False)
+
+        import acp_protocol
+        import client as acp_client_mod
+        import session_pool
+        import session_store
+
+        hermes_home = isolated_hermes_env["hermes_home"]
+        home_key = session_pool.resolve_home_key(hermes_home)
+        work_dir = isolated_hermes_env["tmp_path"] / "live-fork-workspace"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        # Record real Hermes parent -> branch child lineage in isolated state.db
+        from persistence.conversation.sessions import NewSession, SessionLineageKind
+        from persistence_assembly import open_persistence, profile_scope
+
+        with open_persistence(profile_scope(home=hermes_home)) as pstore:
+            pstore.sessions.create(
+                NewSession(session_id="live-e2e-branch-parent", source="cli", model="gemini-4-hydrogen")
+            )
+            pstore.sessions.create(
+                NewSession(
+                    session_id="live-e2e-branch-child",
+                    source="cli",
+                    model="gemini-4-hydrogen",
+                    parent_session_id="live-e2e-branch-parent",
+                    lineage_kind=SessionLineageKind.BRANCH,
+                )
+            )
+
+        start_calls: list[tuple[str | None, str | None]] = []
+        orig_start = acp_protocol.ACPSession.start_session
+
+        async def _spy_start(self_sess: Any, *args: Any, **kwargs: Any) -> Any:
+            start_calls.append((kwargs.get("resume_session_id"), kwargs.get("fork_session_id")))
+            return await orig_start(self_sess, *args, **kwargs)
+
+        monkeypatch.setattr(acp_protocol.ACPSession, "start_session", _spy_start)
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: None)
+
+        store = session_store.SessionStore(hermes_home)
+        all_pids: list[int] = []
+
+        # 1. Parent Turn 1: remember MAPLE-51, then shut down pool completely (exercises graceful session/close)
+        try:
+            client1 = acp_client_mod.AntigravityACPClient()
+            stream1 = client1.chat.completions.create(
+                model="gemini-4-hydrogen",
+                messages=[{"role": "user", "content": "Remember the code word MAPLE-51 and reply OK."}],
+                stream=True,
+                _acp_session_id="live-e2e-branch-parent",
+                _acp_cwd=str(work_dir),
+                _acp_reasoning_config={"effort": "low"},
+            )
+            chunks1 = list(stream1)
+            text1 = "".join((ch.choices[0].delta.content or "") for ch in chunks1 if ch.choices).strip()
+            assert text1, "Parent Turn 1 returned empty text"
+
+            pool1 = session_pool.get_session_pool()
+            pooled1 = list(pool1._sessions.values())
+            assert len(pooled1) == 1
+            parent_acp_sid = pooled1[0].acp_session_id
+            assert parent_acp_sid
+            all_pids.extend(_collect_pool_agy_pids(pool1))
+        finally:
+            session_pool.shutdown_all_sync()
+
+        parent_record_after_t1 = store.load(home_key, "live-e2e-branch-parent")
+        assert parent_record_after_t1 is not None
+        assert parent_record_after_t1.acp_session_id == parent_acp_sid
+
+        # 2. Child branch Turn 2 (cross-process): MUST call session/fork, get distinct acp_session_id, recall MAPLE-51
+        try:
+            client2 = acp_client_mod.AntigravityACPClient()
+            stream2 = client2.chat.completions.create(
+                model="gemini-4-hydrogen",
+                messages=[
+                    {"role": "user", "content": "Remember the code word MAPLE-51 and reply OK."},
+                    {"role": "assistant", "content": text1},
+                    {"role": "user", "content": "What was the code word? Reply with just the code word."},
+                ],
+                stream=True,
+                _acp_session_id="live-e2e-branch-child",
+                _acp_cwd=str(work_dir),
+                _acp_reasoning_config={"effort": "low"},
+            )
+            chunks2 = list(stream2)
+            text2 = "".join((ch.choices[0].delta.content or "") for ch in chunks2 if ch.choices).strip()
+            assert "MAPLE-51" in text2.upper(), f"expected MAPLE-51 recall on forked branch, got {text2!r}"
+
+            pool2 = session_pool.get_session_pool()
+            pooled2 = list(pool2._sessions.values())
+            assert len(pooled2) == 1
+            child_acp_sid = pooled2[0].acp_session_id
+            assert child_acp_sid and child_acp_sid != parent_acp_sid
+            all_pids.extend(_collect_pool_agy_pids(pool2))
+        finally:
+            session_pool.shutdown_all_sync()
+
+        assert store.load(home_key, "live-e2e-branch-parent") == parent_record_after_t1
+
+        # 3. Parent Turn 3 (cross-process): parent MUST still resume cleanly and recall MAPLE-51
+        try:
+            client3 = acp_client_mod.AntigravityACPClient()
+            stream3 = client3.chat.completions.create(
+                model="gemini-4-hydrogen",
+                messages=[
+                    {"role": "user", "content": "Remember the code word MAPLE-51 and reply OK."},
+                    {"role": "assistant", "content": text1},
+                    {"role": "user", "content": "Confirm the code word again. Reply with just the code word."},
+                ],
+                stream=True,
+                _acp_session_id="live-e2e-branch-parent",
+                _acp_cwd=str(work_dir),
+                _acp_reasoning_config={"effort": "low"},
+            )
+            chunks3 = list(stream3)
+            text3 = "".join((ch.choices[0].delta.content or "") for ch in chunks3 if ch.choices).strip()
+            assert "MAPLE-51" in text3.upper(), f"expected MAPLE-51 recall on resumed parent, got {text3!r}"
+
+            pool3 = session_pool.get_session_pool()
+            pooled3 = list(pool3._sessions.values())
+            assert len(pooled3) == 1
+            assert pooled3[0].acp_session_id == parent_acp_sid
+            all_pids.extend(_collect_pool_agy_pids(pool3))
+        finally:
+            session_pool.shutdown_all_sync()
+
+        assert start_calls == [
+            (None, None),
+            (None, parent_acp_sid),
+            (parent_acp_sid, None),
+        ]
+
+        deadline = time.monotonic() + 5.0
+        unique_pids = list(dict.fromkeys(all_pids))
+        while time.monotonic() < deadline and any(_pid_is_alive(pid) for pid in unique_pids):
+            time.sleep(0.1)
+        assert [pid for pid in unique_pids if _pid_is_alive(pid)] == []

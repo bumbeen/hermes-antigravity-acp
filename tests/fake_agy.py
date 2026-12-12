@@ -3,8 +3,9 @@
 
 Implements JSON-RPC 2.0 over newline-delimited stdio matching the official
 `agy acp` lifecycle (`initialize`, `session/new`, `session/resume`,
-`session/set_config_option`, `session/prompt`, `session/cancel`, plus
-server-initiated `session/request_permission` and `elicitation/create`).
+`session/fork`, `session/close`, `session/set_config_option`,
+`session/prompt`, `session/cancel`, plus server-initiated
+`session/request_permission` and `elicitation/create`).
 
 Prompt directives (inside user text blocks):
   - default: emits `agent_thought_chunk`, `agent_message_chunk`, `usage_update`
@@ -87,6 +88,10 @@ class FakeAgyServer:
         self.log_path: str | None = os.environ.get("FAKE_AGY_LOG") or None
         self.auth_fail_session_new = False
         self.fail_resume = False
+        self.fail_fork = False
+        self.same_sid_fork = False
+        self.no_fork = False
+        self.no_close = False
         self.no_system_append = False
         self.no_images = False
         self.no_audio = False
@@ -107,6 +112,14 @@ class FakeAgyServer:
                 self.auth_fail_session_new = True
             elif arg == "--fail-resume":
                 self.fail_resume = True
+            elif arg == "--fail-fork":
+                self.fail_fork = True
+            elif arg == "--same-sid-fork":
+                self.same_sid_fork = True
+            elif arg == "--no-fork":
+                self.no_fork = True
+            elif arg == "--no-close":
+                self.no_close = True
             elif arg == "--no-system-append":
                 self.no_system_append = True
             elif arg == "--no-images":
@@ -155,6 +168,38 @@ class FakeAgyServer:
         os.replace(tmp_path, path)
         return str(path)
 
+    def _state_file_path(self) -> Path | None:
+        path_str = self.log_path or os.environ.get("FAKE_AGY_LOG")
+        if not path_str:
+            return None
+        path = Path(path_str)
+        return path.with_suffix(f"{path.suffix}.sessions.json")
+
+    def _load_shared_sessions(self) -> dict[str, dict[str, Any]]:
+        state_path = self._state_file_path()
+        if state_path is None or not state_path.is_file():
+            return {}
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_shared_session(self, sid: str, sess: dict[str, Any]) -> None:
+        state_path = self._state_file_path()
+        if state_path is None:
+            return
+        data = self._load_shared_sessions()
+        data[sid] = {
+            "turn_count": int(sess.get("turn_count", 0)),
+            "history": list(sess.get("history") or []),
+            "forked_from": sess.get("forked_from"),
+        }
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = state_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, state_path)
+
     async def send(self, payload: dict[str, Any]) -> None:
         encoded = (json.dumps({"jsonrpc": "2.0", **payload}, ensure_ascii=False) + "\n").encode("utf-8")
         async with self._write_lock:
@@ -192,6 +237,8 @@ class FakeAgyServer:
             "current_thinking": "medium",
             "current_mode": "default",
             "turn_count": 0,
+            "history": [],
+            "forked_from": None,
             "cancel_event": asyncio.Event(),
         }
 
@@ -657,7 +704,33 @@ class FakeAgyServer:
             await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
             return
 
+        if "@@recall_memory" in full_prompt:
+            inherited = " | ".join(sess.get("history") or [])
+            sess["history"].append(full_prompt)
+            self._save_shared_session(sid, sess)
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        f"RECALL[sid={sid},forked_from={sess.get('forked_from') or ''},"
+                        f"turn={turn_num}]: {inherited}"
+                    ),
+                },
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "usage_update",
+                "inputTokens": 40,
+                "outputTokens": 10,
+                "totalTokens": 50,
+                "size": 1000000,
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
         # Default echo turn
+        sess["history"].append(full_prompt)
+        self._save_shared_session(sid, sess)
         await self.send_update(sid, {
             "sessionUpdate": "agent_thought_chunk",
             "content": {"type": "text", "text": f"Thinking on turn {turn_num}."},
@@ -704,6 +777,10 @@ class FakeAgyServer:
 
         if method == "initialize":
             session_caps: dict[str, Any] = {"resume": {}}
+            if not self.no_fork:
+                session_caps["fork"] = {}
+            if not self.no_close:
+                session_caps["close"] = {}
             if not self.no_additional_directories:
                 session_caps["additionalDirectories"] = {}
             await self.send({
@@ -758,8 +835,43 @@ class FakeAgyServer:
             sess = self._sessions.get(sid)
             if sess is None:
                 sess = self._make_session_state(sid, params)
+                saved = self._load_shared_sessions().get(sid)
+                if isinstance(saved, dict):
+                    sess["turn_count"] = int(saved.get("turn_count", 0))
+                    sess["history"] = list(saved.get("history") or [])
+                    sess["forked_from"] = saved.get("forked_from")
                 self._sessions[sid] = sess
             await self.send({"id": rid, "result": self._session_response_payload(sess)})
+            return
+
+        if method == "session/fork":
+            parent_sid = str(params.get("sessionId") or "")
+            if self.fail_fork:
+                await self.send({
+                    "id": rid,
+                    "error": {"code": -32602, "message": f"Cannot fork session: {parent_sid}"},
+                })
+                return
+            self._session_counter += 1
+            new_sid = (
+                parent_sid
+                if self.same_sid_fork
+                else f"fake-fork-{os.getpid()}-{self._session_counter}"
+            )
+            parent_mem = self._sessions.get(parent_sid) or self._load_shared_sessions().get(parent_sid) or {}
+            sess = self._make_session_state(new_sid, params)
+            sess["turn_count"] = int(parent_mem.get("turn_count", 0))
+            sess["history"] = list(parent_mem.get("history") or [])
+            sess["forked_from"] = parent_sid
+            self._sessions[new_sid] = sess
+            self._save_shared_session(new_sid, sess)
+            await self.send({"id": rid, "result": self._session_response_payload(sess)})
+            return
+
+        if method == "session/close":
+            sid = str(params.get("sessionId") or "")
+            self._sessions.pop(sid, None)
+            await self.send({"id": rid, "result": {}})
             return
 
         if method == "session/set_config_option":
