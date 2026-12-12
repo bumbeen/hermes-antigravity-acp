@@ -100,12 +100,18 @@ def _shutdown_all_loaded_pools() -> None:
     with suppress(Exception):
         import session_pool
         session_pool.shutdown_all_sync()
+    with suppress(Exception):
+        import config as plugin_config
+        plugin_config.clear_observed_context_lengths()
     for mod_name, mod in list(sys.modules.items()):
         if mod is None:
             continue
         if mod_name.endswith(".session_pool") and hasattr(mod, "shutdown_all_sync"):
             with suppress(Exception):
                 mod.shutdown_all_sync()
+        if mod_name.endswith(".config") and hasattr(mod, "clear_observed_context_lengths"):
+            with suppress(Exception):
+                mod.clear_observed_context_lengths()
 
 
 @pytest.fixture(autouse=True)

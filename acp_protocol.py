@@ -50,6 +50,79 @@ _STATE_UPDATES: frozenset[str] = frozenset({
     "current_mode_update",
 })
 
+_USAGE_FIELD_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("used",),
+    ("size",),
+    ("inputTokens", "input_tokens", "prompt_tokens"),
+    ("outputTokens", "output_tokens", "completion_tokens"),
+    (
+        "cachedReadTokens",
+        "cached_read_tokens",
+        "cacheReadInputTokens",
+        "cache_read_input_tokens",
+        "cachedTokens",
+        "cached_tokens",
+    ),
+    (
+        "cachedWriteTokens",
+        "cached_write_tokens",
+        "cacheWriteTokens",
+        "cache_write_tokens",
+        "cacheCreationInputTokens",
+        "cache_creation_input_tokens",
+    ),
+    ("thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"),
+    ("totalTokens", "total_tokens"),
+    ("cost",),
+)
+
+_USAGE_KEY_TO_GROUP: dict[str, tuple[str, ...]] = {
+    key: group for group in _USAGE_FIELD_GROUPS for key in group
+}
+
+
+def extract_usage_fields(source: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Extract recognized non-None usage fields from *source* (at most one key per bucket)."""
+    if not isinstance(source, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for group in _USAGE_FIELD_GROUPS:
+        chosen_key: str | None = None
+        chosen_val: Any = None
+        for key in group:
+            if key not in source or source[key] is None:
+                continue
+            val = source[key]
+            if chosen_key is None or (
+                isinstance(chosen_val, (int, float))
+                and not isinstance(chosen_val, bool)
+                and chosen_val == 0
+                and isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and val > 0
+            ):
+                chosen_key, chosen_val = key, val
+        if chosen_key is not None:
+            out[chosen_key] = chosen_val
+    return out
+
+
+def merge_usage_fields(target: dict[str, Any], source: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Merge non-None recognized usage fields from *source* into *target*.
+
+    Clears stale sibling aliases for the same bucket so later authoritative
+    ``PromptResponse`` snapshots cleanly override earlier ``usage_update`` values.
+    """
+    extracted = extract_usage_fields(source)
+    for key, val in extracted.items():
+        group = _USAGE_KEY_TO_GROUP.get(key)
+        if group:
+            for sibling in group:
+                if sibling != key:
+                    target.pop(sibling, None)
+        target[key] = val
+    return target
+
 _TERMINAL_TOOL_STATUSES: frozenset[str] = frozenset({
     "completed",
     "complete",
@@ -251,6 +324,7 @@ class _TurnState:
         self.started_tools: set[str] = set()
         self.completed_tools: set[str] = set()
         self.auto_approved: list[str] = []
+        self.usage: dict[str, Any] = {}
         self.cancelled: bool = False
         self.cancelled_at: float | None = None
 
@@ -305,6 +379,8 @@ class ACPSession:
         self.available_models: list[dict[str, Any]] = []
         self.available_commands: set[str] | None = None
         self.tier: Any = None
+        self.context_window_size: int | None = None
+        self.context_used: int | None = None
         self.usage: dict[str, Any] | None = None
 
         self._replaying = False
@@ -567,6 +643,21 @@ class ACPSession:
             if not fut.done():
                 fut.set_exception(exc)
 
+    def _record_session_context_usage(self, usage_fields: Mapping[str, Any]) -> None:
+        raw_size = usage_fields.get("size")
+        if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and int(raw_size) > 0:
+            self.context_window_size = int(raw_size)
+        raw_used = usage_fields.get("used")
+        if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool) and int(raw_used) >= 0:
+            self.context_used = int(raw_used)
+        session_ctx: dict[str, Any] = {}
+        if self.context_used is not None:
+            session_ctx["used"] = self.context_used
+        if self.context_window_size is not None:
+            session_ctx["size"] = self.context_window_size
+        if session_ctx:
+            self.usage = session_ctx
+
     def _handle_session_update(self, params: Mapping[str, Any]) -> None:
         if not isinstance(params, Mapping):
             return
@@ -608,22 +699,11 @@ class ACPSession:
             return
 
         if kind == "usage_update":
-            usage_payload: dict[str, Any] = {}
-            for key in (
-                "used",
-                "size",
-                "inputTokens",
-                "outputTokens",
-                "cachedTokens",
-                "thoughtTokens",
-                "totalTokens",
-                "cost",
-            ):
-                if key in update and update[key] is not None:
-                    usage_payload[key] = update[key]
+            usage_payload = extract_usage_fields(update)
             if usage_payload:
-                self.usage = usage_payload
+                self._record_session_context_usage(usage_payload)
                 if self._turn is not None and not self._replaying:
+                    merge_usage_fields(self._turn.usage, usage_payload)
                     _safe_invoke(self._turn.callbacks.on_usage, dict(usage_payload))
             return
 
@@ -1222,10 +1302,22 @@ class ACPSession:
 
             result = fut.result()
             stop_reason = str(result.get("stopReason") or result.get("stop_reason") or "")
-            if isinstance(result.get("usage"), Mapping):
-                merged_usage = dict(self.usage or {})
-                merged_usage.update(result["usage"])
-                self.usage = merged_usage
+            resp_usage = result.get("usage")
+            if isinstance(resp_usage, Mapping):
+                merge_usage_fields(turn.usage, resp_usage)
+            meta = result.get("_meta")
+            if isinstance(meta, Mapping):
+                ag_meta = meta.get("antigravity")
+                if isinstance(ag_meta, Mapping):
+                    turn_meta_usage = ag_meta.get("turnUsage")
+                    if isinstance(turn_meta_usage, Mapping):
+                        merge_usage_fields(turn.usage, turn_meta_usage)
+            if turn.usage:
+                self._record_session_context_usage(turn.usage)
+
+            turn_usage = dict(turn.usage)
+            if "size" not in turn_usage and self.context_window_size is not None:
+                turn_usage["size"] = self.context_window_size
 
             interrupted = turn.cancelled or stop_reason.lower() in (
                 "cancelled",
@@ -1236,7 +1328,7 @@ class ACPSession:
                 text="".join(turn.text_parts),
                 reasoning="".join(turn.reasoning_parts),
                 stop_reason=stop_reason,
-                usage=dict(self.usage) if self.usage is not None else None,
+                usage=turn_usage or None,
                 tool_calls=list(turn.tool_calls.values()),
                 auto_approved=list(turn.auto_approved),
                 interrupted=interrupted,

@@ -555,7 +555,7 @@ class TestDesktopTuiGatewayE2E:
             assert final_payload["status"] == "complete"
             assert "Before tool." in final_payload["text"]
             assert "After tool." in final_payload["text"]
-            assert final_payload["usage"]["context_max"] == 1_000_000
+            assert final_payload["usage"]["context_max"] == 1_048_576
             assert final_payload["usage"]["input"] > 0
 
     def test_desktop_interactive_approval_allow_and_deny(

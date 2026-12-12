@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import suppress
+from datetime import UTC, datetime
+from decimal import Decimal
 import logging
 import os
 from pathlib import Path
@@ -570,12 +572,135 @@ class AntigravityACPProfile(ProviderProfile):
         )
 
     def get_model_context_length(self, model: str) -> int | None:
-        normalized = (model or "").strip().lower()
-        if normalized.startswith("gemini-"):
-            return 1_000_000
-        if normalized.startswith("claude-"):
+        raw = (model or "").strip()
+        observed = _config.get_observed_context_length(raw)
+        if observed is not None:
+            return observed
+        normalized = self.normalize_model_id(raw) if raw else None
+        if normalized:
+            observed_norm = _config.get_observed_context_length(normalized)
+            if observed_norm is not None:
+                return observed_norm
+        candidate = (normalized or raw).strip().lower()
+        if "/" in candidate:
+            candidate = candidate.rsplit("/", 1)[-1].strip()
+        if candidate.startswith("gemini-"):
+            return 1_048_576
+        if candidate.startswith("claude-"):
             return 200_000
         return None
+
+    def get_usage_cost(self, model: str, usage: Any) -> Any | None:
+        del model, usage
+        try:
+            from agent.usage_pricing import CostResult
+        except ImportError:
+            return None
+        return CostResult(
+            amount_usd=Decimal(0),
+            status="included",
+            source="none",
+            label="included",
+            pricing_version="included-route",
+            notes=("subscription-included; no provider invoice for usage",),
+        )
+
+    def implicit_max_output_tokens(
+        self,
+        model: str | None = None,
+        *,
+        base_url: str = "",
+    ) -> int | None:
+        del base_url
+        raw = (model or "").strip()
+        resolved = self.normalize_model_id(raw) if raw else None
+        candidate = (resolved or raw).strip().lower()
+        if "/" in candidate:
+            candidate = candidate.rsplit("/", 1)[-1].strip()
+        if candidate.startswith("gemini-"):
+            return 65_536
+        if candidate.startswith("claude-"):
+            return 32_768
+        return 32_768
+
+    def fetch_account_usage(
+        self,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> Any | None:
+        del base_url, api_key
+        try:
+            from agent.account_usage import AccountUsageSnapshot
+        except ImportError:
+            return None
+
+        now = datetime.now(UTC)
+        binary, probe = _probe_metadata_cached(timeout=8.0)
+        if binary is None:
+            return AccountUsageSnapshot(
+                provider=_config.PROVIDER_ID,
+                source="antigravity_cli",
+                fetched_at=now,
+                title="Antigravity Account",
+                unavailable_reason=_client.INSTALL_HINT,
+            )
+
+        if not probe:
+            return AccountUsageSnapshot(
+                provider=_config.PROVIDER_ID,
+                source="antigravity_cli",
+                fetched_at=now,
+                title="Antigravity Account",
+                unavailable_reason=_LOGIN_HINT,
+            )
+
+        plan = _format_plan(probe.get("tier")) or None
+        if not probe.get("available"):
+            return AccountUsageSnapshot(
+                provider=_config.PROVIDER_ID,
+                source="antigravity_cli",
+                fetched_at=now,
+                title="Antigravity Account",
+                plan=plan,
+                unavailable_reason=str(probe.get("error") or _client.INSTALL_HINT),
+            )
+
+        if not probe.get("logged_in"):
+            return AccountUsageSnapshot(
+                provider=_config.PROVIDER_ID,
+                source="antigravity_cli",
+                fetched_at=now,
+                title="Antigravity Account",
+                plan=plan,
+                unavailable_reason=_LOGIN_HINT,
+            )
+
+        details: list[str] = []
+        version = str(probe.get("agent_version") or "").strip()
+        if version:
+            details.append(f"CLI: agy {version}")
+        raw_models = probe.get("models")
+        if not isinstance(raw_models, list) or not raw_models:
+            raw_models = probe.get("available_models")
+        if isinstance(raw_models, list) and raw_models:
+            model_count = sum(
+                1
+                for item in raw_models
+                if (isinstance(item, Mapping) and str(item.get("id") or item.get("modelId") or "").strip())
+                or (isinstance(item, str) and item.strip())
+            )
+            if model_count > 0:
+                details.append(f"Models: {model_count} available")
+        details.append("Billing: subscription-included")
+        return AccountUsageSnapshot(
+            provider=_config.PROVIDER_ID,
+            source="antigravity_cli",
+            fetched_at=now,
+            title="Antigravity Account",
+            plan=plan,
+            details=tuple(details),
+        )
 
     def supported_reasoning_efforts(self, model: str | None = None) -> tuple[str, ...]:
         del model

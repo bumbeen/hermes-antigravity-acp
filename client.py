@@ -122,6 +122,9 @@ class AntigravityTurnCancelled(RuntimeError):
 class _Obj(SimpleNamespace):
     """Minimal OpenAI SDK-compatible attribute container with ``model_dump()``."""
 
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
     def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
         def _unpack(value: Any) -> Any:
             if isinstance(value, _Obj):
@@ -877,6 +880,49 @@ def _map_finish_reason(stop_reason: str) -> str:
     return "stop"
 
 
+def _first_nonneg_int(u: Mapping[str, Any], *keys: str) -> tuple[str | None, int | None]:
+    for key in keys:
+        val = u.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return key, int(val)
+    return None, None
+
+
+def _is_context_length_pinned(agent: Any, compressor: Any) -> bool:
+    for obj in (compressor, agent):
+        if obj is None:
+            continue
+        for attr in ("_config_context_length", "config_context_length"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return True
+    return False
+
+
+def _sync_live_context_window(
+    *,
+    model_ids: tuple[str, ...],
+    size: Any,
+    agent: Any,
+    is_aux: bool,
+) -> None:
+    if isinstance(size, bool) or not isinstance(size, (int, float)):
+        return
+    size_int = int(size)
+    if size_int <= 0:
+        return
+    for model_id in model_ids:
+        if model_id:
+            _config.record_observed_context_length(model_id, size_int)
+    if is_aux or agent is None:
+        return
+    compressor = getattr(agent, "context_compressor", None)
+    if compressor is None or _is_context_length_pinned(agent, compressor):
+        return
+    with suppress(Exception):
+        compressor.context_length = size_int
+
+
 def _build_usage_obj(
     raw_usage: Mapping[str, Any] | None,
     *,
@@ -884,23 +930,100 @@ def _build_usage_obj(
     emitted_reasoning: str,
 ) -> _Obj:
     u = raw_usage if isinstance(raw_usage, Mapping) else {}
-    prompt_tokens = 0
-    for key in ("inputTokens", "used"):
-        val = u.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
-            prompt_tokens = int(val)
-            break
 
-    completion_tokens = 0
-    raw_out = u.get("outputTokens")
-    if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and raw_out >= 0:
-        completion_tokens = int(raw_out)
+    cached_read_key, raw_cached_read = _first_nonneg_int(
+        u,
+        "cachedReadTokens",
+        "cached_read_tokens",
+        "cacheReadInputTokens",
+        "cache_read_input_tokens",
+        "cachedTokens",
+        "cached_tokens",
+    )
+    cached_write_key, raw_cached_write = _first_nonneg_int(
+        u,
+        "cachedWriteTokens",
+        "cached_write_tokens",
+        "cacheWriteTokens",
+        "cache_write_tokens",
+        "cacheCreationInputTokens",
+        "cache_creation_input_tokens",
+    )
+    input_key, raw_input = _first_nonneg_int(u, "inputTokens", "input_tokens", "prompt_tokens")
+    _, raw_output = _first_nonneg_int(u, "outputTokens", "output_tokens", "completion_tokens")
+    _, raw_reasoning = _first_nonneg_int(
+        u,
+        "thoughtTokens",
+        "thought_tokens",
+        "reasoningTokens",
+        "reasoning_tokens",
+    )
+    _, raw_total = _first_nonneg_int(u, "totalTokens", "total_tokens")
+    _, raw_used = _first_nonneg_int(u, "used")
+    _, raw_size = _first_nonneg_int(u, "size")
+
+    cached_read = raw_cached_read or 0
+    cached_write = raw_cached_write or 0
+    cached_total = cached_read + cached_write
+    reasoning_tokens = raw_reasoning or 0
+
+    if raw_output is not None:
+        completion_tokens = raw_output
     elif emitted_text or emitted_reasoning:
         completion_tokens = max(1, (len(emitted_text) + len(emitted_reasoning)) // 4)
+    else:
+        completion_tokens = 0
 
-    raw_total = u.get("totalTokens")
-    if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool) and raw_total >= 0:
-        total_tokens = int(raw_total)
+    prompt_tokens = 0
+    if raw_input is not None:
+        if cached_total > 0:
+            out_for_check = raw_output or 0
+            ref_total = (
+                raw_total
+                if (raw_total is not None and raw_total > 0)
+                else (raw_used if (raw_used is not None and raw_used > 0) else None)
+            )
+            if ref_total is not None:
+                inc_err = min(
+                    abs((raw_input + out_for_check) - ref_total),
+                    abs((raw_input + out_for_check + reasoning_tokens) - ref_total),
+                )
+                exc_err = min(
+                    abs((raw_input + cached_total + out_for_check) - ref_total),
+                    abs((raw_input + cached_total + out_for_check + reasoning_tokens) - ref_total),
+                )
+                if exc_err <= 2 and exc_err < inc_err:
+                    is_exclusive = True
+                elif inc_err <= 2 and inc_err < exc_err:
+                    is_exclusive = False
+                elif raw_input < cached_total:
+                    is_exclusive = True
+                else:
+                    is_exclusive = (raw_input + cached_total + out_for_check) <= ref_total
+            else:
+                acp_split_keys = input_key != "prompt_tokens" and (
+                    cached_read_key
+                    in (
+                        "cachedReadTokens",
+                        "cached_read_tokens",
+                        "cacheReadInputTokens",
+                        "cache_read_input_tokens",
+                    )
+                    or cached_write_key is not None
+                )
+                is_exclusive = raw_input < cached_total or acp_split_keys
+            prompt_tokens = (
+                raw_input + cached_total if is_exclusive else max(raw_input, cached_total)
+            )
+        else:
+            prompt_tokens = raw_input
+    elif raw_used is not None:
+        prompt_tokens = max(0, raw_used - (raw_output or 0), cached_total)
+    elif cached_total > 0:
+        prompt_tokens = cached_total
+
+    if raw_total is not None:
+        total_tokens = raw_total
     else:
         total_tokens = prompt_tokens + completion_tokens
 
@@ -909,15 +1032,17 @@ def _build_usage_obj(
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
     }
-    cached = u.get("cachedTokens")
-    if isinstance(cached, (int, float)) and not isinstance(cached, bool) and cached >= 0:
-        payload["prompt_tokens_details"] = {"cached_tokens": int(cached)}
-    thought = u.get("thoughtTokens")
-    if isinstance(thought, (int, float)) and not isinstance(thought, bool) and thought >= 0:
-        payload["completion_tokens_details"] = {"reasoning_tokens": int(thought)}
-    size = u.get("size")
-    if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0:
-        payload["context_window"] = int(size)
+    prompt_details: dict[str, int] = {}
+    if cached_read > 0:
+        prompt_details["cached_tokens"] = cached_read
+    if cached_write > 0:
+        prompt_details["cache_write_tokens"] = cached_write
+    if prompt_details:
+        payload["prompt_tokens_details"] = prompt_details
+    if reasoning_tokens > 0:
+        payload["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    if raw_size is not None and raw_size > 0:
+        payload["context_window"] = raw_size
     return _to_obj(payload)
 
 
@@ -1444,7 +1569,7 @@ class AntigravityACPClient:
                 )
 
             def _on_usage(usage_dict: dict[str, Any]) -> None:
-                latest_usage.update(usage_dict)
+                _acp_protocol.merge_usage_fields(latest_usage, usage_dict)
 
             def _on_keepalive() -> None:
                 if turn.cancelled.is_set():
@@ -1692,7 +1817,14 @@ class AntigravityACPClient:
                     raise AntigravityTurnCancelled("Antigravity ACP turn cancelled")
 
                 if isinstance(turn_result.usage, Mapping):
-                    latest_usage.update(turn_result.usage)
+                    _acp_protocol.merge_usage_fields(latest_usage, turn_result.usage)
+
+                _sync_live_context_window(
+                    model_ids=(effective_model or "", requested_model),
+                    size=latest_usage.get("size"),
+                    agent=agent,
+                    is_aux=is_aux,
+                )
 
                 final_text = "".join(emitted_text_parts) or turn_result.text
                 final_reasoning = "".join(emitted_reasoning_parts) or turn_result.reasoning

@@ -1,0 +1,386 @@
+"""Focused tests for Wave 1: per-turn usage, cache/thinking tokens, cost, context window, and /usage."""
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent.account_usage import (
+    AccountUsageSnapshot,
+    fetch_account_usage,
+    render_account_usage_lines,
+)
+from agent.context_compressor import ContextCompressor
+from agent.transports.chat_completions import ChatCompletionsTransport
+from agent.usage_pricing import estimate_usage_cost, normalize_usage
+import client as acp_client_mod
+import config as plugin_config
+import providers
+import session_pool as pool_mod
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _install_plugin_symlink(hermes_home: Path) -> Path:
+    dest = hermes_home / "plugins" / "model-providers" / "antigravity-acp"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        dest.symlink_to(PLUGIN_ROOT)
+    providers.refresh_bound_home()
+    return dest
+
+
+class TestUsageMappingAndIsolation:
+    def test_live_agy_exclusive_usage_and_turn_meta_normalized_by_hermes(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-usage-isolation")
+        fake_agent = SimpleNamespace(session_id="sess-usage-iso", task_id="task-usage-iso")
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+            # Turn 1: intermediate usage_update overridden by PromptResponse.usage + _meta.antigravity.turnUsage
+            chunks1 = list(
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": "@@usage_turn_meta"}],
+                    stream=True,
+                    _acp_session_id="sess-usage-iso",
+                )
+            )
+            usage1 = chunks1[-1].usage
+            assert usage1 is not None
+            assert usage1.prompt_tokens == 12133
+            assert usage1.completion_tokens == 26
+            assert usage1.total_tokens == 12159
+            assert usage1.context_window == 1_048_576
+            assert usage1.prompt_tokens_details.cached_tokens == 9665
+            assert usage1.prompt_tokens_details.get("cached_tokens") == 9665
+            assert getattr(usage1.prompt_tokens_details, "cache_write_tokens", None) is None
+            assert usage1.completion_tokens_details.reasoning_tokens == 18
+            assert usage1.completion_tokens_details.get("reasoning_tokens") == 18
+
+            # Verify directly through real Hermes agent.usage_pricing.normalize_usage()
+            canonical1 = normalize_usage(usage1, provider="antigravity-acp")
+            assert canonical1.prompt_tokens == 12133
+            assert canonical1.cache_read_tokens == 9665
+            assert canonical1.cache_write_tokens == 0
+            assert canonical1.input_tokens == 2468
+            assert canonical1.output_tokens == 26
+            assert canonical1.reasoning_tokens == 18
+            cache_hit_pct = round((canonical1.cache_read_tokens / canonical1.prompt_tokens) * 100)
+            assert cache_hit_pct == 80
+
+            # Turn 2 on the SAME persistent ACP session emits no token counts:
+            # MUST NOT inherit Turn 1's inputTokens/outputTokens/cachedReadTokens/thoughtTokens/used.
+            chunks2 = list(
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[
+                        {"role": "user", "content": "@@usage_turn_meta"},
+                        {"role": "assistant", "content": "USAGE_META[turn=1]"},
+                        {"role": "user", "content": "@@usage_none"},
+                    ],
+                    stream=True,
+                    _acp_session_id="sess-usage-iso",
+                )
+            )
+            usage2 = chunks2[-1].usage
+            assert usage2 is not None
+            assert usage2.prompt_tokens == 0
+            assert getattr(usage2, "prompt_tokens_details", None) is None
+            assert getattr(usage2, "completion_tokens_details", None) is None
+            assert usage2.context_window == 1_048_576
+
+            canonical2 = normalize_usage(usage2, provider="antigravity-acp")
+            assert canonical2.input_tokens == 0
+            assert canonical2.cache_read_tokens == 0
+            assert canonical2.reasoning_tokens == 0
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_build_usage_obj_variants_with_real_normalize_usage(self) -> None:
+        # 1. Exclusive inputTokens + cachedReadTokens + cachedWriteTokens + thoughtTokens
+        u_write = acp_client_mod._build_usage_obj(
+            {
+                "input_tokens": 500,
+                "cached_read_tokens": 2000,
+                "cached_write_tokens": 300,
+                "output_tokens": 50,
+                "reasoning_tokens": 22,
+                "total_tokens": 2850,
+            },
+            emitted_text="hello",
+            emitted_reasoning="",
+        )
+        c_write = normalize_usage(u_write, provider="antigravity-acp")
+        assert c_write.prompt_tokens == 2800
+        assert c_write.input_tokens == 500
+        assert c_write.cache_read_tokens == 2000
+        assert c_write.cache_write_tokens == 300
+        assert c_write.output_tokens == 50
+        assert c_write.reasoning_tokens == 22
+
+        cache_stats = ChatCompletionsTransport().extract_cache_stats(SimpleNamespace(usage=u_write))
+        assert cache_stats == {"cached_tokens": 2000, "creation_tokens": 300}
+
+        # 2. 100% cache hit (raw_input == 0)
+        u_full_hit = acp_client_mod._build_usage_obj(
+            {
+                "inputTokens": 0,
+                "cachedReadTokens": 9665,
+                "outputTokens": 26,
+                "totalTokens": 9691,
+            },
+            emitted_text="ok",
+            emitted_reasoning="",
+        )
+        c_full_hit = normalize_usage(u_full_hit, provider="antigravity-acp")
+        assert c_full_hit.prompt_tokens == 9665
+        assert c_full_hit.input_tokens == 0
+        assert c_full_hit.cache_read_tokens == 9665
+        assert round((c_full_hit.cache_read_tokens / c_full_hit.prompt_tokens) * 100) == 100
+
+        # 3. used-only fallback when inputTokens is absent
+        u_used = acp_client_mod._build_usage_obj(
+            {
+                "used": 5000,
+                "outputTokens": 100,
+                "cachedReadTokens": 3000,
+            },
+            emitted_text="ok",
+            emitted_reasoning="",
+        )
+        c_used = normalize_usage(u_used, provider="antigravity-acp")
+        assert c_used.prompt_tokens == 4900
+        assert c_used.input_tokens == 1900
+        assert c_used.cache_read_tokens == 3000
+        assert c_used.output_tokens == 100
+
+        # 4. Inclusive OpenAI / fake_agy shape (inputTokens + outputTokens == totalTokens)
+        u_inclusive = acp_client_mod._build_usage_obj(
+            {
+                "inputTokens": 42,
+                "outputTokens": 12,
+                "totalTokens": 54,
+                "cachedTokens": 5,
+                "thoughtTokens": 7,
+            },
+            emitted_text="ok",
+            emitted_reasoning="",
+        )
+        c_inclusive = normalize_usage(u_inclusive, provider="antigravity-acp")
+        assert c_inclusive.prompt_tokens == 42
+        assert c_inclusive.input_tokens == 37
+        assert c_inclusive.cache_read_tokens == 5
+        assert c_inclusive.output_tokens == 12
+        assert c_inclusive.reasoning_tokens == 7
+
+
+class TestCostContextWindowAndAccountUsage:
+    def test_subscription_cost_and_implicit_max_output_tokens(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-cost")
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake["binary"]))
+        _install_plugin_symlink(isolated_hermes_env["hermes_home"])
+
+        profile = providers.get_provider_profile("antigravity-acp")
+        assert profile is not None
+
+        usage_obj = acp_client_mod._build_usage_obj(
+            {
+                "inputTokens": 2468,
+                "cachedReadTokens": 9665,
+                "outputTokens": 26,
+                "thoughtTokens": 18,
+                "totalTokens": 12159,
+            },
+            emitted_text="ok",
+            emitted_reasoning="",
+        )
+        canonical = normalize_usage(usage_obj, provider="antigravity-acp")
+        cost = estimate_usage_cost("gemini-4-neon", canonical, provider="antigravity-acp")
+        assert cost.status == "included"
+        assert cost.amount_usd == Decimal(0)
+        assert cost.source == "none"
+        assert cost.label == "included"
+        assert cost.pricing_version == "included-route"
+        assert any("subscription-included" in n for n in cost.notes)
+
+        assert profile.implicit_max_output_tokens("gemini-4-neon") == 65_536
+        assert profile.implicit_max_output_tokens(model="neon", base_url="process://antigravity-acp") == 65_536
+        assert profile.implicit_max_output_tokens(model="claude-opus-5-5") == 32_768
+        assert profile.implicit_max_output_tokens(model="opus") == 32_768
+        assert profile.implicit_max_output_tokens(model="other-model") == 32_768
+
+    def test_observed_context_window_and_compressor_sync_unpinned_vs_pinned(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-ctx-sync")
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake["binary"]))
+        _install_plugin_symlink(isolated_hermes_env["hermes_home"])
+
+        profile = providers.get_provider_profile("antigravity-acp")
+        assert profile is not None
+
+        # Defaults before any live observation
+        assert profile.get_model_context_length("gemini-4-neon") == 1_048_576
+        assert profile.get_model_context_length("neon") == 1_048_576
+        assert profile.get_model_context_length("claude-opus-5-5") == 200_000
+        assert profile.get_model_context_length("unknown-family") is None
+
+        # 1. Unpinned ContextCompressor syncs to live ACP window (524,288)
+        unpinned_comp = ContextCompressor(
+            model="gemini-4-neon",
+            provider="antigravity-acp",
+            quiet_mode=True,
+        )
+        assert unpinned_comp.context_length == 1_048_576
+
+        unpinned_agent = SimpleNamespace(
+            session_id="sess-ctx-unpinned",
+            task_id="task-ctx-unpinned",
+            context_compressor=unpinned_comp,
+            _config_context_length=None,
+        )
+        client = profile.create_client(command=str(fake["binary"]))
+        client_mod = type(client).__module__
+        import sys
+
+        monkeypatch.setattr(sys.modules[client_mod], "_get_active_agent", lambda: unpinned_agent)
+
+        resp = client.chat.completions.create(
+            model="gemini-4-neon",
+            messages=[{"role": "user", "content": "@@usage_custom_window"}],
+            stream=False,
+            _acp_session_id="sess-ctx-unpinned",
+        )
+        assert resp.usage.context_window == 524_288
+        assert unpinned_comp.context_length == 524_288
+        assert profile.get_model_context_length("gemini-4-neon") == 524_288
+        assert profile.get_model_context_length("neon") == 524_288
+
+        # 2. User-pinned ContextCompressor MUST NOT be overwritten by live ACP window
+        pinned_comp = ContextCompressor(
+            model="gemini-4-neon",
+            provider="antigravity-acp",
+            config_context_length=128_000,
+            quiet_mode=True,
+        )
+        assert pinned_comp.context_length == 128_000
+
+        pinned_agent = SimpleNamespace(
+            session_id="sess-ctx-pinned",
+            task_id="task-ctx-pinned",
+            context_compressor=pinned_comp,
+            _config_context_length=128_000,
+        )
+        monkeypatch.setattr(sys.modules[client_mod], "_get_active_agent", lambda: pinned_agent)
+
+        resp_pinned = client.chat.completions.create(
+            model="gemini-4-neon",
+            messages=[{"role": "user", "content": "@@usage_custom_window"}],
+            stream=False,
+            _acp_session_id="sess-ctx-pinned",
+        )
+        assert resp_pinned.usage.context_window == 524_288
+        assert pinned_comp.context_length == 128_000
+
+        # 3. Aux turns must not overwrite the main agent's compressor window
+        aux_comp = ContextCompressor(
+            model="claude-opus-5-5",
+            provider="antigravity-acp",
+            quiet_mode=True,
+        )
+        assert aux_comp.context_length == 200_000
+        aux_agent = SimpleNamespace(
+            session_id="sess-ctx-aux",
+            task_id="task-ctx-aux",
+            context_compressor=aux_comp,
+            _config_context_length=None,
+        )
+        monkeypatch.setattr(sys.modules[client_mod], "_get_active_agent", lambda: aux_agent)
+        client.chat.completions.create(
+            model="gemini-4-hydrogen",
+            messages=[{"role": "user", "content": "@@usage_custom_window"}],
+            stream=False,
+            _acp_is_aux=True,
+        )
+        assert aux_comp.context_length == 200_000
+
+        # Direct helper sanity check on flat config module
+        plugin_config.record_observed_context_length("gemini-custom-test", 2_097_152)
+        assert plugin_config.get_observed_context_length("gemini-custom-test") == 2_097_152
+
+    def test_fetch_account_usage_logged_in_logged_out_and_missing_binary(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        hermes_home = isolated_hermes_env["hermes_home"]
+        fake_in = make_fake_agy(name="agy-usage-in")
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake_in["binary"]))
+        _install_plugin_symlink(hermes_home)
+
+        profile = providers.get_provider_profile("antigravity-acp")
+        assert profile is not None
+        profile.invalidate_catalog_cache()
+
+        # 1. Logged in via real agent.account_usage.fetch_account_usage()
+        errors: list[BaseException] = []
+        snap_in = fetch_account_usage("antigravity-acp", on_error=errors.append)
+        assert not errors
+        assert isinstance(snap_in, AccountUsageSnapshot)
+        assert snap_in.available is True
+        assert snap_in.provider == "antigravity-acp"
+        assert snap_in.source == "antigravity_cli"
+        assert snap_in.title == "Antigravity Account"
+        assert snap_in.plan == "Antigravity Pro"
+        assert any(line.startswith("CLI: agy ") for line in snap_in.details)
+        assert any(line.startswith("Models: ") and "available" in line for line in snap_in.details)
+        assert "Billing: subscription-included" in snap_in.details
+
+        rendered = render_account_usage_lines(snap_in)
+        assert any("Antigravity Account" in line for line in rendered)
+        assert any("Antigravity Pro" in line for line in rendered)
+        assert any("Billing: subscription-included" in line for line in rendered)
+
+        # 2. Logged out -> graceful snapshot with unavailable_reason, no crash
+        fake_out = make_fake_agy(
+            name="agy-usage-out",
+            extra_flags=("--auth-fail-session-new",),
+        )
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake_out["binary"]))
+        profile.invalidate_catalog_cache()
+        snap_out = fetch_account_usage("antigravity-acp", on_error=errors.append)
+        assert not errors
+        assert isinstance(snap_out, AccountUsageSnapshot)
+        assert snap_out.available is False
+        assert snap_out.unavailable_reason and "agy login" in snap_out.unavailable_reason
+        rendered_out = render_account_usage_lines(snap_out)
+        assert any("Unavailable:" in line for line in rendered_out)
+
+        # 3. Missing binary -> graceful snapshot with unavailable_reason, no crash
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", "/nonexistent/agy-missing-usage")
+        profile.invalidate_catalog_cache()
+        snap_missing = fetch_account_usage("antigravity-acp", on_error=errors.append)
+        assert not errors
+        assert isinstance(snap_missing, AccountUsageSnapshot)
+        assert snap_missing.available is False
+        assert snap_missing.unavailable_reason and "not found" in snap_missing.unavailable_reason

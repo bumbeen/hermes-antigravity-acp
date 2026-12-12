@@ -596,6 +596,67 @@ class FakeAgyServer:
             await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
             return
 
+        if "@@usage_turn_meta" in full_prompt:
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"USAGE_META[turn={turn_num}]"},
+            })
+            # Intermediate usage_update that should be overridden by PromptResponse._meta.antigravity.turnUsage
+            await self.send_update(sid, {
+                "sessionUpdate": "usage_update",
+                "used": 1000,
+                "size": 1048576,
+                "inputTokens": 500,
+                "outputTokens": 5,
+            })
+            await self.send({
+                "id": rid,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "used": 12159,
+                        "size": 1048576,
+                    },
+                    "_meta": {
+                        "antigravity": {
+                            "turnUsage": {
+                                "inputTokens": 2468,
+                                "outputTokens": 26,
+                                "cachedReadTokens": 9665,
+                                "cachedWriteTokens": 0,
+                                "thoughtTokens": 18,
+                                "totalTokens": 12159,
+                            },
+                        },
+                    },
+                },
+            })
+            return
+
+        if "@@usage_none" in full_prompt:
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"USAGE_NONE[turn={turn_num}]"},
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        if "@@usage_custom_window" in full_prompt:
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"USAGE_WINDOW[turn={turn_num}]"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "usage_update",
+                "used": 4000,
+                "size": 524288,
+                "inputTokens": 3900,
+                "outputTokens": 100,
+                "totalTokens": 4000,
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
         # Default echo turn
         await self.send_update(sid, {
             "sessionUpdate": "agent_thought_chunk",

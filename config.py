@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import threading
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,42 @@ _MIN_TTL_SECONDS = 30
 _MAX_TTL_SECONDS = 7 * 86400
 _MIN_TIMEOUT_SECONDS = 30
 _MAX_TIMEOUT_SECONDS = 86400
+
+_OBSERVED_CONTEXT_LOCK = threading.Lock()
+_OBSERVED_CONTEXT_LENGTHS: dict[str, int] = {}
+
+
+def _normalize_observed_model_key(model_id: str) -> str:
+    cleaned = str(model_id or "").strip().lower()
+    if "/" in cleaned:
+        cleaned = cleaned.rsplit("/", 1)[-1].strip()
+    return cleaned
+
+
+def record_observed_context_length(model_id: str, size: int) -> None:
+    """Cache a live context window length observed from an ACP turn for *model_id*."""
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        return
+    key = _normalize_observed_model_key(model_id)
+    if not key or key == PROVIDER_ID:
+        return
+    with _OBSERVED_CONTEXT_LOCK:
+        _OBSERVED_CONTEXT_LENGTHS[key] = size
+
+
+def get_observed_context_length(model_id: str) -> int | None:
+    """Return the most recently observed live context length for *model_id*, if any."""
+    key = _normalize_observed_model_key(model_id)
+    if not key:
+        return None
+    with _OBSERVED_CONTEXT_LOCK:
+        return _OBSERVED_CONTEXT_LENGTHS.get(key)
+
+
+def clear_observed_context_lengths() -> None:
+    """Clear cached live-observed context lengths (primarily for test isolation)."""
+    with _OBSERVED_CONTEXT_LOCK:
+        _OBSERVED_CONTEXT_LENGTHS.clear()
 
 
 @dataclass(frozen=True)
