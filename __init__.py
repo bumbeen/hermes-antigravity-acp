@@ -44,24 +44,10 @@ logger = logging.getLogger(__name__)
 PLUGIN_VERSION = _config.PLUGIN_VERSION
 DEFAULT_AUX_MODEL = "gemini-4-hydrogen"
 
-FALLBACK_MODELS: tuple[str, ...] = (
-    "gemini-4-neon",
-    "gemini-4-hydrogen",
-    "gemini-4-carbon",
-    "gemini-pro-orchestrator-neon",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-)
-
-MODEL_ALIASES: dict[str, str] = {
-    "neon": "gemini-4-neon",
-    "hydrogen": "gemini-4-hydrogen",
-    "carbon": "gemini-4-carbon",
-    "opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-5",
-}
-
-REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+FALLBACK_MODELS = _config.FALLBACK_MODELS
+MODEL_ALIASES = _config.MODEL_ALIASES
+REASONING_EFFORTS = _config.REASONING_EFFORTS
+_normalize_model_id_value = _config.normalize_model_id_value
 
 MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
     model_id: {
@@ -78,7 +64,7 @@ _PROBE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 _LOGIN_HINT = (
     "Antigravity CLI (`agy`) is installed but not signed in. "
-    "Run `hermes auth login antigravity-acp` (or `agy login`) in a terminal, then try again."
+    "Run `hermes auth add antigravity-acp` (or `agy login`) in a terminal, then try again."
 )
 
 
@@ -189,6 +175,13 @@ def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] |
             "retryable": False,
             "should_fallback": False,
             "error_context": {"cancelled": True},
+        }
+
+    if err_type == "AntigravityMidTurnError":
+        return {
+            "reason": "server_error",
+            "retryable": False,
+            "should_fallback": False,
         }
 
     if err_type == "AntigravityBinaryMissing" or isinstance(error, FileNotFoundError):
@@ -334,36 +327,6 @@ def _fast_external_auth_evidence(
         return False, None
 
     return _local_gemini_auth_evidence(cfg)
-
-
-def _normalize_model_id_value(
-    model: str,
-    *,
-    aliases: Mapping[str, str] = MODEL_ALIASES,
-    known_models: tuple[str, ...] = FALLBACK_MODELS,
-) -> str | None:
-    cleaned = (model or "").strip()
-    if not cleaned:
-        return None
-    lower = cleaned.lower()
-
-    for alias_key, target in aliases.items():
-        if alias_key.lower() == lower:
-            return target
-
-    for effort in REASONING_EFFORTS:
-        suffix = f"-{effort}"
-        if lower.endswith(suffix):
-            stem = lower[: -len(suffix)]
-            for alias_key, target in aliases.items():
-                if alias_key.lower() == stem:
-                    return f"{target}-{effort}"
-
-    for known in known_models:
-        if known.lower() == lower:
-            return known
-
-    return None
 
 
 class _DynamicModelCapabilities(dict[str, dict[str, Any]]):

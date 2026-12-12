@@ -788,3 +788,125 @@ class TestToolProgressAndUnifiedDiffs:
         assert max(observed_lengths) <= 4000
         assert gh_pat not in display_args["content"]
         assert len(display_args["content"]) <= 1000
+
+    def test_numeric_only_tool_progress_emits_and_deduplicates_on_tuple(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 1. Protocol layer deduplicates on (progress_text, progress, total, percent)
+        seen_proto: list[tuple[str, str, str, dict[str, Any]]] = []
+        session = acp_protocol.ACPSession("agy")
+        session.session_id = "s-num-prog"
+        session._turn = acp_protocol._TurnState(
+            acp_protocol.TurnCallbacks(
+                on_tool_start=lambda *_a: None,
+                on_tool_progress=lambda cid, name, msg, meta: seen_proto.append((cid, name, msg, dict(meta))),
+                on_tool_complete=lambda *_a: None,
+            )
+        )
+        session._handle_session_update({
+            "sessionId": "s-num-prog",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-num",
+                "name": "download",
+                "status": "in_progress",
+                "rawInput": {"url": "https://example.com/archive.tar.gz"},
+            },
+        })
+        # Numeric-only frame 1 -> emits
+        session._handle_session_update({
+            "sessionId": "s-num-prog",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-num",
+                "status": "in_progress",
+                "progress": 1,
+                "total": 4,
+                "percent": 25,
+            },
+        })
+        # Exact duplicate numeric-only frame -> deduplicated
+        session._handle_session_update({
+            "sessionId": "s-num-prog",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-num",
+                "status": "in_progress",
+                "progress": 1,
+                "total": 4,
+                "percent": 25,
+            },
+        })
+        # Numeric-only frame 2 -> emits
+        session._handle_session_update({
+            "sessionId": "s-num-prog",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-num",
+                "status": "in_progress",
+                "progress": 2,
+                "total": 4,
+                "percent": 50,
+            },
+        })
+        # Same text, different percent -> both emit; duplicate suppressed
+        for pct in (50, 75, 75):
+            session._handle_session_update({
+                "sessionId": "s-num-prog",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "c-num",
+                    "status": "in_progress",
+                    "message": "Downloading",
+                    "percent": pct,
+                },
+            })
+        assert [(m, meta.get("progress"), meta.get("percent")) for _, _, m, meta in seen_proto] == [
+            ("", 1, 25),
+            ("", 2, 50),
+            ("Downloading", None, 50),
+            ("Downloading", None, 75),
+        ]
+
+        # 2. Client layer forwards numeric-only progress to agent.tool_progress_callback with preview=None
+        progress_events: list[tuple[str, str, Any, dict[str, Any]]] = []
+        fake_agent = SimpleNamespace(
+            session_id="sess-num-client",
+            tool_progress_callback=lambda ev, name, prev=None, args=None, **kw: progress_events.append(
+                (ev, name, prev, dict(kw))
+            ),
+        )
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: fake_agent)
+
+        fake = make_fake_agy(name="agy-num-prog-client")
+        pool = pool_mod.ACPSessionPool()
+        orig_prompt = acp_protocol.ACPSession.prompt
+
+        async def _prompt_with_numeric_progress(self_sess: Any, blocks: Any, **kw: Any) -> Any:
+            cb = kw.get("callbacks")
+            if cb and cb.on_tool_start and cb.on_tool_progress:
+                cb.on_tool_start("tc-num", "download", "archive.tar.gz", {"raw_input": {}})
+                cb.on_tool_progress("tc-num", "download", "", {"progress": 3, "total": 4, "percent": 75})
+            return await orig_prompt(self_sess, blocks, **kw)
+
+        monkeypatch.setattr(acp_protocol.ACPSession, "prompt", _prompt_with_numeric_progress)
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=False,
+                _acp_session_id="sess-num-client",
+            )
+            num_events = [e for e in progress_events if e[0] == "tool.progress"]
+            assert len(num_events) == 1
+            _ev, name, prev, kw = num_events[0]
+            assert name == "download"
+            assert prev is None
+            assert kw["progress"] == 3
+            assert kw["total"] == 4
+            assert kw["percent"] == 75
+        finally:
+            pool.shutdown_all_sync()

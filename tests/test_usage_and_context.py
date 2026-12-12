@@ -184,8 +184,16 @@ class TestUsageMappingAndIsolation:
         assert c_inclusive.output_tokens == 12
         assert c_inclusive.reasoning_tokens == 7
 
-    def test_multistep_turn_usage_prompt_tokens_clamped_to_context_fill(self) -> None:
-        # 1. Single-step agy 1.5.30 fixture remains exact (80% cache hit, 2468 uncached input)
+    def test_multistep_turn_usage_preserves_totals_and_reports_true_context_fill(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent.turn_usage import record_response_usage
+        from run_agent import AIAgent
+
+        # 1. Single-step agy 1.5.30 fixture remains exact (no initial_prompt_tokens override needed)
         u_single = acp_client_mod._build_usage_obj(
             {
                 "used": 12159,
@@ -198,6 +206,7 @@ class TestUsageMappingAndIsolation:
             emitted_text="ok",
             emitted_reasoning="",
         )
+        assert getattr(u_single, "initial_prompt_tokens", None) is None
         c_single = normalize_usage(u_single, provider="antigravity-acp")
         assert c_single.prompt_tokens == 12133
         assert c_single.cache_read_tokens == 9665
@@ -205,9 +214,10 @@ class TestUsageMappingAndIsolation:
         assert c_single.input_tokens == 2468
         assert round((c_single.cache_read_tokens / c_single.prompt_tokens) * 100) == 80
 
-        # 2. 5-step multi-tool turn: summed turnUsage exceeds context fill (`used`),
-        #    so prompt_tokens clamps to `used - completion_tokens` (142,500) and cache
-        #    buckets clamp so cached_read + cached_write <= prompt_tokens.
+        # 2. 5-step multi-tool turn: summed turnUsage exceeds context fill (`used`).
+        #    prompt_tokens/cached_tokens stay UNCLAMPED for normalize_usage() & session totals,
+        #    while initial_prompt_tokens/initial_cached_tokens carry true context fill (142,500)
+        #    for Hermes record_response_usage() / ContextCompressor!
         u_multi = acp_client_mod._build_usage_obj(
             {
                 "used": 145_000,
@@ -220,18 +230,54 @@ class TestUsageMappingAndIsolation:
             emitted_text="done",
             emitted_reasoning="",
         )
-        assert u_multi.prompt_tokens == 142_500
+        assert u_multi.prompt_tokens == 710_000
         assert u_multi.completion_tokens == 2_500
-        assert u_multi.prompt_tokens_details.cached_tokens == 142_500
+        assert u_multi.total_tokens == 712_500
+        assert u_multi.prompt_tokens_details.cached_tokens == 700_000
+        assert u_multi.initial_prompt_tokens == 142_500
+        assert u_multi.initial_cached_tokens == 142_500
+
         c_multi = normalize_usage(u_multi, provider="antigravity-acp")
-        assert c_multi.prompt_tokens == 142_500
-        assert c_multi.cache_read_tokens == 142_500
+        assert c_multi.prompt_tokens == 710_000
+        assert c_multi.cache_read_tokens == 700_000
         assert c_multi.cache_write_tokens == 0
-        assert c_multi.input_tokens == 0
+        assert c_multi.input_tokens == 10_000
         assert c_multi.output_tokens == 2_500
 
-        # 3. Multi-step turn with both cached_read and cached_write: clamp cached_read
-        #    first to <= prompt_tokens, then cached_write to <= prompt_tokens - cached_read.
+        # Verify directly through real Hermes record_response_usage() + ContextCompressor
+        fake = make_fake_agy(name="agy-turn-usage")
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(fake["binary"]))
+        _install_plugin_symlink(isolated_hermes_env["hermes_home"])
+        agent = AIAgent(
+            provider="antigravity-acp",
+            model="claude-opus-5-5",
+            session_id="sess-multistep-usage",
+            quiet_mode=True,
+            skip_memory=True,
+            skip_context_files=True,
+            skip_background_review=True,
+        )
+        record_response_usage(
+            agent,
+            SimpleNamespace(usage=u_multi),
+            messages=[{"role": "user", "content": "run 5 tools"}],
+            api_call_count=1,
+            api_duration=0.5,
+            compression_attempts=0,
+            max_compression_attempts=3,
+        )
+        # ContextCompressor & prompt-size meter see true context fill (142,500), NOT 710,000!
+        assert agent.context_compressor.last_prompt_tokens == 142_500
+        assert agent._last_prompt_size_tokens == 142_500
+        assert agent._last_turn_usage["prompt_tokens"] == 142_500
+        assert agent._last_turn_usage["cache_read_tokens"] == 142_500
+        # Session totals preserve full aggregate multi-step accounting (710,000 prompt / 700,000 cached)!
+        assert agent.session_prompt_tokens == 710_000
+        assert agent.session_cache_read_tokens == 700_000
+        assert agent.session_completion_tokens == 2_500
+
+        # 3. Multi-step turn with both cached_read and cached_write: both aggregate buckets stay
+        #    intact while initial_prompt_tokens/initial_cached_tokens reflect context fill.
         u_mixed_cache = acp_client_mod._build_usage_obj(
             {
                 "used": 100_000,
@@ -244,14 +290,96 @@ class TestUsageMappingAndIsolation:
             emitted_text="done",
             emitted_reasoning="",
         )
-        assert u_mixed_cache.prompt_tokens == 99_000
+        assert u_mixed_cache.prompt_tokens == 115_000
         assert u_mixed_cache.prompt_tokens_details.cached_tokens == 80_000
-        assert u_mixed_cache.prompt_tokens_details.cache_write_tokens == 19_000
+        assert u_mixed_cache.prompt_tokens_details.cache_write_tokens == 30_000
+        assert u_mixed_cache.initial_prompt_tokens == 99_000
+        assert u_mixed_cache.initial_cached_tokens == 80_000
         c_mixed = normalize_usage(u_mixed_cache, provider="antigravity-acp")
-        assert c_mixed.prompt_tokens == 99_000
+        assert c_mixed.prompt_tokens == 115_000
         assert c_mixed.cache_read_tokens == 80_000
-        assert c_mixed.cache_write_tokens == 19_000
-        assert c_mixed.input_tokens == 0
+        assert c_mixed.cache_write_tokens == 30_000
+        assert c_mixed.input_tokens == 5_000
+
+    def test_model_switch_clears_cached_context_window_across_all_paths(
+        self,
+        make_fake_agy: Any,
+    ) -> None:
+        import asyncio
+
+        import acp_protocol
+
+        # 1. Live session: Turn 1 on gemini-4-neon observes size=1,048,576; Turn 2 switches to
+        #    claude-opus-5-5 with no usage_update -> MUST NOT inherit 1,048,576 onto claude-opus-5-5!
+        fake = make_fake_agy(name="agy-ctx-clear-switch")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            r1 = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@usage_turn_meta"}],
+                stream=False,
+                _acp_session_id="sess-ctx-switch",
+            )
+            assert r1.usage.context_window == 1_048_576
+            r2 = client.chat.completions.create(
+                model="claude-opus-5-5",
+                messages=[
+                    {"role": "user", "content": "@@usage_turn_meta"},
+                    {"role": "assistant", "content": r1.choices[0].message.content},
+                    {"role": "user", "content": "@@usage_none"},
+                ],
+                stream=False,
+                _acp_session_id="sess-ctx-switch",
+            )
+            assert getattr(r2.usage, "context_window", None) is None
+        finally:
+            pool.shutdown_all_sync()
+
+        # 2. Legacy session/set_model path & server-pushed config_option_update model switch
+        async def _check_paths() -> None:
+            sess = acp_protocol.ACPSession("agy")
+            sess.session_id = "s-legacy"
+            sess.session_state = {
+                "models": {
+                    "currentModelId": "gemini-4-neon",
+                    "availableModels": [
+                        {"modelId": "gemini-4-neon"},
+                        {"modelId": "claude-opus-5-5"},
+                    ],
+                }
+            }
+            sess.context_window_size = 1_048_576
+            sess.usage = {"used": 500, "size": 1_048_576}
+
+            async def _fake_req(method: str, params: Any, timeout: Any = 60.0) -> dict[str, Any]:
+                del method, params, timeout
+                return {}
+
+            sess.request = _fake_req  # type: ignore[method-assign]
+            await sess._select_config("model", "claude-opus-5-5")
+            assert sess.context_window_size is None
+            assert sess.usage == {"used": 500}
+
+            # config_option_update changing model currentValue also clears cached size
+            sess.config_options = [
+                {"id": "model", "category": "model", "currentValue": "claude-opus-5-5", "options": []},
+            ]
+            sess.context_window_size = 200_000
+            sess.usage = {"size": 200_000}
+            sess._handle_session_update({
+                "sessionId": "s-legacy",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": []},
+                    ],
+                },
+            })
+            assert sess.context_window_size is None
+            assert sess.usage is None
+
+        asyncio.run(_check_paths())
 
 
 class TestCostContextWindowAndAccountUsage:

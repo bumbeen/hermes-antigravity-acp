@@ -209,6 +209,44 @@ class TestSessionStorePersistence:
         monkeypatch.setattr(Path, "chmod", orig_chmod)
         assert store.load("home-a", "sess-refused") is None
 
+    def test_delete_cas_guards_and_expired_load_do_not_clobber_newer_row(self, tmp_path: Path) -> None:
+        hermes_home = tmp_path / "cas-home"
+        store = session_store.SessionStore(hermes_home, max_age_seconds=3600.0)
+        now = time.time()
+        t1 = now - 100.0
+        t2 = now - 10.0
+
+        store.save(_make_record(acp_session_id="acp-old", last_used_at=t1))
+        store.save(_make_record(acp_session_id="acp-new", last_used_at=t2))
+
+        # Stale acp_session_id delete MUST NOT wipe the newer row
+        store.delete("home-a", "sess-1", expected_acp_session_id="acp-old")
+        loaded = store.load("home-a", "sess-1")
+        assert loaded is not None and loaded.acp_session_id == "acp-new"
+
+        # Matching acp_session_id with stale last_used_at MUST NOT wipe the newer row
+        store.delete("home-a", "sess-1", expected_acp_session_id="acp-new", expected_last_used_at=t1)
+        loaded2 = store.load("home-a", "sess-1")
+        assert loaded2 is not None and loaded2.acp_session_id == "acp-new"
+
+        # Matching both acp_session_id and last_used_at deletes cleanly
+        store.delete("home-a", "sess-1", expected_acp_session_id="acp-new", expected_last_used_at=t2)
+        assert store.load("home-a", "sess-1") is None
+
+        # Expired load deletes ONLY the exact expired row (CAS-guarded on acp_session_id + last_used_at)
+        expired_t = now - 7200.0
+        store.save(_make_record(session_id="sess-exp", acp_session_id="acp-exp", last_used_at=expired_t))
+        assert store.load("home-a", "sess-exp") is None
+        conn = sqlite3.connect(str(store.db_path))
+        try:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM acp_sessions WHERE home_key = ? AND session_id = ?",
+                ("home-a", "sess-exp"),
+            ).fetchone()[0]
+            assert cnt == 0
+        finally:
+            conn.close()
+
 
 class TestTranscriptFingerprint:
     def test_stability_and_mutation_detection(self) -> None:

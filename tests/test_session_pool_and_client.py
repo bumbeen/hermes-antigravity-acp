@@ -1920,12 +1920,12 @@ class TestPersistentResumeAndLiveModeSwitch:
         assert rec_before is not None
         assert rec_before.acp_session_id == "fake-sess-1"
 
-        deleted_keys: list[tuple[str, str]] = []
+        deleted_calls: list[tuple[str, str, dict[str, Any]]] = []
         orig_delete = session_store.SessionStore.delete
 
-        def _spy_delete(self_store: Any, hk: str, s_id: str) -> None:
-            deleted_keys.append((hk, s_id))
-            orig_delete(self_store, hk, s_id)
+        def _spy_delete(self_store: Any, hk: str, s_id: str, **kw: Any) -> None:
+            deleted_calls.append((hk, s_id, dict(kw)))
+            orig_delete(self_store, hk, s_id, **kw)
 
         start_calls: list[str | None] = []
         orig_start = acp_protocol.ACPSession.start_session
@@ -1955,7 +1955,13 @@ class TestPersistentResumeAndLiveModeSwitch:
             )
             t2 = r2.choices[0].message.content
             assert start_calls == ["fake-sess-1", None]
-            assert (home_key, sid) in deleted_keys
+            assert any(
+            hk == home_key
+            and s_id == sid
+            and kw.get("expected_acp_session_id") == "fake-sess-1"
+            and kw.get("expected_last_used_at") is not None
+            for hk, s_id, kw in deleted_calls
+        )
             assert "<prior_conversation_context>" in t2
             assert "Seed before hang" in t2
             assert "Turn 2 after resume failure" in t2
@@ -2387,3 +2393,193 @@ class TestMultimodalAndAttachmentParity:
         err_guard_blk = acp_client_mod._load_local_image_block(str(real_png), supports_images=True)
         assert err_guard_blk["type"] == "text"
         assert "safety check failed" in err_guard_blk["text"]
+
+    def test_acquire_session_serializes_concurrent_turns_and_handles_eviction(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+    ) -> None:
+        import config as plugin_config
+
+        fake = make_fake_agy(name="agy-acquire-serial")
+        pool = pool_mod.ACPSessionPool()
+        home_key = pool_mod.resolve_home_key(isolated_hermes_env["hermes_home"])
+        cwd = isolated_hermes_env["tmp_path"]
+        settings = plugin_config.PluginSettings()
+        events: list[str] = []
+
+        async def _run() -> None:
+            entered_first = asyncio.Event()
+            release_first = asyncio.Event()
+
+            async def _first() -> None:
+                async with pool.acquire_session(
+                    home_key=home_key,
+                    session_id="sess-concurrent",
+                    settings=settings,
+                    binary=str(fake["binary"]),
+                    cwd=cwd,
+                    system_prompt="sys",
+                    prior_messages=[],
+                ) as (pooled, _seed):
+                    assert pooled.in_use is True
+                    assert pooled.turn_lock.locked()
+                    events.append("first_acquired")
+                    entered_first.set()
+                    await release_first.wait()
+                    pooled.mark_committed(0, "reply-1")
+                    events.append("first_releasing")
+
+            async def _second() -> None:
+                await entered_first.wait()
+                events.append("second_waiting")
+                async with pool.acquire_session(
+                    home_key=home_key,
+                    session_id="sess-concurrent",
+                    settings=settings,
+                    binary=str(fake["binary"]),
+                    cwd=cwd,
+                    system_prompt="sys",
+                    prior_messages=[
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "reply-1"},
+                    ],
+                ) as (pooled2, seed2):
+                    events.append("second_acquired")
+                    assert seed2 is False  # Saw first's commit and reused the same session!
+                    assert pooled2.committed_history_count == 2
+                    assert pooled2.in_use is True
+
+            t1 = asyncio.create_task(_first())
+            t2 = asyncio.create_task(_second())
+            await asyncio.sleep(0.08)
+            assert "second_acquired" not in events  # Must wait on first's turn_lock!
+            release_first.set()
+            await asyncio.gather(t1, t2)
+            assert events.index("first_releasing") < events.index("second_acquired")
+
+        try:
+            pool.run_sync(_run(), timeout=15.0)
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_model_switch_runs_before_clamping_thinking_against_new_model_options(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-model-before-thinking")
+        pool = pool_mod.ACPSessionPool()
+        calls: list[tuple[str | None, str | None]] = []
+        orig_set_model = acp_protocol.ACPSession.set_model
+
+        async def _recording_set_model(
+            self_sess: acp_protocol.ACPSession,
+            model: str | None,
+            thinking: str | None = None,
+        ) -> None:
+            calls.append((model, thinking))
+            await orig_set_model(self_sess, model, thinking)
+            if model == "claude-opus-5-5":
+                # Simulate model switch narrowing advertised thought_level choices (no xhigh)
+                for opt in self_sess.config_options:
+                    if isinstance(opt, dict) and opt.get("category") == "thought_level":
+                        opt["options"] = [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"},
+                        ]
+                        opt["currentValue"] = "medium"
+
+        monkeypatch.setattr(acp_protocol.ACPSession, "set_model", _recording_set_model)
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            r1 = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "turn 1"}],
+                stream=False,
+                _acp_session_id="sess-order-check",
+                _acp_reasoning_config={"effort": "xhigh"},
+            )
+            calls.clear()
+            r2 = client.chat.completions.create(
+                model="claude-opus-5-5",
+                messages=[
+                    {"role": "user", "content": "turn 1"},
+                    {"role": "assistant", "content": r1.choices[0].message.content},
+                    {"role": "user", "content": "turn 2"},
+                ],
+                stream=False,
+                _acp_session_id="sess-order-check",
+                _acp_reasoning_config={"effort": "xhigh"},
+            )
+            assert r2.choices[0].message.content
+            # Model switch ran FIRST, then xhigh was clamped to "high" against new model's options!
+            assert calls == [("claude-opus-5-5", None), (None, "high")]
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_client_normalizes_model_aliases_and_preserves_aux_model_precedence(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import config as plugin_config
+
+        fake = make_fake_agy(name="agy-alias-norm")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            # Main turn with alias "OPUS" normalizes to "claude-opus-5-5"
+            resp = client.chat.completions.create(
+                model="OPUS",
+                messages=[{"role": "user", "content": "alias check"}],
+                stream=False,
+                _acp_session_id="sess-alias-1",
+            )
+            assert resp.model == "claude-opus-5-5"
+            log_main = fake["read_log"]()
+            model_sets = [
+                m["params"]["value"]
+                for m in log_main
+                if m.get("method") == "session/set_config_option" and m["params"].get("configId") == "model"
+            ]
+            assert "claude-opus-5-5" in model_sets
+
+            # Aux turn with settings.aux_model="hydrogen" overrides requested "neon" and normalizes
+            monkeypatch.setattr(
+                plugin_config,
+                "load_settings",
+                lambda *_a, **_kw: plugin_config.PluginSettings(
+                    allow_aux_calls=True,
+                    aux_model="hydrogen",
+                ),
+            )
+            aux_resp = client.chat.completions.create(
+                model="neon",
+                messages=[{"role": "user", "content": "aux title"}],
+                stream=False,
+                _acp_is_aux=True,
+            )
+            assert aux_resp.model == "gemini-4-hydrogen"
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_format_condensed_history_reserves_recent_budget_when_summary_is_huge(self) -> None:
+        from agent.context_compressor import SUMMARY_PREFIX
+
+        huge_summary = "SUMMARY_START " + ("x" * 10_000) + " SUMMARY_END"
+        prior = [
+            {"role": "user", "content": f"{SUMMARY_PREFIX}\n\n{huge_summary}"},
+            {"role": "user", "content": "OLD_TURN_DROP"},
+            {"role": "assistant", "content": "OLD_REPLY_DROP"},
+            {"role": "user", "content": "NEWEST_QUESTION_MUST_SURVIVE"},
+            {"role": "assistant", "content": "NEWEST_ANSWER_MUST_SURVIVE"},
+        ]
+        formatted = acp_client_mod.format_condensed_history(prior, max_chars=2000)
+        assert "SUMMARY_START" in formatted
+        assert "NEWEST_QUESTION_MUST_SURVIVE" in formatted
+        assert "NEWEST_ANSWER_MUST_SURVIVE" in formatted
+        # Inner body respects max_chars
+        inner = formatted.split("\n\n", 1)[1].rsplit("\n</prior_conversation_context>", 1)[0]
+        assert len(inner) <= 2000

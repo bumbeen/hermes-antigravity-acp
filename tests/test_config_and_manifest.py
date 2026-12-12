@@ -272,11 +272,71 @@ class TestBinaryAndWorkspaceDiscovery:
         assert plugin_config.resolve_agy_binary(plugin_config.PluginSettings(binary="./agy")) == str(cwd_agy)
 
     def test_resolve_extra_args(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(plugin_config, "_is_windows", lambda: False)
         monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ARGS", "--flag 'hello world' --verbose")
         assert plugin_config.resolve_extra_args() == ("--flag", "hello world", "--verbose")
 
         monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ARGS", "--unterminated 'quote")
         assert plugin_config.resolve_extra_args() == ()
+
+    def test_split_windows_args_and_resolve_extra_args_on_windows(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        assert plugin_config._split_windows_args(
+            r'--gemini-dir "C:\Users\Alice Smith\.gemini" --flag="a b" --plain C:\Tools\agy'
+        ) == [
+            "--gemini-dir",
+            r"C:\Users\Alice Smith\.gemini",
+            "--flag=a b",
+            "--plain",
+            r"C:\Tools\agy",
+        ]
+        assert plugin_config._split_windows_args(r'--msg "say \"hi\"" --dir "C:\App\\"') == [
+            "--msg",
+            'say "hi"',
+            "--dir",
+            "C:\\App\\",
+        ]
+        with pytest.raises(ValueError):
+            plugin_config._split_windows_args('--dir "C:\\unterminated')
+
+        monkeypatch.setattr(plugin_config, "_is_windows", lambda: True)
+        monkeypatch.setenv(
+            "HERMES_ANTIGRAVITY_ACP_ARGS",
+            r'--gemini-dir "C:\Users\Alice Smith\.gemini" --label="foo bar"',
+        )
+        assert plugin_config.resolve_extra_args() == (
+            "--gemini-dir",
+            r"C:\Users\Alice Smith\.gemini",
+            "--label=foo bar",
+        )
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ARGS", '--bad "unterminated')
+        assert plugin_config.resolve_extra_args() == ()
+
+    def test_shared_model_constants_and_normalize_single_source_of_truth(self) -> None:
+        import importlib.util
+        import sys
+
+        spec = importlib.util.spec_from_file_location(
+            "hermes_antigravity_acp_ssot_test",
+            PLUGIN_ROOT / "__init__.py",
+        )
+        assert spec is not None and spec.loader is not None
+        init_mod = importlib.util.module_from_spec(spec)
+        sys.modules["hermes_antigravity_acp_ssot_test"] = init_mod
+        spec.loader.exec_module(init_mod)
+
+        assert init_mod.FALLBACK_MODELS is init_mod._config.FALLBACK_MODELS
+        assert init_mod.MODEL_ALIASES is init_mod._config.MODEL_ALIASES
+        assert init_mod.REASONING_EFFORTS is init_mod._config.REASONING_EFFORTS
+        assert init_mod._normalize_model_id_value is init_mod._config.normalize_model_id_value
+        assert init_mod.FALLBACK_MODELS == plugin_config.FALLBACK_MODELS
+        assert init_mod.MODEL_ALIASES == plugin_config.MODEL_ALIASES
+        assert init_mod.REASONING_EFFORTS == plugin_config.REASONING_EFFORTS
+        assert plugin_config.normalize_model_id_value("neon") == "gemini-4-neon"
+        assert plugin_config.normalize_model_id_value("OPUS-high") == "claude-opus-5-5-high"
+        assert plugin_config.normalize_model_id_value("unknown") is None
 
     def test_resolve_workspace_dir_precedence(self, isolated_hermes_env: dict[str, Path]) -> None:
         tmp_path = isolated_hermes_env["tmp_path"]
@@ -322,37 +382,30 @@ class TestBinaryAndWorkspaceDiscovery:
 
         # Disabled setting returns () and creates nothing
         assert plugin_config.resolve_attachment_dirs(disabled, hermes_home, cwd) == ()
+        assert not (hermes_home / "attachments").exists()
         assert not (hermes_home / "cache").exists()
 
         # ensure_exists=False does not create directories on a fresh home
         assert plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd, ensure_exists=False) == ()
+        assert not (hermes_home / "attachments").exists()
         assert not (hermes_home / "cache").exists()
 
-        # Default (ensure_exists=True) auto-creates cache/documents, cache/images, cache/audio at 0700
+        # Default (ensure_exists=True) auto-creates attachments and cache/{documents,images,audio} at 0700
         fresh_resolved = plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd)
+        attachments = hermes_home / "attachments"
         docs = hermes_home / "cache" / "documents"
         images = hermes_home / "cache" / "images"
         audio = hermes_home / "cache" / "audio"
         assert fresh_resolved == (
-            str(docs.resolve()),
-            str(images.resolve()),
-            str(audio.resolve()),
-        )
-        for cache_dir in (docs, images, audio):
-            assert cache_dir.is_dir()
-            if os.name != "nt":
-                assert (cache_dir.stat().st_mode & 0o777) == 0o700
-
-        # Existing <hermes_home>/attachments is included first; symlinked dirs deduplicate
-        attachments = hermes_home / "attachments"
-        attachments.mkdir()
-        with_attachments = plugin_config.resolve_attachment_dirs(enabled, hermes_home, cwd)
-        assert with_attachments == (
             str(attachments.resolve()),
             str(docs.resolve()),
             str(images.resolve()),
             str(audio.resolve()),
         )
+        for cache_dir in (attachments, docs, images, audio):
+            assert cache_dir.is_dir()
+            if os.name != "nt":
+                assert (cache_dir.stat().st_mode & 0o777) == 0o700
 
         # Populated legacy dirs are honored via get_hermes_dir(home=other_home),
         # while an empty legacy dir stub does NOT shadow cache/<name>
@@ -369,6 +422,7 @@ class TestBinaryAndWorkspaceDiscovery:
 
         legacy_resolved = plugin_config.resolve_attachment_dirs(enabled, legacy_home, cwd)
         assert legacy_resolved == (
+            str((legacy_home / "attachments").resolve()),
             str(legacy_docs.resolve()),
             str((legacy_home / "cache" / "images").resolve()),
             str(legacy_audio.resolve()),

@@ -508,7 +508,9 @@ class TestCrashRecoveryInterruptsAndDiagnostics:
             assert exc_info.value.status_code == 503
             assert always_counter.read_text(encoding="utf-8").splitlines() == ["attempt", "attempt"]
 
-            # 3. Post-delta crash -> emits partial delta, MUST NOT retry (exactly 1 prompt), raises ACPError(503)
+            # 3. Post-delta crash -> emits partial delta, MUST NOT retry (exactly 1 prompt),
+            #    raises AntigravityMidTurnError with no status_code / cause / context so Hermes
+            #    classifies it as non-retryable and never falls back to another provider!
             after_counter = tmp_path / "after.attempts"
             stream = client.chat.completions.create(
                 model="gemini-4-neon",
@@ -517,16 +519,229 @@ class TestCrashRecoveryInterruptsAndDiagnostics:
                 _acp_session_id="sess-crash-after",
             )
             received_text: list[str] = []
-            with pytest.raises(acp_protocol.ACPError) as after_exc:
+            with pytest.raises(acp_client_mod.AntigravityMidTurnError) as after_exc:
                 for chunk in stream:
                     delta = chunk.choices[0].delta.content
                     if delta:
                         received_text.append(delta)
-            assert after_exc.value.status_code == 503
+            err = after_exc.value
+            assert getattr(err, "status_code", None) is None
+            assert err.__cause__ is None
+            assert err.__context__ is None
             assert "PARTIAL_BEFORE_CRASH" in "".join(received_text)
             assert after_counter.read_text(encoding="utf-8").splitlines() == ["attempt"]
+
+            from agent.error_classifier import _extract_status_code, classify_api_error as hermes_classify
+
+            _load_plugin_init()
+            assert _extract_status_code(err) is None
+            classified = hermes_classify(
+                err,
+                provider="antigravity-acp",
+                model="gemini-4-neon",
+            )
+            assert classified.reason.value == "server_error"
+            assert classified.retryable is False
+            assert classified.should_fallback is False
         finally:
             pool.shutdown_all_sync()
+
+    def test_mid_turn_error_wraps_aux_path_and_crash_retry_clears_stale_usage(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        fake = make_fake_agy(name="agy-midturn-aux-usage")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            monkeypatch.setattr(
+                plugin_config,
+                "load_settings",
+                lambda *_a, **_kw: plugin_config.PluginSettings(allow_aux_calls=True),
+            )
+
+            # 1. Aux path post-delta crash also raises AntigravityMidTurnError (not retryable 503)
+            aux_counter = tmp_path / "aux_after.attempts"
+            with pytest.raises(acp_client_mod.AntigravityMidTurnError) as aux_exc:
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen",
+                    messages=[{"role": "user", "content": f"@@crash_after_delta {aux_counter}"}],
+                    stream=False,
+                    _acp_is_aux=True,
+                )
+            assert aux_exc.value.__cause__ is None
+            assert aux_exc.value.__context__ is None
+
+            # 2. Pre-delta crash retry clears latest_usage accumulated during failed attempt 0
+            attempt_num = 0
+            orig_prompt = acp_protocol.ACPSession.prompt
+
+            async def _prompt_usage_then_crash(self_sess: Any, blocks: Any, **kw: Any) -> Any:
+                nonlocal attempt_num
+                attempt_num += 1
+                cb = kw.get("callbacks")
+                if attempt_num == 1:
+                    if cb and cb.on_usage:
+                        cb.on_usage({"inputTokens": 99_999, "outputTokens": 777, "totalTokens": 100_776})
+                    raise acp_protocol.ACPError("Antigravity ACP connection closed", status_code=503)
+                return await orig_prompt(self_sess, blocks, **kw)
+
+            monkeypatch.setattr(acp_protocol.ACPSession, "prompt", _prompt_usage_then_crash)
+            resp = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "@@usage_none"}],
+                stream=False,
+                _acp_session_id="sess-clear-usage-retry",
+            )
+            assert attempt_num == 2
+            assert resp.usage.prompt_tokens == 0
+            assert resp.usage.total_tokens < 1000
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_uncommitted_cancel_timeout_immediately_closes_session_and_reaper_reaps_needs_reset(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-uncommitted-close")
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            monkeypatch.setattr(
+                plugin_config,
+                "load_settings",
+                lambda *_a, **_kw: plugin_config.PluginSettings(turn_inactivity_timeout_seconds=1),
+            )
+
+            # 1. Timeout after prompt dispatch immediately evicts & closes the session (no 30-min linger)
+            orig_prompt = acp_protocol.ACPSession.prompt
+
+            async def _timeout_prompt(self_sess: Any, blocks: Any, **kw: Any) -> Any:
+                del self_sess, blocks, kw
+                raise acp_protocol.ACPError("Antigravity turn timed out after 1s of inactivity")
+
+            monkeypatch.setattr(acp_protocol.ACPSession, "prompt", _timeout_prompt)
+            with pytest.raises(acp_protocol.ACPError, match="timed out"):
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": "hang"}],
+                    stream=False,
+                    _acp_session_id="sess-timeout-close",
+                )
+            assert pool.list_session_keys() == []
+
+            # 2. _reap_idle_sessions reaps an idle session with needs_reset=True even before TTL
+            monkeypatch.setattr(acp_protocol.ACPSession, "prompt", orig_prompt)
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=False,
+                _acp_session_id="sess-reap-reset",
+            )
+            keys = pool.list_session_keys()
+            assert len(keys) == 1
+            key = keys[0]
+            sess = pool._sessions[key]
+            sess.needs_reset = True
+            sess.touch()  # Fresh monotonic timestamp (well under 1800s TTL)
+            pool.run_sync(pool._reap_idle_sessions(), timeout=5.0)
+            assert pool.list_session_keys() == []
+            assert not sess.acp.is_alive
+
+            # 3. aclose_session(..., expected=old_sess) does NOT close a newer replacement session
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "hello again"}],
+                stream=False,
+                _acp_session_id="sess-expected-guard",
+            )
+            new_key = pool.list_session_keys()[0]
+            current_sess = pool._sessions[new_key]
+            pool.run_sync(
+                pool.aclose_session(new_key[0], new_key[1], expected=sess),
+                timeout=5.0,
+            )
+            assert pool._sessions.get(new_key) is current_sess
+            assert current_sess.acp.is_alive
+        finally:
+            pool.shutdown_all_sync()
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group drain test")
+    def test_posix_terminate_process_tree_and_close_drain_surviving_grandchildren(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        grandchild_pid_file = tmp_path / "grandchild.pid"
+        script = (
+            "import subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(grandchild_pid_file)!r}, 'w').write(str(p.pid))\n"
+        )
+
+        async def _run() -> None:
+            proc = await process_supervisor.spawn_agy_process(
+                [sys.executable, "-c", script],
+                cwd=tmp_path,
+                env=process_supervisor.build_clean_agy_env(),
+            )
+            await proc.wait()
+            assert proc.returncode == 0
+            deadline = time.monotonic() + 2.0
+            while not grandchild_pid_file.is_file() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+            # Grandchild is still alive even though leader exited (proc.returncode is not None)!
+            os.kill(gc_pid, 0)
+
+            # ACPSession.close() in proc.returncode is not None branch drains the PGID
+            sess = acp_protocol.ACPSession("agy")
+            sess.proc = proc
+            await sess.close()
+
+            # Grandchild must now be gone and leader PID unregistered
+            dead_deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < dead_deadline:
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                await asyncio.sleep(0.02)
+            assert not alive, f"surviving grandchild {gc_pid} was not drained"
+            assert not process_supervisor._is_live_pid(proc.pid)
+
+            # Untracked PGID must never be signaled by _drain_posix_pgid
+            await process_supervisor._drain_posix_pgid(os.getpgrp(), grace_seconds=0.1)
+
+        asyncio.run(_run())
+
+    def test_windows_client_init_defers_posix_shlex_args_to_windows_splitter(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import shlex
+
+        raw_env = r'--gemini-dir "C:\Users\Alice Smith\.gemini" --flag="a b"'
+        monkeypatch.setattr(plugin_config, "_is_windows", lambda: True)
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ARGS", raw_env)
+
+        # Hermes passes shlex.split(raw_env, posix=True) into args=... on Windows
+        mangled_args = shlex.split(raw_env, posix=True)
+        client = acp_client_mod.AntigravityACPClient(command="agy", args=mangled_args)
+        assert client._extra_args is None
+        assert plugin_config.resolve_extra_args() == (
+            "--gemini-dir",
+            r"C:\Users\Alice Smith\.gemini",
+            "--flag=a b",
+        )
+
+        # Explicit non-env custom args are still honored verbatim
+        custom_client = acp_client_mod.AntigravityACPClient(command="agy", args=("--custom", "val"))
+        assert custom_client._extra_args == ("--custom", "val")
 
     def test_user_stop_interrupt_raises_interrupted_error_for_hermes_agent(
         self,

@@ -380,8 +380,10 @@ class SessionStore:
                     with suppress(sqlite3.Error, OSError):
                         with conn:
                             conn.execute(
-                                "DELETE FROM acp_sessions WHERE home_key = ? AND session_id = ?",
-                                (home_key, session_id),
+                                "DELETE FROM acp_sessions "
+                                "WHERE home_key = ? AND session_id = ? "
+                                "AND acp_session_id = ? AND last_used_at = ?",
+                                (home_key, session_id, record.acp_session_id, record.last_used_at),
                             )
                     return None
                 return record
@@ -469,7 +471,14 @@ class SessionStore:
         except (sqlite3.Error, OSError, ValueError) as exc:
             logger.debug("antigravity-acp: session store save failed (%s): %s", self.db_path, exc)
 
-    def delete(self, home_key: str, session_id: str) -> None:
+    def delete(
+        self,
+        home_key: str,
+        session_id: str,
+        *,
+        expected_acp_session_id: str | None = None,
+        expected_last_used_at: float | None = None,
+    ) -> None:
         """Delete one persisted mapping if present (graceful no-op on error)."""
         if not home_key or not session_id:
             return
@@ -478,11 +487,16 @@ class SessionStore:
             if conn is None:
                 return
             try:
+                sql = "DELETE FROM acp_sessions WHERE home_key = ? AND session_id = ?"
+                params: list[Any] = [home_key, session_id]
+                if expected_acp_session_id is not None:
+                    sql += " AND acp_session_id = ?"
+                    params.append(expected_acp_session_id)
+                if expected_last_used_at is not None:
+                    sql += " AND last_used_at = ?"
+                    params.append(float(expected_last_used_at))
                 with conn:
-                    conn.execute(
-                        "DELETE FROM acp_sessions WHERE home_key = ? AND session_id = ?",
-                        (home_key, session_id),
-                    )
+                    conn.execute(sql, tuple(params))
             finally:
                 conn.close()
         except (sqlite3.Error, OSError) as exc:

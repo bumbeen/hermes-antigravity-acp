@@ -8,6 +8,7 @@ servers) without reimplementing any Hermes handler.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 import copy
 import hashlib
 import importlib
@@ -537,13 +538,64 @@ def _live_mcp_definitions(
 
 def _bare_mcp_tool(server: str, tool: Any) -> str:
     cleaned = str(tool or "").strip()
-    prefix = f"{server}__"
-    if cleaned.startswith(prefix):
-        return cleaned[len(prefix):]
-    full_prefix = f"{HERMES_MCP_PREFIX}{server}__"
-    if cleaned.startswith(full_prefix):
-        return cleaned[len(full_prefix):]
+    sanitized = _sanitize_mcp_component(server)
+    for prefix in (
+        f"{HERMES_MCP_PREFIX}{server}__",
+        f"{HERMES_MCP_PREFIX}{sanitized}__",
+        f"{server}__",
+        f"{sanitized}__",
+    ):
+        if cleaned.startswith(prefix):
+            return cleaned[len(prefix):]
     return cleaned
+
+
+def _resolve_mcp_tool_name(
+    server: str,
+    raw_tool: Any,
+    available: Mapping[str, Any],
+) -> str:
+    """Resolve *raw_tool* against *available*, preferring an exact match before stripping prefixes."""
+    cleaned = str(raw_tool or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned in available:
+        return cleaned
+    sanitized = _sanitize_mcp_component(server)
+    for prefix in (
+        f"{HERMES_MCP_PREFIX}{server}__",
+        f"{HERMES_MCP_PREFIX}{sanitized}__",
+        f"{server}__",
+        f"{sanitized}__",
+    ):
+        if cleaned.startswith(prefix):
+            candidate = cleaned[len(prefix):]
+            if candidate in available:
+                return candidate
+    return _bare_mcp_tool(server, cleaned)
+
+
+def _lookup_parked_mcp_tool(tool_name: str) -> str | None:
+    """Return the owning MCP server name for a parked tool in scope, or None."""
+    lookup_fn = None
+    with suppress(Exception):
+        import tools.mcp as tools_mcp
+
+        candidate = getattr(tools_mcp, "lookup_parked_mcp_tool", None)
+        if callable(candidate):
+            lookup_fn = candidate
+    if lookup_fn is None:
+        with suppress(Exception):
+            from tools.mcp.manager import lookup_parked_mcp_tool
+
+            if callable(lookup_parked_mcp_tool):
+                lookup_fn = lookup_parked_mcp_tool
+    if lookup_fn is None:
+        return None
+    with suppress(Exception):
+        owner = lookup_fn(tool_name)
+        return str(owner) if isinstance(owner, str) and owner else None
+    return None
 
 
 def _mcp_bridge_specs(
@@ -1121,7 +1173,7 @@ def _dispatch_mcp_list(arguments: dict[str, Any], settings: Any, agent: Any = No
     if tool:
         matches: list[dict[str, Any]] = []
         for srv_name, tools in live.items():
-            bare = _bare_mcp_tool(srv_name, tool)
+            bare = _resolve_mcp_tool_name(srv_name, tool, tools)
             if bare in tools:
                 fn = tools[bare]
                 matches.append({
@@ -1182,12 +1234,32 @@ def _dispatch_mcp_call(
     if not server or server not in configured:
         return {"error": f"{server!r} is not a configured bridged MCP server"}
 
-    bare_tool = _bare_mcp_tool(server, arguments.get("tool"))
-    if not bare_tool:
+    raw_tool = str(arguments.get("tool") or "").strip()
+    if not raw_tool:
         return {"error": "Missing required 'tool' argument for mcp_call"}
 
     allowed_tools = bridged_mcp_names(registry, (server,)).get(server, {})
+    bare_tool = _resolve_mcp_tool_name(server, raw_tool, allowed_tools)
+    if not bare_tool:
+        return {"error": "Missing required 'tool' argument for mcp_call"}
+
     registry_name = allowed_tools.get(bare_tool)
+    if registry_name is None:
+        parked_candidates: list[str] = [raw_tool]
+        stripped_candidate = _bare_mcp_tool(server, raw_tool)
+        if stripped_candidate and stripped_candidate not in parked_candidates:
+            parked_candidates.append(stripped_candidate)
+        for candidate in parked_candidates:
+            if not candidate or candidate in NEVER_BRIDGED:
+                continue
+            candidate_reg = _mcp_prefixed_name(server, candidate)
+            if not candidate_reg or candidate_reg in NEVER_BRIDGED:
+                continue
+            if _lookup_parked_mcp_tool(candidate_reg) == server:
+                bare_tool = candidate
+                registry_name = candidate_reg
+                break
+
     if registry_name is None:
         if not allowed_tools:
             return {

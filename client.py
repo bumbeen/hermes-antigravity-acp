@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shlex
 import stat
 import sys
 import threading
@@ -125,6 +126,10 @@ class AntigravityAuxDisabled(RuntimeError):
 
 class AntigravityTurnCancelled(RuntimeError):
     """Raised when an active Antigravity ACP turn is cancelled."""
+
+
+class AntigravityMidTurnError(RuntimeError):
+    """Raised when a non-auth ACP error occurs after output was already emitted."""
 
 
 class _Obj(SimpleNamespace):
@@ -856,15 +861,32 @@ def format_condensed_history(
             + 2 * (count - 1)
         )
 
+    def _truncate_text(text: str, budget: int) -> str:
+        if budget <= 0:
+            return ""
+        if len(text) <= budget:
+            return text
+        suffix = "\n... [truncated]"
+        if budget > len(suffix):
+            return text[: budget - len(suffix)].rstrip() + suffix
+        return text[:budget]
+
     if summary_entry is not None:
-        while entries and _joined_len(summary_entry, entries) > max_chars:
-            entries.pop(0)
-        if not entries and len(summary_entry) > max_chars:
-            suffix = "\n... [truncated]"
-            if max_chars > len(suffix):
-                summary_entry = summary_entry[: max_chars - len(suffix)].rstrip() + suffix
-            else:
-                summary_entry = summary_entry[:max_chars]
+        if entries:
+            recent_reserve = min(_joined_len(None, entries) + 2, max_chars // 4)
+            summary_budget = max(0, max_chars - recent_reserve)
+            if len(summary_entry) > summary_budget:
+                summary_entry = _truncate_text(summary_entry, summary_budget)
+            while len(entries) > 1 and _joined_len(summary_entry, entries) > max_chars:
+                entries.pop(0)
+            if _joined_len(summary_entry, entries) > max_chars:
+                entry_budget = max(0, max_chars - len(summary_entry) - 2)
+                if entry_budget > 0:
+                    entries[0] = _truncate_text(entries[0], entry_budget)
+                else:
+                    entries.clear()
+        elif len(summary_entry) > max_chars:
+            summary_entry = _truncate_text(summary_entry, max_chars)
         body = "\n\n".join([summary_entry, *entries])
     else:
         while len(entries) > 1 and _joined_len(None, entries) > max_chars:
@@ -1115,13 +1137,17 @@ def _build_usage_obj(
         prompt_tokens = cached_total
 
     # On multi-tool-call turns, agy's turnUsage sums input/cached tokens across
-    # internal model steps while `used` reflects the true context fill. Clamp
-    # prompt_tokens (and cache buckets) to the true context fill so Hermes does
-    # not trigger spurious compaction.
+    # internal model steps while `used` reflects the true context fill. Keep
+    # aggregate totals intact for Hermes session/cost accounting, and expose
+    # true context fill via `initial_prompt_tokens` / `initial_cached_tokens`
+    # so ContextCompressor and context meters never trigger spurious compaction.
+    initial_prompt_tokens: int | None = None
+    initial_cached_tokens: int | None = None
     if raw_used is not None and raw_used > 0:
-        prompt_tokens = min(prompt_tokens, max(0, int(raw_used) - completion_tokens))
-        cached_read = min(cached_read, prompt_tokens)
-        cached_write = min(cached_write, max(0, prompt_tokens - cached_read))
+        context_fill = max(0, int(raw_used) - completion_tokens)
+        if prompt_tokens > context_fill:
+            initial_prompt_tokens = min(prompt_tokens, max(1, context_fill))
+            initial_cached_tokens = min(cached_read, initial_prompt_tokens)
 
     if raw_total is not None:
         total_tokens = raw_total
@@ -1133,6 +1159,9 @@ def _build_usage_obj(
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
     }
+    if initial_prompt_tokens is not None:
+        payload["initial_prompt_tokens"] = initial_prompt_tokens
+        payload["initial_cached_tokens"] = initial_cached_tokens
     prompt_details: dict[str, int] = {}
     if cached_read > 0:
         prompt_details["cached_tokens"] = cached_read
@@ -1943,6 +1972,12 @@ class AntigravityACPClient:
             extra_from_cmd = ()
 
         explicit_args = tuple(str(a) for a in (args or ()) if str(a))
+        if not extra_from_cmd and _config._is_windows():
+            raw_env_args = os.environ.get("HERMES_ANTIGRAVITY_ACP_ARGS", "").strip()
+            if raw_env_args:
+                with suppress(ValueError):
+                    if explicit_args == tuple(shlex.split(raw_env_args, posix=True)):
+                        explicit_args = ()
         combined_args = (*extra_from_cmd, *explicit_args)
         # Treat bare ("acp",) from ProviderProfile.process_args as default so
         # HERMES_ANTIGRAVITY_ACP_ARGS still applies when no custom args were given.
@@ -2058,9 +2093,14 @@ class AntigravityACPClient:
 
         requested_model = str(kwargs.get("model") or "").strip()
         if is_aux:
-            effective_model = settings.aux_model or requested_model or settings.default_model or None
+            raw_effective = settings.aux_model or requested_model or settings.default_model or ""
         else:
-            effective_model = requested_model or settings.default_model or None
+            raw_effective = requested_model or settings.default_model or ""
+        effective_model = (
+            (_config.normalize_model_id_value(raw_effective) or raw_effective)
+            if raw_effective
+            else None
+        )
         display_model = effective_model or requested_model or "antigravity-acp"
 
         thinking = _extract_requested_thinking(kwargs, settings.default_thinking)
@@ -2262,24 +2302,26 @@ class AntigravityACPClient:
                 nonlocal emitted_any_output
                 if _is_cancelled():
                     return
-                emitted_any_output = True
                 redacted_message = _redact_text_for_display(message) if message else ""
-                if not redacted_message:
-                    return
-                display_name = tool_display_names.get(call_id) or _resolve_display_tool_name(tool_name, meta)
-                tool_display_names[call_id] = display_name
-                display_args = build_display_tool_args(display_name, redacted_message, meta)
                 progress_kw: dict[str, Any] = {"tool_call_id": call_id}
+                has_numeric = False
                 if isinstance(meta, Mapping):
                     for key in ("progress", "total", "percent"):
                         if key in meta and meta[key] is not None:
                             progress_kw[key] = meta[key]
+                            has_numeric = True
+                if not redacted_message and not has_numeric:
+                    return
+                emitted_any_output = True
+                display_name = tool_display_names.get(call_id) or _resolve_display_tool_name(tool_name, meta)
+                tool_display_names[call_id] = display_name
+                display_args = build_display_tool_args(display_name, redacted_message, meta)
                 _invoke_tool_progress_callback(
                     turn_ctx,
                     agent,
                     "tool.progress",
                     display_name,
-                    redacted_message,
+                    redacted_message or None,
                     display_args,
                     **progress_kw,
                 )
@@ -2443,224 +2485,237 @@ class AntigravityACPClient:
                     )
                 else:
                     for attempt in range(2):
-                        pooled, needs_history_seed = await pool.ensure_session(
-                            home_key=home_key,
-                            session_id=session_id,
-                            settings=settings,
-                            binary=binary,
-                            cwd=cwd,
-                            system_prompt=system_prompt,
-                            prior_messages=prior_messages,
-                            model=effective_model,
-                            thinking=None,  # Clamped below against live configOptions.
-                            mode=settings.default_mode,
-                            extra_args=self._extra_args,
-                            agent=agent,
-                            hermes_home=hermes_home,
-                            turn_ctx=turn_ctx,
-                        )
                         retrying_crash = False
-                        async with pooled.turn_lock:
-                            pooled.in_use = True
-                            pooled.acp.prepare_for_turn()
-                            turn.attach_session(pooled.acp)
-                            approved_ask_calls = _bridge_tools.TurnApprovalTracker()
-                            session_meta: dict[str, Any] = {
-                                "session_id": session_id,
-                                "task_id": (
-                                    getattr(agent, "_current_task_id", None)
-                                    or getattr(agent, "task_id", None)
-                                    or session_id
-                                ),
-                                "_approved_ask_calls": approved_ask_calls,
-                            }
-                            pooled.bridge.set_turn_context(turn_ctx, agent, session_meta)
-                            with suppress(Exception):
-                                await pooled.arefresh_catalog(agent, turn_ctx)
-
-                            loop = asyncio.get_running_loop()
-                            label_servers = (
-                                _config.BRIDGE_SERVER_NAME,
-                                *pooled.extra_servers,
-                                *settings.auto_approve_servers,
-                                *settings.bridged_mcp_servers,
-                            )
-                            # Pass extra_servers=() to make_permission_policy because it already
-                            # reads settings.auto_approve_servers; extra_mcp_servers should NOT
-                            # auto-approve unless explicitly listed in auto_approve_servers.
-                            # Pass known_servers=label_servers to prevent legacy prefix collisions.
-                            auto_policy = _permissions.make_permission_policy(
-                                settings,
-                                lambda: pooled.get_catalog_snapshot(agent),
-                                bridge_server_name=_config.BRIDGE_SERVER_NAME,
-                                extra_servers=(),
-                                known_servers=label_servers,
-                            )
-
-                            async def _interactive_perm(
-                                call: dict[str, Any],
-                                options: list[dict[str, Any]],
-                            ) -> str | None:
-                                chosen = await loop.run_in_executor(
-                                    None,
-                                    lambda: turn_ctx.copy().run(
-                                        _permissions.escalate_permission_sync,
-                                        call,
-                                        options,
-                                        agent,
-                                        allowed_servers=label_servers,
-                                        cwd=pooled.cwd,
+                        prompt_dispatched = False
+                        committed = False
+                        acquired_pooled: _session_pool.PooledACPSession | None = None
+                        try:
+                            async with pool.acquire_session(
+                                home_key=home_key,
+                                session_id=session_id,
+                                settings=settings,
+                                binary=binary,
+                                cwd=cwd,
+                                system_prompt=system_prompt,
+                                prior_messages=prior_messages,
+                                model=effective_model,
+                                thinking=None,  # Clamped below against live configOptions.
+                                mode=settings.default_mode,
+                                extra_args=self._extra_args,
+                                agent=agent,
+                                hermes_home=hermes_home,
+                                turn_ctx=turn_ctx,
+                            ) as (pooled, needs_history_seed):
+                                acquired_pooled = pooled
+                                pooled.acp.prepare_for_turn()
+                                turn.attach_session(pooled.acp)
+                                approved_ask_calls = _bridge_tools.TurnApprovalTracker()
+                                session_meta: dict[str, Any] = {
+                                    "session_id": session_id,
+                                    "task_id": (
+                                        getattr(agent, "_current_task_id", None)
+                                        or getattr(agent, "task_id", None)
+                                        or session_id
                                     ),
+                                    "_approved_ask_calls": approved_ask_calls,
+                                }
+                                pooled.bridge.set_turn_context(turn_ctx, agent, session_meta)
+                                with suppress(Exception):
+                                    await pooled.arefresh_catalog(agent, turn_ctx)
+
+                                loop = asyncio.get_running_loop()
+                                label_servers = (
+                                    _config.BRIDGE_SERVER_NAME,
+                                    *pooled.extra_servers,
+                                    *settings.auto_approve_servers,
+                                    *settings.bridged_mcp_servers,
                                 )
-                                if isinstance(chosen, str) and chosen:
-                                    flat_opts = _permissions._flatten_options(options)
-                                    chosen_opt = next(
-                                        (o for o in flat_opts if o.get("optionId") == chosen),
+                                # Pass extra_servers=() to make_permission_policy because it already
+                                # reads settings.auto_approve_servers; extra_mcp_servers should NOT
+                                # auto-approve unless explicitly listed in auto_approve_servers.
+                                # Pass known_servers=label_servers to prevent legacy prefix collisions.
+                                auto_policy = _permissions.make_permission_policy(
+                                    settings,
+                                    lambda: pooled.get_catalog_snapshot(agent),
+                                    bridge_server_name=_config.BRIDGE_SERVER_NAME,
+                                    extra_servers=(),
+                                    known_servers=label_servers,
+                                )
+
+                                async def _interactive_perm(
+                                    call: dict[str, Any],
+                                    options: list[dict[str, Any]],
+                                ) -> str | None:
+                                    chosen = await loop.run_in_executor(
                                         None,
+                                        lambda: turn_ctx.copy().run(
+                                            _permissions.escalate_permission_sync,
+                                            call,
+                                            options,
+                                            agent,
+                                            allowed_servers=label_servers,
+                                            cwd=pooled.cwd,
+                                        ),
                                     )
-                                    if chosen_opt is not None and chosen_opt.get("kind") == "allow_once":
-                                        mcp = _permissions.extract_mcp_call(call, known_servers=label_servers)
-                                        if mcp is not None and mcp[0] == _config.BRIDGE_SERVER_NAME:
-                                            approved_ask_calls.record(mcp[0], mcp[1])
-                                return chosen
-
-                            async def _elicit(params: dict[str, Any]) -> dict[str, Any]:
-                                return await loop.run_in_executor(
-                                    None,
-                                    lambda: turn_ctx.copy().run(
-                                        _permissions.handle_elicitation_sync,
-                                        params,
-                                        agent,
-                                    ),
-                                )
-
-                            pooled.bind_turn_handlers(
-                                auto_permission=auto_policy,
-                                interactive_permission=_interactive_perm,
-                                elicitation_handler=_elicit,
-                            )
-                            prompt_dispatched = False
-                            committed = False
-                            try:
-                                if _is_cancelled() or pooled.acp._turn_cancelled:
-                                    raise _make_cancel_exc()
-
-                                await pooled.acp.set_mode(settings.default_mode)
-
-                                if _is_cancelled() or pooled.acp._turn_cancelled:
-                                    raise _make_cancel_exc()
-
-                                clamped_thinking = _clamp_thinking_for_session(pooled.acp, thinking)
-                                if effective_model or clamped_thinking:
-                                    await pooled.acp.set_model(effective_model, clamped_thinking)
-
-                                if _is_cancelled() or pooled.acp._turn_cancelled:
-                                    raise _make_cancel_exc()
-
-                                content_blocks = message_to_acp_blocks(
-                                    current_msg.get("content"),
-                                    supports_images=pooled.acp.supports_images,
-                                    supports_audio=pooled.acp.supports_audio,
-                                    supports_embedded_context=pooled.acp.supports_embedded_context,
-                                )
-                                if needs_history_seed and prior_messages:
-                                    seeded = format_condensed_history(prior_messages)
-                                    if seeded:
-                                        content_blocks = [
-                                            {"type": "text", "text": seeded},
-                                            *content_blocks,
-                                        ]
-
-                                if _is_cancelled() or pooled.acp._turn_cancelled:
-                                    raise _make_cancel_exc()
-
-                                prompt_dispatched = True
-                                pooled.needs_reset = True
-                                turn_result = await pooled.acp.prompt(
-                                    content_blocks,
-                                    callbacks=callbacks,
-                                    inactivity_timeout=settings.turn_inactivity_timeout_seconds,
-                                    keepalive_interval=10.0,
-                                    cancel_check=_is_cancelled,
-                                )
-                                if not _is_cancelled() and not turn_result.interrupted:
-                                    full_text = "".join(emitted_text_parts) or turn_result.text
-                                    committed_user_msg: dict[str, Any] = {
-                                        "role": current_msg.get("role") or "user",
-                                        "content": current_msg.get("content"),
-                                    }
-                                    if current_msg.get("tool_calls"):
-                                        committed_user_msg["tool_calls"] = current_msg["tool_calls"]
-                                    if current_msg.get("name"):
-                                        committed_user_msg["name"] = current_msg["name"]
-                                    if current_msg.get("tool_call_id"):
-                                        committed_user_msg["tool_call_id"] = current_msg["tool_call_id"]
-                                    next_transcript_fp = _session_store.transcript_fingerprint([
-                                        *prior_messages,
-                                        committed_user_msg,
-                                        {"role": "assistant", "content": full_text},
-                                    ])
-                                    pooled.mark_committed(
-                                        len(prior_messages),
-                                        full_text,
-                                        transcript_fp=next_transcript_fp,
-                                    )
-                                    pooled.needs_reset = False
-                                    committed = True
-                                    if settings.persist_sessions and pooled.acp_session_id:
-                                        now = time.time()
-                                        record = _session_store.SessionRecord(
-                                            home_key=home_key,
-                                            session_id=session_id,
-                                            acp_session_id=pooled.acp_session_id,
-                                            binary=pooled.binary,
-                                            gemini_dir=settings.gemini_dir,
-                                            cwd=str(pooled.cwd),
-                                            config_fp=pooled.config_fp,
-                                            system_prompt_fp=pooled.system_prompt_fp,
-                                            committed_history_count=pooled.committed_history_count,
-                                            committed_transcript_fp=pooled.committed_transcript_fp,
-                                            committed_last_assistant_fp=pooled.committed_last_assistant_fp,
-                                            created_at=now,
-                                            last_used_at=now,
+                                    if isinstance(chosen, str) and chosen:
+                                        flat_opts = _permissions._flatten_options(options)
+                                        chosen_opt = next(
+                                            (o for o in flat_opts if o.get("optionId") == chosen),
+                                            None,
                                         )
-                                        await asyncio.to_thread(
-                                            _session_store.SessionStore(hermes_home).save,
-                                            record,
-                                        )
-                            except BaseException as exc:
-                                if (
-                                    attempt == 0
-                                    and not emitted_any_output
-                                    and not _is_cancelled()
-                                    and _is_transient_transport_crash(exc)
-                                ):
-                                    logger.warning(
-                                        "antigravity-acp: transient ACP transport crash before first "
-                                        "output on session %s (%s); closing dead session and retrying once",
-                                        session_id,
-                                        exc,
+                                        if chosen_opt is not None and chosen_opt.get("kind") == "allow_once":
+                                            mcp = _permissions.extract_mcp_call(call, known_servers=label_servers)
+                                            if mcp is not None and mcp[0] == _config.BRIDGE_SERVER_NAME:
+                                                approved_ask_calls.record(mcp[0], mcp[1])
+                                    return chosen
+
+                                async def _elicit(params: dict[str, Any]) -> dict[str, Any]:
+                                    return await loop.run_in_executor(
+                                        None,
+                                        lambda: turn_ctx.copy().run(
+                                            _permissions.handle_elicitation_sync,
+                                            params,
+                                            agent,
+                                        ),
                                     )
-                                    retrying_crash = True
-                                else:
-                                    raise
-                            finally:
-                                if prompt_dispatched and not committed:
+
+                                pooled.bind_turn_handlers(
+                                    auto_permission=auto_policy,
+                                    interactive_permission=_interactive_perm,
+                                    elicitation_handler=_elicit,
+                                )
+                                try:
+                                    if _is_cancelled() or pooled.acp._turn_cancelled:
+                                        raise _make_cancel_exc()
+
+                                    await pooled.acp.set_mode(settings.default_mode)
+
+                                    if _is_cancelled() or pooled.acp._turn_cancelled:
+                                        raise _make_cancel_exc()
+
+                                    if effective_model:
+                                        await pooled.acp.set_model(effective_model)
+                                    if _is_cancelled() or pooled.acp._turn_cancelled:
+                                        raise _make_cancel_exc()
+                                    clamped_thinking = _clamp_thinking_for_session(pooled.acp, thinking)
+                                    if clamped_thinking:
+                                        await pooled.acp.set_model(None, clamped_thinking)
+
+                                    if _is_cancelled() or pooled.acp._turn_cancelled:
+                                        raise _make_cancel_exc()
+
+                                    content_blocks = message_to_acp_blocks(
+                                        current_msg.get("content"),
+                                        supports_images=pooled.acp.supports_images,
+                                        supports_audio=pooled.acp.supports_audio,
+                                        supports_embedded_context=pooled.acp.supports_embedded_context,
+                                    )
+                                    if needs_history_seed and prior_messages:
+                                        seeded = format_condensed_history(prior_messages)
+                                        if seeded:
+                                            content_blocks = [
+                                                {"type": "text", "text": seeded},
+                                                *content_blocks,
+                                            ]
+
+                                    if _is_cancelled() or pooled.acp._turn_cancelled:
+                                        raise _make_cancel_exc()
+
+                                    prompt_dispatched = True
                                     pooled.needs_reset = True
-                                    if settings.persist_sessions and not retrying_crash:
-                                        await asyncio.to_thread(
-                                            _session_store.SessionStore(hermes_home).delete,
-                                            home_key,
-                                            session_id,
+                                    turn_result = await pooled.acp.prompt(
+                                        content_blocks,
+                                        callbacks=callbacks,
+                                        inactivity_timeout=settings.turn_inactivity_timeout_seconds,
+                                        keepalive_interval=10.0,
+                                        cancel_check=_is_cancelled,
+                                    )
+                                    if not _is_cancelled() and not turn_result.interrupted:
+                                        full_text = "".join(emitted_text_parts) or turn_result.text
+                                        committed_user_msg: dict[str, Any] = {
+                                            "role": current_msg.get("role") or "user",
+                                            "content": current_msg.get("content"),
+                                        }
+                                        if current_msg.get("tool_calls"):
+                                            committed_user_msg["tool_calls"] = current_msg["tool_calls"]
+                                        if current_msg.get("name"):
+                                            committed_user_msg["name"] = current_msg["name"]
+                                        if current_msg.get("tool_call_id"):
+                                            committed_user_msg["tool_call_id"] = current_msg["tool_call_id"]
+                                        next_transcript_fp = _session_store.transcript_fingerprint([
+                                            *prior_messages,
+                                            committed_user_msg,
+                                            {"role": "assistant", "content": full_text},
+                                        ])
+                                        pooled.mark_committed(
+                                            len(prior_messages),
+                                            full_text,
+                                            transcript_fp=next_transcript_fp,
                                         )
-                                pooled.clear_turn_handlers()
-                                pooled.bridge.clear_turn_context()
-                                pooled.in_use = False
-                                pooled.touch()
+                                        pooled.needs_reset = False
+                                        committed = True
+                                        if settings.persist_sessions and pooled.acp_session_id:
+                                            now = time.time()
+                                            record = _session_store.SessionRecord(
+                                                home_key=home_key,
+                                                session_id=session_id,
+                                                acp_session_id=pooled.acp_session_id,
+                                                binary=pooled.binary,
+                                                gemini_dir=settings.gemini_dir,
+                                                cwd=str(pooled.cwd),
+                                                config_fp=pooled.config_fp,
+                                                system_prompt_fp=pooled.system_prompt_fp,
+                                                committed_history_count=pooled.committed_history_count,
+                                                committed_transcript_fp=pooled.committed_transcript_fp,
+                                                committed_last_assistant_fp=pooled.committed_last_assistant_fp,
+                                                created_at=now,
+                                                last_used_at=now,
+                                            )
+                                            await asyncio.to_thread(
+                                                _session_store.SessionStore(hermes_home).save,
+                                                record,
+                                            )
+                                except BaseException as exc:
+                                    if (
+                                        attempt == 0
+                                        and not emitted_any_output
+                                        and not _is_cancelled()
+                                        and _is_transient_transport_crash(exc)
+                                    ):
+                                        logger.warning(
+                                            "antigravity-acp: transient ACP transport crash before first "
+                                            "output on session %s (%s); closing dead session and retrying once",
+                                            session_id,
+                                            exc,
+                                        )
+                                        retrying_crash = True
+                                    else:
+                                        raise
+                                finally:
+                                    if prompt_dispatched and not committed:
+                                        pooled.needs_reset = True
+                                        if settings.persist_sessions and not retrying_crash:
+                                            await asyncio.to_thread(
+                                                _session_store.SessionStore(hermes_home).delete,
+                                                home_key,
+                                                session_id,
+                                                expected_acp_session_id=pooled.acp_session_id,
+                                            )
+                                    pooled.clear_turn_handlers()
+                                    pooled.bridge.clear_turn_context()
+                        finally:
+                            if acquired_pooled is not None and (
+                                retrying_crash or (prompt_dispatched and not committed)
+                            ):
+                                turn.attach_session(None)
+                                await pool.aclose_session(
+                                    home_key,
+                                    session_id,
+                                    expected=acquired_pooled,
+                                )
 
                         if retrying_crash:
-                            turn.attach_session(None)
-                            await pool.aclose_session(home_key, session_id)
+                            latest_usage.clear()
                             continue
                         break
 
@@ -2707,7 +2762,19 @@ class AntigravityACPClient:
                 turn.queue.put(("chunk", final_chunk))
                 turn.queue.put(("done", None))
             except BaseException as exc:
-                turn.queue.put(("error", exc))
+                if (
+                    emitted_any_output
+                    and isinstance(exc, ACPError)
+                    and not exc.is_auth_required
+                    and not _is_cancelled()
+                ):
+                    mid_err = AntigravityMidTurnError(str(exc))
+                    mid_err.__cause__ = None
+                    mid_err.__context__ = None
+                    mid_err.__suppress_context__ = True
+                    turn.queue.put(("error", mid_err))
+                else:
+                    turn.queue.put(("error", exc))
 
         fut = pool.submit(_producer())
         turn.set_future(fut)

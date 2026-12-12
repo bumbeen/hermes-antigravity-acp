@@ -1932,3 +1932,128 @@ class TestLazyMCPBridgeSecurityAndFormatting:
         assert hermes_bridge_tools.dispatch_tool("discord_admin", {}, catalog, settings=settings, agent=allow_agent)["isError"] is False
         assert invoked_inline == ["manage_catalog", "browser_vault"]
         assert registry_calls[-1] == ("discord_admin", {})
+
+    def test_mcp_tool_name_prefers_exact_match_and_revives_parked_mcp_tools(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        del isolated_hermes_env
+        import model_tools
+        import tools.mcp.manager as mcp_manager
+        from tools.registry import registry
+
+        # 1. Server `foo` has a tool literally named `foo__status` (registered as mcp__foo__foo__status)
+        #    and a regular tool `bar` (registered as mcp__foo__bar).
+        orig_get_tool_names = registry.get_tool_names_for_toolset
+        orig_get_defs = registry.get_definitions
+
+        def _fake_tool_names(toolset: str) -> list[str]:
+            if toolset == "mcp-foo":
+                return ["mcp__foo__foo__status", "mcp__foo__bar"]
+            if toolset == "mcp-parked":
+                return []
+            return orig_get_tool_names(toolset)
+
+        def _fake_defs(names: Any, **kw: Any) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            if "mcp__foo__foo__status" in names:
+                out.append({
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__foo__foo__status",
+                        "description": "Status with server prefix in bare name",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                })
+            if "mcp__foo__bar" in names:
+                out.append({
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__foo__bar",
+                        "description": "Regular bar tool",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                })
+            return out if out else orig_get_defs(names, **kw)
+
+        monkeypatch.setattr(registry, "get_tool_names_for_toolset", _fake_tool_names)
+        monkeypatch.setattr(registry, "get_definitions", _fake_defs)
+
+        called: list[tuple[str, dict[str, Any]]] = []
+        monkeypatch.setattr(
+            model_tools,
+            "handle_function_call",
+            lambda name, args, **_kw: (
+                called.append((name, dict(args))) or json.dumps({"ok": True, "called": name})
+            ),
+        )
+
+        settings = plugin_config.PluginSettings(
+            hermes_tools=(),
+            bridge_all_hermes_mcp=False,
+            bridged_mcp_servers=("foo", "parked"),
+        )
+        cat = hermes_bridge_tools.build_catalog(settings)
+
+        # Exact match in mcp_list and mcp_call for tool literally named `foo__status`
+        listed = hermes_bridge_tools.dispatch_tool(
+            "mcp_list", {"server": "foo", "tool": "foo__status"}, cat, settings=settings
+        )
+        assert listed["isError"] is False
+        assert json.loads(listed["content"][0]["text"])["tools"][0]["tool"] == "foo__status"
+
+        res_exact = hermes_bridge_tools.dispatch_tool(
+            "mcp_call", {"server": "foo", "tool": "foo__status", "arguments": {"x": 1}}, cat, settings=settings
+        )
+        assert res_exact["isError"] is False
+        assert called[-1] == ("mcp__foo__foo__status", {"x": 1})
+
+        # Prefixed `foo__bar` still strips to `bar` when `foo__bar` is not an exact bare tool
+        res_stripped = hermes_bridge_tools.dispatch_tool(
+            "mcp_call", {"server": "foo", "tool": "foo__bar", "arguments": {}}, cat, settings=settings
+        )
+        assert res_stripped["isError"] is False
+        assert called[-1] == ("mcp__foo__bar", {})
+
+        # 2. Parked MCP server revival via lookup_parked_mcp_tool
+        parked_map = {
+            "mcp__parked__ping": "parked",
+            "mcp__parked__parked__nested": "parked",
+            "mcp__parked__wrong_owner": "other_server",
+        }
+        monkeypatch.setattr(mcp_manager, "lookup_parked_mcp_tool", lambda name: parked_map.get(name))
+
+        # Revives exact parked tool
+        res_parked = hermes_bridge_tools.dispatch_tool(
+            "mcp_call", {"server": "parked", "tool": "ping", "arguments": {"n": 2}}, cat, settings=settings
+        )
+        assert res_parked["isError"] is False
+        assert called[-1] == ("mcp__parked__ping", {"n": 2})
+
+        # Exact candidate checked BEFORE stripped fallback for parked `parked__nested`
+        res_nested = hermes_bridge_tools.dispatch_tool(
+            "mcp_call", {"server": "parked", "tool": "parked__nested"}, cat, settings=settings
+        )
+        assert res_nested["isError"] is False
+        assert called[-1] == ("mcp__parked__parked__nested", {})
+
+        # Stripped fallback works for parked `parked__ping` -> `mcp__parked__ping`
+        res_parked_strip = hermes_bridge_tools.dispatch_tool(
+            "mcp_call", {"server": "parked", "tool": "parked__ping"}, cat, settings=settings
+        )
+        assert res_parked_strip["isError"] is False
+        assert called[-1] == ("mcp__parked__ping", {})
+
+        # Wrong owner rejected!
+        res_wrong = hermes_bridge_tools.dispatch_tool(
+            "mcp_call", {"server": "parked", "tool": "wrong_owner"}, cat, settings=settings
+        )
+        assert res_wrong["isError"] is True
+
+        # NEVER_BRIDGED name rejected even if lookup_parked_mcp_tool claims ownership!
+        monkeypatch.setattr(mcp_manager, "lookup_parked_mcp_tool", lambda _name: "parked")
+        res_never = hermes_bridge_tools.dispatch_tool(
+            "mcp_call", {"server": "parked", "tool": "terminal"}, cat, settings=settings
+        )
+        assert res_never["isError"] is True

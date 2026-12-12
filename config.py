@@ -81,6 +81,56 @@ DEFAULT_ASK_TOOLS: tuple[str, ...] = (
 VALID_THINKING_LEVELS: tuple[str, ...] = ("", "low", "medium", "high", "xhigh")
 VALID_MODES: tuple[str, ...] = ("default", "accept-edits", "auto", "plan")
 
+FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-pro-orchestrator-neon",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+)
+
+MODEL_ALIASES: dict[str, str] = {
+    "neon": "gemini-4-neon",
+    "hydrogen": "gemini-4-hydrogen",
+    "carbon": "gemini-4-carbon",
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+}
+
+REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+
+
+def normalize_model_id_value(
+    model: str,
+    *,
+    aliases: Mapping[str, str] = MODEL_ALIASES,
+    known_models: tuple[str, ...] = FALLBACK_MODELS,
+) -> str | None:
+    """Resolve model aliases, alias+effort shorthands, and known model IDs case-insensitively."""
+    cleaned = (model or "").strip()
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+
+    for alias_key, target in aliases.items():
+        if alias_key.lower() == lower:
+            return target
+
+    for effort in REASONING_EFFORTS:
+        suffix = f"-{effort}"
+        if lower.endswith(suffix):
+            stem = lower[: -len(suffix)]
+            for alias_key, target in aliases.items():
+                if alias_key.lower() == stem:
+                    return f"{target}-{effort}"
+
+    for known in known_models:
+        if known.lower() == lower:
+            return known
+
+    return None
+
 _MIN_CONCURRENT_SESSIONS = 1
 _MAX_CONCURRENT_SESSIONS = 64
 _MIN_TTL_SECONDS = 30
@@ -550,13 +600,61 @@ def resolve_agy_binary(
     return None
 
 
+def _split_windows_args(raw: str) -> list[str]:
+    """Split Windows-style CLI args while preserving path backslashes and stripping outer quotes."""
+    args: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    has_token = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch.isspace() and not in_quotes:
+            if has_token:
+                args.append("".join(buf))
+                buf.clear()
+                has_token = False
+            i += 1
+            continue
+        has_token = True
+        if ch == "\\":
+            bs_start = i
+            while i < n and raw[i] == "\\":
+                i += 1
+            bs_count = i - bs_start
+            if i < n and raw[i] == '"':
+                buf.append("\\" * (bs_count // 2))
+                if bs_count % 2 == 1:
+                    buf.append('"')
+                else:
+                    in_quotes = not in_quotes
+                i += 1
+            else:
+                buf.append("\\" * bs_count)
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_quotes:
+        raise ValueError("No closing quotation")
+    if has_token:
+        args.append("".join(buf))
+    return args
+
+
 def resolve_extra_args() -> tuple[str, ...]:
     """Parse optional extra ``agy`` arguments from ``HERMES_ANTIGRAVITY_ACP_ARGS``."""
     raw = os.environ.get("HERMES_ANTIGRAVITY_ACP_ARGS", "").strip()
     if not raw:
         return ()
     try:
-        return tuple(shlex.split(raw, posix=(os.name != "nt")))
+        if _is_windows():
+            return tuple(_split_windows_args(raw))
+        return tuple(shlex.split(raw, posix=True))
     except ValueError as exc:
         logger.warning("%s: could not parse HERMES_ANTIGRAVITY_ACP_ARGS: %s", PROVIDER_ID, exc)
         return ()
@@ -619,13 +717,14 @@ def resolve_attachment_dirs(
 ) -> tuple[str, ...]:
     """Collect Hermes attachment & media cache directories to share via ACP ``additionalDirectories``.
 
-    Includes ``<hermes_home>/attachments`` (when present) and Hermes's three canonical media
-    cache directories resolved via ``hermes_constants.get_hermes_dir`` scoped to *hermes_home*:
+    Includes ``<hermes_home>/attachments`` and Hermes's three canonical media cache
+    directories resolved via ``hermes_constants.get_hermes_dir`` scoped to *hermes_home*:
     ``cache/documents`` (legacy ``document_cache``), ``cache/images`` (legacy ``image_cache``),
     and ``cache/audio`` (legacy ``audio_cache``). When *ensure_exists* is True, creates missing
-    cache directories at ``0o700`` (ignoring ``OSError`` on read-only homes) so first-turn
-    attachments arriving mid-session work without recreating the ACP session. Always deduplicates
-    real paths and excludes *cwd* itself or directories already inside *cwd*.
+    attachment and cache directories at ``0o700`` (ignoring ``OSError`` on read-only homes) so
+    late-arriving Desktop uploads and media attachments on fresh profiles work on warm sessions
+    without recreating the ACP session. Always deduplicates real paths and excludes *cwd* itself
+    or directories already inside *cwd*.
     """
     if not settings.share_hermes_attachment_dirs:
         return ()
@@ -636,7 +735,7 @@ def resolve_attachment_dirs(
     except OSError:
         resolved_cwd = Path(cwd).expanduser()
 
-    candidates: list[tuple[Path, bool]] = [(home_path / "attachments", False)]
+    candidates: list[tuple[Path, bool]] = [(home_path / "attachments", ensure_exists)]
     for new_subpath, old_name in HERMES_ATTACHMENT_CACHE_SPECS:
         candidates.append((_resolve_hermes_cache_dir(home_path, new_subpath, old_name), ensure_exists))
 

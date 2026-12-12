@@ -22,7 +22,6 @@ try:
         build_clean_agy_env,
         spawn_agy_process,
         terminate_process_tree,
-        unregister_live_pid,
     )
 except ImportError:
     from config import PLUGIN_VERSION, PluginSettings, resolve_extra_args
@@ -31,7 +30,6 @@ except ImportError:
         build_clean_agy_env,
         spawn_agy_process,
         terminate_process_tree,
-        unregister_live_pid,
     )
 
 PermissionHandler = Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[str | None] | str | None]
@@ -718,7 +716,7 @@ class _TurnState:
         self.tool_calls: dict[str, dict[str, Any]] = {}
         self.started_tools: set[str] = set()
         self.completed_tools: set[str] = set()
-        self.last_tool_progress: dict[str, str] = {}
+        self.last_tool_progress: dict[str, tuple[str, Any, Any, Any]] = {}
         self.auto_approved: list[str] = []
         self.usage: dict[str, Any] = {}
         self.cancelled: bool = False
@@ -1063,6 +1061,14 @@ class ACPSession:
             if not fut.done():
                 fut.set_exception(exc)
 
+    def _clear_cached_context_window(self) -> None:
+        """Clear cached context window size when the session switches models."""
+        self.context_window_size = None
+        if isinstance(self.usage, dict):
+            self.usage.pop("size", None)
+            if not self.usage:
+                self.usage = None
+
     def _record_session_context_usage(self, usage_fields: Mapping[str, Any]) -> None:
         raw_size = usage_fields.get("size")
         if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and int(raw_size) > 0:
@@ -1104,7 +1110,17 @@ class ACPSession:
         if kind == "config_option_update":
             opts = update.get("configOptions")
             if isinstance(opts, list):
+                prev_model_opt = self._find_config_option("model")
+                prev_model_val = prev_model_opt.get("currentValue") if prev_model_opt is not None else None
                 self.config_options = list(opts)
+                new_model_opt = self._find_config_option("model")
+                new_model_val = new_model_opt.get("currentValue") if new_model_opt is not None else None
+                if (
+                    prev_model_val is not None
+                    and new_model_val is not None
+                    and new_model_val != prev_model_val
+                ):
+                    self._clear_cached_context_window()
             return
 
         if kind == "current_mode_update":
@@ -1241,8 +1257,14 @@ class ACPSession:
             if not waiting_for_args:
                 turn.started_tools.add(call_id)
                 initial_progress = _extract_progress_text(existing, existing)
-                if initial_progress:
-                    turn.last_tool_progress[call_id] = initial_progress
+                initial_key = (
+                    initial_progress,
+                    call_meta.get("progress"),
+                    call_meta.get("total"),
+                    call_meta.get("percent"),
+                )
+                if initial_progress or any(v is not None for v in initial_key[1:]):
+                    turn.last_tool_progress[call_id] = initial_key
                 _safe_invoke_with_optional_meta(
                     turn.callbacks.on_tool_start,
                     (call_id, tool_name, summary),
@@ -1256,8 +1278,15 @@ class ACPSession:
             and status not in _TERMINAL_TOOL_STATUSES
         ):
             progress_text = _extract_progress_text(update, existing)
-            if progress_text and progress_text != turn.last_tool_progress.get(call_id):
-                turn.last_tool_progress[call_id] = progress_text
+            progress_key = (
+                progress_text,
+                call_meta.get("progress"),
+                call_meta.get("total"),
+                call_meta.get("percent"),
+            )
+            has_progress = bool(progress_text) or any(v is not None for v in progress_key[1:])
+            if has_progress and progress_key != turn.last_tool_progress.get(call_id):
+                turn.last_tool_progress[call_id] = progress_key
                 _safe_invoke_with_optional_meta(
                     turn.callbacks.on_tool_progress,
                     (call_id, tool_name, progress_text),
@@ -1617,6 +1646,8 @@ class ACPSession:
             actual = next((o for o in self.config_options if o.get("id") == option["id"]), {})
             if actual.get("currentValue") != selected:
                 raise ACPError(f"Antigravity did not apply {category}={selected!r}")
+            if category == "model":
+                self._clear_cached_context_window()
             return
 
         # Legacy ACP fallback (pre-configOptions session/set_mode and session/set_model).
@@ -1644,6 +1675,7 @@ class ACPSession:
         await self.request("session/set_model", {"sessionId": self.session_id, "modelId": value})
         if isinstance(self.session_state.get("models"), dict):
             self.session_state["models"]["currentModelId"] = value
+        self._clear_cached_context_window()
 
     async def set_mode(self, mode: str | None) -> None:
         """Apply a session permission mode if changed (zero-RPC no-op if unchanged or cancelled)."""
@@ -1912,9 +1944,9 @@ class ACPSession:
                     except TimeoutError:
                         await terminate_process_tree(proc, grace_seconds=4.0)
                     else:
-                        await terminate_process_tree(proc, grace_seconds=0.1)
+                        await terminate_process_tree(proc, grace_seconds=0.5)
                 else:
-                    unregister_live_pid(proc.pid)
+                    await terminate_process_tree(proc, grace_seconds=0.5)
 
             tasks = [
                 t

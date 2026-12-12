@@ -558,10 +558,17 @@ class TestStockHermesPluginIntegration:
         assert out_probe["available"] is True
         assert out_probe["logged_in"] is False
         assert out_probe["login_command"] is None
-        assert "hermes auth login antigravity-acp" in out_probe["login_hint"]
-        assert "hermes auth login antigravity-acp" in out_probe["detail"]
+        assert "hermes auth add antigravity-acp" in out_probe["login_hint"]
+        assert "hermes auth add antigravity-acp" in out_probe["detail"]
+        assert "hermes auth login antigravity-acp" not in out_probe["login_hint"]
+        assert "hermes auth add antigravity-acp" in profile.missing_credentials_hint()
         assert profile.external_auth_evidence() == (False, None)
         assert _resolve_provider_status("antigravity-acp", profile.account_status)["logged_in"] is False
+
+        # Backwards-compat: "login" verb remains accepted by auth_handler alongside "add"
+        monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
+        assert dispatch_plugin_auth("login", SimpleNamespace(provider="antigravity-acp"), "antigravity-acp") is True
+        assert "login" in capsys.readouterr().out
 
         # `refresh` clears the negative cache entry
         assert dispatch_plugin_auth("refresh", SimpleNamespace(provider="antigravity-acp"), "antigravity-acp") is True

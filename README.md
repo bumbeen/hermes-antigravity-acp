@@ -194,7 +194,7 @@ Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
 ## Troubleshooting
 
 - **`Antigravity CLI (agy) was not found`:** Ensure `agy` is installed and on `PATH`, or set `plugins.entries.antigravity-acp.settings.binary` / `HERMES_ANTIGRAVITY_ACP_COMMAND` (environment variables such as `%APPDATA%\npm\agy.cmd` and `$HOME/.local/bin/agy` are supported).
-- **`Antigravity CLI is installed but not signed in`:** Run `hermes auth login antigravity-acp` (or `agy login`) as the same OS user running Hermes.
+- **`Antigravity CLI is installed but not signed in`:** Run `hermes auth add antigravity-acp` (or `agy login`) as the same OS user running Hermes.
 - **Session pool full:** Raise `max_concurrent_sessions` if you run many simultaneous chats, or wait for active turns to finish (idle sessions are evicted automatically).
 - **Auxiliary calls (titles/summaries):** `allow_aux_calls` defaults to `false` (opt-in) so background title and summary tasks fall back to Hermes's configured auxiliary provider. Set `allow_aux_calls: true` (and optionally `aux_model: gemini-4-hydrogen`) only if you want Antigravity to run auxiliary tasks (note that Google AI plan overage credits may apply if enabled on your account).
 

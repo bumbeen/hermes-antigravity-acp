@@ -571,7 +571,7 @@ class ACPSessionPool:
             for key, sess in list(self._sessions.items()):
                 ttl = sess.settings.session_idle_ttl_seconds
                 if not sess.in_use and not sess.turn_lock.locked():
-                    if not sess.acp.is_alive or (now - sess.last_used_monotonic) >= ttl:
+                    if sess.needs_reset or not sess.acp.is_alive or (now - sess.last_used_monotonic) >= ttl:
                         expired.append(self._sessions.pop(key))
                         self._drop_unused_key_lock_locked(key)
         for sess in expired:
@@ -676,6 +676,87 @@ class ACPSessionPool:
         session while signaling ``needs_history_seed=True`` when prior turns
         must be condensed into the fresh session's opening prompt.
         """
+        return await self._ensure_session(
+            home_key=home_key,
+            session_id=session_id,
+            settings=settings,
+            binary=binary,
+            cwd=cwd,
+            system_prompt=system_prompt,
+            prior_messages=prior_messages,
+            model=model,
+            thinking=thinking,
+            mode=mode,
+            extra_args=extra_args,
+            agent=agent,
+            hermes_home=hermes_home,
+            turn_ctx=turn_ctx,
+            acquire_turn_lock=False,
+        )
+
+    @asynccontextmanager
+    async def acquire_session(
+        self,
+        *,
+        home_key: str,
+        session_id: str,
+        settings: PluginSettings,
+        binary: str,
+        cwd: Path,
+        system_prompt: str,
+        prior_messages: Sequence[Mapping[str, Any]],
+        model: str | None = None,
+        thinking: str | None = None,
+        mode: str | None = None,
+        extra_args: tuple[str, ...] | None = None,
+        agent: Any = None,
+        hermes_home: Path | None = None,
+        turn_ctx: contextvars.Context | None = None,
+    ) -> AsyncIterator[tuple[PooledACPSession, bool]]:
+        """Atomically ensure a session and hold its ``turn_lock`` with ``in_use=True``."""
+        pooled, needs_history_seed = await self._ensure_session(
+            home_key=home_key,
+            session_id=session_id,
+            settings=settings,
+            binary=binary,
+            cwd=cwd,
+            system_prompt=system_prompt,
+            prior_messages=prior_messages,
+            model=model,
+            thinking=thinking,
+            mode=mode,
+            extra_args=extra_args,
+            agent=agent,
+            hermes_home=hermes_home,
+            turn_ctx=turn_ctx,
+            acquire_turn_lock=True,
+        )
+        try:
+            yield pooled, needs_history_seed
+        finally:
+            pooled.in_use = False
+            pooled.touch()
+            pooled.turn_lock.release()
+
+    async def _ensure_session(
+        self,
+        *,
+        home_key: str,
+        session_id: str,
+        settings: PluginSettings,
+        binary: str,
+        cwd: Path,
+        system_prompt: str,
+        prior_messages: Sequence[Mapping[str, Any]],
+        model: str | None = None,
+        thinking: str | None = None,
+        mode: str | None = None,
+        extra_args: tuple[str, ...] | None = None,
+        agent: Any = None,
+        hermes_home: Path | None = None,
+        turn_ctx: contextvars.Context | None = None,
+        acquire_turn_lock: bool = False,
+    ) -> tuple[PooledACPSession, bool]:
         key = (home_key, session_id)
         system_fp = fingerprint_text(system_prompt)
 
@@ -694,31 +775,45 @@ class ACPSessionPool:
         config_fp = _settings_session_fingerprint(settings, binary, cwd, extra_mcp_entries)
 
         async with self._acquire_key_lock(key):
+            had_needs_reset = False
+            replaced_acp_session_id: str | None = None
             existing: PooledACPSession | None
             with self._lock:
                 existing = self._sessions.get(key)
 
-            if existing is not None and self._is_reusable(
-                existing,
-                binary=binary,
-                cwd=cwd,
-                system_prompt_fp=system_fp,
-                config_fp=config_fp,
-                prior_messages=prior_messages,
-            ):
-                existing.settings = settings
-                existing.touch()
-                return existing, False
-
-            had_needs_reset = bool(existing is not None and existing.needs_reset)
-
-            # Replace dead or diverged session cleanly.
             if existing is not None:
-                async with existing.turn_lock:
+                locked_existing = existing
+                await locked_existing.turn_lock.acquire()
+                keep_lock = False
+                try:
                     with self._lock:
-                        if self._sessions.get(key) is existing:
-                            self._sessions.pop(key, None)
-                    await existing.close()
+                        still_present = self._sessions.get(key) is locked_existing
+                    if still_present:
+                        if self._is_reusable(
+                            locked_existing,
+                            binary=binary,
+                            cwd=cwd,
+                            system_prompt_fp=system_fp,
+                            config_fp=config_fp,
+                            prior_messages=prior_messages,
+                        ):
+                            locked_existing.settings = settings
+                            locked_existing.touch()
+                            if acquire_turn_lock:
+                                locked_existing.in_use = True
+                                keep_lock = True
+                            return locked_existing, False
+                        had_needs_reset = bool(locked_existing.needs_reset)
+                        replaced_acp_session_id = locked_existing.acp_session_id
+                        with self._lock:
+                            if self._sessions.get(key) is locked_existing:
+                                self._sessions.pop(key, None)
+                        await locked_existing.close()
+                    else:
+                        existing = None
+                finally:
+                    if not keep_lock:
+                        locked_existing.turn_lock.release()
 
             resolved_home = _config.resolve_hermes_home(hermes_home)
             additional_dirs = _config.resolve_attachment_dirs(settings, resolved_home, cwd)
@@ -730,7 +825,15 @@ class ACPSessionPool:
             if settings.persist_sessions:
                 store = _session_store.SessionStore(resolved_home)
                 if had_needs_reset or not prior_messages:
-                    await asyncio.to_thread(store.delete, home_key, session_id)
+                    if had_needs_reset and replaced_acp_session_id and prior_messages:
+                        await asyncio.to_thread(
+                            store.delete,
+                            home_key,
+                            session_id,
+                            expected_acp_session_id=replaced_acp_session_id,
+                        )
+                    else:
+                        await asyncio.to_thread(store.delete, home_key, session_id)
                 else:
                     prior_transcript_fp = _session_store.transcript_fingerprint(prior_messages)
                     candidate = await asyncio.to_thread(store.load, home_key, session_id)
@@ -752,7 +855,13 @@ class ACPSessionPool:
                                 "deleting stale row and starting fresh",
                                 key,
                             )
-                            await asyncio.to_thread(store.delete, home_key, session_id)
+                            await asyncio.to_thread(
+                                store.delete,
+                                home_key,
+                                session_id,
+                                expected_acp_session_id=candidate.acp_session_id,
+                                expected_last_used_at=candidate.last_used_at,
+                            )
 
                     if existing is None and resume_record is None:
                         branch_parent_id = await asyncio.to_thread(
@@ -855,7 +964,13 @@ class ACPSessionPool:
                             exc,
                         )
                         if store is not None:
-                            await asyncio.to_thread(store.delete, home_key, session_id)
+                            await asyncio.to_thread(
+                                store.delete,
+                                home_key,
+                                session_id,
+                                expected_acp_session_id=resume_record.acp_session_id,
+                                expected_last_used_at=resume_record.last_used_at,
+                            )
                         pooled = None
                 elif fork_record is not None:
                     try:
@@ -915,12 +1030,23 @@ class ACPSessionPool:
                         additional_directories=additional_dirs,
                     )
 
-                with self._lock:
-                    prev = self._sessions.get(key)
-                    if prev is not None and prev is not pooled:
-                        displaced = prev
-                    self._sessions[key] = pooled
-                    self._creating_keys.discard(key)
+                lock_acquired = False
+                try:
+                    if acquire_turn_lock:
+                        await pooled.turn_lock.acquire()
+                        pooled.in_use = True
+                        lock_acquired = True
+                    with self._lock:
+                        prev = self._sessions.get(key)
+                        if prev is not None and prev is not pooled:
+                            displaced = prev
+                        self._sessions[key] = pooled
+                        self._creating_keys.discard(key)
+                except BaseException:
+                    if lock_acquired:
+                        pooled.in_use = False
+                        pooled.turn_lock.release()
+                    raise
             except BaseException:
                 with self._lock:
                     self._creating_keys.discard(key)
@@ -928,9 +1054,16 @@ class ACPSessionPool:
                 raise
 
             if displaced is not None:
-                await displaced.close()
+                with suppress(Exception):
+                    await displaced.close()
 
-            self._ensure_reaper_running()
+            try:
+                self._ensure_reaper_running()
+            except BaseException:
+                if acquire_turn_lock:
+                    pooled.in_use = False
+                    pooled.turn_lock.release()
+                raise
             return pooled, (False if hydrated else bool(prior_messages))
 
     async def _create_session(
@@ -1156,11 +1289,20 @@ class ACPSessionPool:
             finally:
                 await acp.close()
 
-    async def aclose_session(self, home_key: str, session_id: str) -> None:
+    async def aclose_session(
+        self,
+        home_key: str,
+        session_id: str,
+        *,
+        expected: PooledACPSession | None = None,
+    ) -> None:
         key = (home_key, session_id)
+        sess: PooledACPSession | None = None
         with self._lock:
-            sess = self._sessions.pop(key, None)
-            self._drop_unused_key_lock_locked(key)
+            current = self._sessions.get(key)
+            if current is not None and (expected is None or current is expected):
+                sess = self._sessions.pop(key, None)
+                self._drop_unused_key_lock_locked(key)
         if sess is not None:
             await sess.close()
 

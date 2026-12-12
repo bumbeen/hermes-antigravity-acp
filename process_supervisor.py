@@ -377,6 +377,41 @@ def _signal_posix_tree(pid: int, sig: int) -> None:
         pass
 
 
+def _is_live_pid(pid: int | None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    with _LIVE_LOCK:
+        return pid in _LIVE_PIDS
+
+
+def _pgid_exists_posix(pgid: int) -> bool:
+    if pgid <= 0 or not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+async def _drain_posix_pgid(pgid: int, grace_seconds: float) -> None:
+    if os.name == "nt" or not _is_live_pid(pgid):
+        return
+    if not _pgid_exists_posix(pgid):
+        return
+    with suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, float(grace_seconds))
+    while _pgid_exists_posix(pgid):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(0.05, remaining))
+    if _pgid_exists_posix(pgid):
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+
+
 def _windows_taskkill(pid: int, *, force: bool) -> None:
     cmd = ["taskkill"]
     if force:
@@ -403,6 +438,8 @@ async def terminate_process_tree(
     pid = proc.pid
     try:
         if proc.returncode is not None:
+            if os.name != "nt" and pid:
+                await _drain_posix_pgid(pid, min(grace_seconds, 0.5))
             return
 
         if os.name == "nt":
@@ -432,6 +469,8 @@ async def terminate_process_tree(
 
         try:
             await asyncio.wait_for(proc.wait(), timeout=max(0.1, grace_seconds))
+            if pid:
+                await _drain_posix_pgid(pid, min(grace_seconds, 0.5))
             return
         except TimeoutError:
             pass
@@ -444,6 +483,8 @@ async def terminate_process_tree(
 
         with suppress(TimeoutError, OSError):
             await asyncio.wait_for(proc.wait(), timeout=2.0)
+        if pid:
+            await _drain_posix_pgid(pid, min(grace_seconds, 0.5))
     finally:
         unregister_live_pid(pid)
 
