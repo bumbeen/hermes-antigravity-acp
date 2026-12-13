@@ -43,6 +43,7 @@ ACPError = _acp_protocol.ACPError
 ACPSession = _acp_protocol.ACPSession
 ElicitationHandler = _acp_protocol.ElicitationHandler
 PermissionHandler = _acp_protocol.PermissionHandler
+QuestionHandler = _acp_protocol.QuestionHandler
 TurnCallbacks = _acp_protocol.TurnCallbacks
 TurnResult = _acp_protocol.TurnResult
 PluginSettings = _config.PluginSettings
@@ -603,6 +604,7 @@ class PooledACPSession:
     _auto_permission_fn: PermissionHandler | None = field(default=None, repr=False)
     _interactive_permission_fn: PermissionHandler | None = field(default=None, repr=False)
     _elicitation_fn: ElicitationHandler | None = field(default=None, repr=False)
+    _question_fn: QuestionHandler | None = field(default=None, repr=False)
 
     def touch(self) -> None:
         self.last_used_monotonic = time.monotonic()
@@ -642,15 +644,18 @@ class PooledACPSession:
         auto_permission: PermissionHandler | None,
         interactive_permission: PermissionHandler | None,
         elicitation_handler: ElicitationHandler | None,
+        question_handler: QuestionHandler | None = None,
     ) -> None:
         self._auto_permission_fn = auto_permission
         self._interactive_permission_fn = interactive_permission
         self._elicitation_fn = elicitation_handler
+        self._question_fn = question_handler
 
     def clear_turn_handlers(self) -> None:
         self._auto_permission_fn = None
         self._interactive_permission_fn = None
         self._elicitation_fn = None
+        self._question_fn = None
 
     def mark_committed(
         self,
@@ -1492,6 +1497,16 @@ class ACPSessionPool:
                 return await result  # type: ignore[misc]
             return result
 
+        async def _question_router(question: dict[str, Any]) -> str | None:
+            pooled_ref = holder["pooled"]
+            handler = pooled_ref._question_fn if pooled_ref is not None else None
+            if handler is None:
+                return None
+            result = handler(question)
+            if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+                return await result  # type: ignore[misc]
+            return result
+
         bridge = LoopbackMCPBridge(
             catalog_provider=_catalog_provider,
             tool_dispatcher=_tool_dispatcher,
@@ -1506,6 +1521,7 @@ class ACPSessionPool:
             auto_permission=_auto_permission_router,
             interactive_permission=_interactive_permission_router,
             elicitation_handler=_elicitation_router,
+            question_handler=_question_router,
         )
         pooled = PooledACPSession(
             key=key,
@@ -1627,6 +1643,8 @@ class ACPSessionPool:
                 )
             finally:
                 await acp.close()
+                # The aux session ran in this unique temp dir: drop its native agy files too.
+                await _acp_protocol.remove_throwaway_session_files(acp, tmpdir)
 
     async def aclose_session(
         self,

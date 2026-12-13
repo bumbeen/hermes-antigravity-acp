@@ -697,6 +697,74 @@ def _build_clarify_question(
     }
 
 
+def _match_interaction_answer(raw: Any, options: Sequence[Mapping[str, Any]]) -> str | None:
+    """Map a clarify answer (a label, or its 1-based number) back to its exact ``optionId``."""
+    if isinstance(raw, list):
+        raw = raw[0] if len(raw) == 1 else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    answer = _strip_recommended(raw)
+    for opt in options:
+        if opt.get("label") == answer:
+            return opt.get("optionId")
+    folded = [opt for opt in options if str(opt.get("label") or "").casefold() == answer.casefold()]
+    if len(folded) == 1:
+        return folded[0].get("optionId")
+    if answer.isdigit() and 1 <= int(answer) <= len(options):
+        return options[int(answer) - 1].get("optionId")
+    return None
+
+
+def handle_interaction_question_sync(
+    question: Mapping[str, Any],
+    agent: Any = None,
+) -> str | None:
+    """Ask an ``agy`` multiple-choice question (``interaction_*``) via ``agent.clarify_callback``.
+
+    Returns the chosen option's exact ``optionId``, or ``None`` (the caller answers
+    ``cancelled``) when no human can answer or the answer matches no option. Never consults
+    Hermes approvals, so ``/yolo`` and ``approvals.mode: off`` can never pick an answer.
+    """
+    if not isinstance(question, Mapping):
+        return None
+    raw_options = question.get("options")
+    options = [
+        opt
+        for opt in (raw_options if isinstance(raw_options, list) else [])
+        if isinstance(opt, Mapping) and isinstance(opt.get("optionId"), str) and opt.get("label")
+    ]
+    text = str(question.get("question") or "").strip()
+    if not options or not text:
+        return None
+    if SECRET_FIELD_RE.search(json.dumps([text, [o.get("label") for o in options]], ensure_ascii=False)):
+        return None
+    clarify_callback = getattr(agent, "clarify_callback", None) if agent is not None else None
+    if not callable(clarify_callback):
+        return None
+    labels = [str(opt["label"]) for opt in options]
+    choices: list[str] | None = labels if len(labels) <= _MAX_CLARIFY_CHOICES else None
+    if choices is None:
+        listing = "\n".join(f"{idx}. {label}" for idx, label in enumerate(labels, start=1))
+        text = f"{text}\n{listing}\n(Answer with one option's number or exact text.)"
+    try:
+        reply = clarify_callback([{
+            "qid": "q0",
+            "question": text,
+            "choices": choices,
+            "choices_offered": list(choices) if choices else None,
+            "multi_select": False,
+        }])
+    except Exception as exc:
+        logger.warning("antigravity-acp: clarify_callback failed for an agy question: %s", exc)
+        return None
+    if not isinstance(reply, Mapping) or reply.get("outcome") != "submitted":
+        return None
+    answers = reply.get("answers")
+    if not isinstance(answers, Mapping):
+        return None
+    return _match_interaction_answer(answers.get("q0"), options)
+
+
 def handle_elicitation_sync(
     params: Mapping[str, Any],
     agent: Any = None,

@@ -48,6 +48,7 @@ except ImportError:
     import session_store as _session_store
 
 ACPError = _acp_protocol.ACPError
+AntigravityTurnOutcomeError = _acp_protocol.AntigravityTurnOutcomeError
 ACPSession = _acp_protocol.ACPSession
 TurnCallbacks = _acp_protocol.TurnCallbacks
 TurnResult = _acp_protocol.TurnResult
@@ -407,6 +408,40 @@ def _load_local_image_block(url: str, *, supports_images: bool) -> dict[str, Any
         "mimeType": detected_mime,
         "data": base64.b64encode(raw_bytes).decode("ascii"),
     }
+
+
+_NATIVE_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+
+
+def validate_native_image_path(raw_path: Any) -> str | None:
+    """A native ``generate_image`` ``imagePath`` safe to auto-attach as ``MEDIA:``, else None.
+
+    Fails closed: the path must be absolute and local, pass Hermes's read guard, be a regular
+    (non-link) file within the 15 MB image limit with an image extension, and its magic bytes
+    must be PNG/JPEG/GIF/WebP.
+    """
+    if not isinstance(raw_path, str) or not raw_path or _is_unc_or_network_path(raw_path):
+        return None
+    if not os.path.isabs(raw_path) or not _bridge_tools._is_json_media_path(raw_path):
+        return None
+    if Path(raw_path).suffix.lower() not in _NATIVE_IMAGE_EXTS:
+        return None
+    try:
+        from agent.file_safety import raise_if_read_blocked
+    except Exception:
+        return None
+    if not callable(raise_if_read_blocked):
+        return None
+    try:
+        raise_if_read_blocked(raw_path)
+        info = os.lstat(raw_path)
+        if not stat.S_ISREG(info.st_mode) or not (0 < info.st_size <= _MAX_LOCAL_IMAGE_BYTES):
+            return None
+        with open(raw_path, "rb") as fh:
+            head = fh.read(16)
+    except Exception:
+        return None
+    return raw_path if _sniff_image_mime(head) else None
 
 
 def _convert_image_url_or_path(url: str, *, supports_images: bool) -> dict[str, Any]:
@@ -1042,7 +1077,9 @@ def _map_finish_reason(stop_reason: str) -> str:
     lower = (stop_reason or "").strip().lower()
     if lower in ("max_tokens", "length", "max_turn_requests"):
         return "length"
-    if lower in ("refusal", "content_filter", "safety"):
+    # agy's ``refusal`` is quota exhaustion (raised as AntigravityTurnOutcomeError), never a
+    # safety refusal, so it is deliberately not mapped to ``content_filter`` here.
+    if lower in ("content_filter", "safety"):
         return "content_filter"
     return "stop"
 
@@ -1567,6 +1604,8 @@ def _is_transient_transport_crash(exc: BaseException) -> bool:
     """Return True if *exc* represents a transient ACP transport crash eligible for 1-shot retry."""
     if not isinstance(exc, ACPError) or exc.is_auth_required:
         return False
+    if isinstance(exc, AntigravityTurnOutcomeError):
+        return False  # agy answered: an upstream failure, not a transport crash.
     if getattr(exc, "status_code", None) == 503:
         return True
     lower = str(exc).lower()
@@ -2434,6 +2473,15 @@ class AntigravityACPClient:
                 duration = (time.monotonic() - started) if started is not None else None
                 is_error = status.lower() in ("failed", "error", "cancelled", "canceled")
 
+                native_image = meta.get("image_path") if isinstance(meta, Mapping) else None
+                if native_image and not is_error and not _is_cancelled():
+                    # agy's own generate_image: attach like a bridged image_generate result.
+                    valid_image = validate_native_image_path(native_image)
+                    if valid_image is not None:
+                        turn_media.append((valid_image, False))
+                    else:
+                        logger.info("antigravity-acp: native imagePath failed validation; not attached")
+
                 diffs = meta.get("diffs") if (not is_error and isinstance(meta, Mapping)) else None
                 has_nonempty_diffs = bool(
                     isinstance(diffs, list)
@@ -2677,10 +2725,21 @@ class AntigravityACPClient:
                                         ),
                                     )
 
+                                async def _ask_question(question: dict[str, Any]) -> str | None:
+                                    return await loop.run_in_executor(
+                                        None,
+                                        lambda: turn_ctx.copy().run(
+                                            _permissions.handle_interaction_question_sync,
+                                            question,
+                                            agent,
+                                        ),
+                                    )
+
                                 pooled.bind_turn_handlers(
                                     auto_permission=auto_policy,
                                     interactive_permission=_interactive_perm,
                                     elicitation_handler=_elicit,
+                                    question_handler=_ask_question,
                                 )
                                 # Paired with the unconditional detach in this try's finally.
                                 turn.attach_session(pooled.acp)
@@ -2937,6 +2996,8 @@ class AntigravityACPClient:
                 if (
                     emitted_any_output
                     and isinstance(exc, ACPError)
+                    # Quota/rate/5xx outcomes stay classifiable (plan-limit verdict, retries).
+                    and not isinstance(exc, AntigravityTurnOutcomeError)
                     and not exc.is_auth_required
                     and not _is_cancelled()
                 ):

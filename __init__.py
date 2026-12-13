@@ -28,6 +28,7 @@ from providers.base import ProviderProfile
 # runners import sibling modules directly.
 try:
     from . import acp_protocol as _acp_protocol
+    from . import agy_session_db as _session_db
     from . import client as _client
     from . import config as _config
     from . import process_supervisor as _process_supervisor
@@ -35,6 +36,7 @@ try:
     from . import session_pool as _session_pool
 except ImportError:
     import acp_protocol as _acp_protocol
+    import agy_session_db as _session_db
     import client as _client
     import config as _config
     import process_supervisor as _process_supervisor
@@ -258,6 +260,56 @@ def _plan_limit_verdict(message: str, model: Any) -> dict[str, Any] | None:
     }
 
 
+def _classify_turn_outcome(error: BaseException, outcome: str, msg: str, model: Any) -> dict[str, Any]:
+    """Verdict for an upstream failure agy hid behind ``end_turn`` (``AntigravityTurnOutcomeError``)."""
+    status_code = getattr(error, "status_code", None)
+    if outcome in ("quota_exhausted", "rate_limited"):
+        plan_limit = _plan_limit_verdict(msg, model)
+        if plan_limit is not None:
+            return plan_limit
+    if outcome == "quota_exhausted":
+        # agy itself said the quota is spent (stopReason=refusal / QUOTA_EXHAUSTED): a plan
+        # limit even when `agy usage --json` cannot confirm which group, so never fall back.
+        reset = _session_db.format_reset_delay(getattr(error, "reset_after_seconds", None))
+        display = (
+            "Antigravity plan limit reached: your Antigravity quota for this period is used up"
+            + (f" and resets in {reset}." if reset else ".")
+            + " Hermes skipped provider fallback for this limit so the turn is not silently moved "
+            "to another (possibly paid API) provider."
+        )
+        return {
+            "reason": "billing",
+            "retryable": False,
+            "should_fallback": False,
+            "error_context": {"usage_window": True, "display_message": display},
+        }
+    if outcome == "rate_limited":
+        return {"reason": "rate_limit", "status_code": 429, "retryable": True, "should_fallback": True}
+    if outcome in ("server_error", "transient_not_found"):
+        return {
+            "reason": "server_error",
+            "status_code": status_code if isinstance(status_code, int) else 503,
+            "retryable": True,
+            "should_fallback": True,
+        }
+    if outcome == "invalid_thinking_signature":
+        # The client already dropped the bricked agy session and its resume record, so a retry
+        # starts a fresh session seeded from Hermes's own history.
+        return {
+            "reason": "server_error",
+            "status_code": 500,
+            "retryable": True,
+            "should_fallback": False,
+            "error_context": {"display_message": msg},
+        }
+    return {
+        "reason": "server_error",
+        "retryable": False,
+        "should_fallback": False,
+        "error_context": {"display_message": msg},
+    }
+
+
 def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] | None:
     """Map Antigravity ACP errors onto Hermes :class:`FailoverReason` verdicts."""
     err_type = type(error).__name__
@@ -271,6 +323,10 @@ def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] |
             "should_fallback": False,
             "error_context": {"cancelled": True},
         }
+
+    outcome = getattr(error, "agy_outcome", None)
+    if isinstance(outcome, str) and outcome:
+        return _classify_turn_outcome(error, outcome, msg, _kwargs.get("model"))
 
     if err_type == "AntigravityMidTurnError":
         return {

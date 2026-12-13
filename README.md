@@ -30,6 +30,7 @@ This plugin is designed to stay strictly within Google Antigravity's intended us
    agy --version
    agy login
    ```
+   Claude models (Claude Opus, Claude Sonnet) require **`agy >= 1.5.1`**.
 
 ---
 
@@ -161,7 +162,9 @@ plugins:
 - **Native mid-turn `/busy steer` (`agy >= 1.5.0`):** With `/busy steer` (`display.busy_input_mode: steer`) or `/steer`, a message sent while a turn runs reaches `agy` right away as another `session/prompt` on the same session, never `session/cancel`: `agy` finishes its current step, picks up your message, and the same turn carries on (steers can chain). The reply streams as one message, token usage is counted once across the steered turn, and the next turn reuses the same session. A steer waits while a permission prompt is open; one `agy` refuses, or that arrives after the turn's last step, is delivered by Hermes after the turn instead. On `agy < 1.5.0` steers always wait for the turn's end. `/busy queue` (run as the next turn) and `/busy interrupt` (stop, then send) work as before.
 
 ### Live Plan Checklists, Redacted Tool Cards & Inline Edit Diffs
-- **Live task checklists:** Antigravity ACP `plan` updates sync live into Hermes's task store (`todo_list` / Desktop task panel) with monotonic revision tracking and clean fallbacks when no task store is attached.
+- **Live task checklists:** Antigravity ACP `plan` updates and `agy`'s own `update_steps` checklist calls (shown as the checklist, not as raw-JSON tool cards) sync live into Hermes's task store (`todo_list` / Desktop task panel) with monotonic revision tracking and clean fallbacks when no task store is attached.
+- **Readable shell cards:** native `run_command` cards show the command line and the tail of its output with the exit code.
+- **Long-running commands:** while a native command or subagent call is still running, the inactivity timeout waits up to `max(2 × turn_inactivity_timeout_seconds, 1 hour)` of silence before giving up.
 - **Redacted tool cards & mid-tool progress:** Tool arguments, titles, locations, and intermediate progress updates are redacted before reaching Hermes UIs (covering credentials, headers, tokens, and API keys) and bounded against oversized payloads.
 - **Inline unified edit diffs:** Successful native Antigravity file edits (`edit_file`, `replace_file_content`, `multi_replace_file_content`, `kind: "edit"`) surface capped unified diffs inline in Hermes Desktop, TUI, and CLI, while denied or failed edits report their actual error message without rendering a fake diff.
 
@@ -170,6 +173,7 @@ plugins:
 - **Subscription-included cost & `/usage`:** Reports Antigravity usage as subscription-included (`$0` / `included` in Hermes) and integrates with Hermes `/usage` to display your active Antigravity plan, CLI version, and available model count. Note that Google AI plan overage credits may still apply on your Google account if you have overage credits enabled.
 - **Real 5-hour & weekly quota bars:** `/usage` shows each model group's 5-hour and weekly plan quota (percent left and reset time) from the official, read-only `agy usage --json` command (zero inference, cached for 60 seconds). With a custom `gemini_dir`, quota is skipped rather than shown for the wrong account, since `agy usage` always reports the default login.
 - **Plan-limit exhaustion:** When a turn fails and `agy usage --json` shows the active model's quota group used up, Hermes reports a plan-limit error with the reset time and skips provider fallback, so the turn is never silently moved to another (possibly paid API) provider. The message suggests a `/model` from the other model group when it still has quota.
+- **Hidden upstream failures:** `agy` signals spent quota as `stopReason: "refusal"` (not a safety refusal) and reports upstream API errors as a normal reply. The plugin treats `refusal` as a plan limit (no provider fallback) and, after each turn, reads only the newest step of that session's own local log (`antigravity-cli/conversations/<session>.db`, strictly read-only, links refused, silently skipped if unreadable): `QUOTA_EXHAUSTED` becomes a plan limit, 429/`RESOURCE_EXHAUSTED` a rate limit, 5xx and a 404 after the reply started a retryable error, and Claude's `INVALID_THINKING_SIGNATURE` drops the broken session (and its resume record) so the retry starts fresh.
 
 ### Cross-Platform Support & Resilience (Linux, macOS, Windows)
 - **Desktop GUI binary discovery & Windows `.cmd` support:** Automatically discovers `agy` across common macOS, Linux, and Windows GUI install paths (Homebrew, mise, npm, bun, Volta, asdf, Scoop, WinGet, `~/.hermes/bin`), expands `$VAR`/`%VAR%` paths, prefers Windows `.exe`/`.cmd`/`.bat` executables over extensionless POSIX shims, wraps `.cmd`/`.bat` shims via `cmd.exe`, and cleans up full Windows child process trees (`taskkill /T`).
@@ -185,6 +189,7 @@ plugins:
 Files produced by bridged Hermes media tools (`image_generate`, `video_generate`, `text_to_speech`) are attached to the reply automatically: at the end of a completed turn, the plugin appends a `MEDIA:` line for each produced file the model's reply does not already include, mirroring stock Hermes auto-attach. Voice-compatible speech also gets `[[audio_as_voice]]`, so it arrives as a voice bubble.
 - **Where:** messaging platforms (Discord, Telegram, Slack, WhatsApp, Signal, Matrix, …), cron deliveries, and Hermes Desktop (which renders `MEDIA:` files inline but would print `[[audio_as_voice]]` as text, so it is left out there). Not on CLI/TUI, `api_server`, ACP, batch, subagent, or webhook surfaces, where a `MEDIA:` tag would print as text or expose a host file path.
 - **Not on** failed tool results or interrupted turns.
+- **`agy`'s native `generate_image`** is attached the same way when its `imagePath` is a local regular file that passes Hermes's file-safety guard, the 15 MB limit, and a PNG/JPEG/GIF/WebP magic-byte check (anything else is not attached).
 
 ### Per-Model Thinking Levels
 Thinking levels follow the selected model, as `agy` advertises them for that model:
@@ -214,6 +219,7 @@ Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
 - **Grant scopes & visibility:** Native shell/execute approval prompts display the full redacted command and working directory (`cwd`); a request too long to show in full (over 4096 characters) is refused rather than truncated. Grants are scoped per command, arguments, and `cwd` so distinct commands or directories never share a grant key. Edit/write and MCP tools are scoped per-tool.
 - **Bridged Hermes MCP tools** auto-approve when `auto_approve_mcp: true`, except tools listed in `ask_tools` (default: `["computer_use", "browser_vault", "manage_catalog", "discord_admin"]`).
 - **`extra_mcp_servers`** require approval unless their server name is explicitly added to `auto_approve_servers`.
+- **`agy` multiple-choice questions** (`interaction_*` requests) are asked through Hermes's clarify prompt with the option labels as choices and are never answered automatically, not even under `/yolo` or `approvals.mode: off`; a question that looks like it asks for a secret, or one nobody answers, is cancelled.
 
 ### Environment Overrides
 - `HERMES_ANTIGRAVITY_ACP_COMMAND` or `AGY_COMMAND`: override the `agy` executable path.

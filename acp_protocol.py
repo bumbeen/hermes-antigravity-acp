@@ -8,14 +8,17 @@ from dataclasses import dataclass, field
 import difflib
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import tempfile
 import time
 from typing import Any
+from urllib import parse as urllib_parse
 
 try:
+    from . import agy_session_db as _session_db
     from .config import (
         PLUGIN_VERSION,
         REASONING_EFFORTS,
@@ -30,6 +33,7 @@ try:
         terminate_process_tree,
     )
 except ImportError:
+    import agy_session_db as _session_db
     from config import (
         PLUGIN_VERSION,
         REASONING_EFFORTS,
@@ -44,8 +48,12 @@ except ImportError:
         terminate_process_tree,
     )
 
+logger = logging.getLogger(__name__)
+
 PermissionHandler = Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[str | None] | str | None]
 ElicitationHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]]
+# Receives ``{"id", "question", "options": [{"optionId", "label"}]}``; returns the chosen optionId.
+QuestionHandler = Callable[[dict[str, Any]], Awaitable[str | None] | str | None]
 
 SECRET_FIELD_RE = re.compile(
     r"password|passwd|passphrase|passcode|cookie|(?:(?<![a-z])pin|(?-i:(?<=[a-z])(?:Pin|PIN)))(?=[^a-z]|code|num|$)|"
@@ -230,6 +238,35 @@ _AGY_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 _SUMMED_USAGE_GROUPS: tuple[tuple[str, ...], ...] = tuple(
     group for group in _USAGE_FIELD_GROUPS if group[0] not in ("used", "size")
 )
+# Stray non-JSON stdout lines (a native diagnostic printed to stdout) are logged and skipped;
+# only this many in a row fail the stream as corrupt.
+MAX_CONSECUTIVE_NON_JSON_LINES = 50
+# While a native command or subagent tool call is open, the inactivity timeout waits up to
+# max(inactivity_timeout * 2, this) seconds of silence, so a hung process still times out.
+OPEN_TOOL_TIMEOUT_FLOOR_SECONDS: float = 3600.0
+# agy asks a multiple-choice user question as a session/request_permission whose toolCallId
+# starts with this; its options are answers, not approvals (T3 AntigravityProtocol.ts).
+INTERACTION_TOOL_CALL_PREFIX = "interaction_"
+_QUESTION_TEXT_LIMIT = 8000
+_QUESTION_LABEL_LIMIT = 512
+# agy reports its update_steps checklist only as tool calls, never as ACP `plan` updates.
+_UPDATE_STEPS_TOOL = "update_steps"
+_UPDATE_STEPS_TITLES: frozenset[str] = frozenset({"Run update_steps", "Running update_steps"})
+_UPDATE_STEPS_STATUS: dict[str, str] = {
+    "done": "completed",
+    "completed": "completed",
+    "in_progress": "in_progress",
+    "pending": "pending",
+}
+_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({"start_subagent", "invoke_subagent"})
+_SUBAGENT_TITLES: frozenset[str] = frozenset({
+    "Running start_subagent",
+    "Run start_subagent?",
+    "Running invoke_subagent",
+    "Run invoke_subagent?",
+    "Run invoke_subagent",
+})
+_MAX_IMAGE_PATH_CHARS = 4096
 
 
 def parse_agy_version(raw: Any) -> tuple[int, int, int] | None:
@@ -312,6 +349,24 @@ class ACPError(RuntimeError):
     def is_auth_required(self) -> bool:
         lower = str(self).lower()
         return self.code == -32000 or "authentication required" in lower or "not logged in" in lower
+
+
+class AntigravityTurnOutcomeError(ACPError):
+    """An upstream failure ``agy`` reported as a normal turn end.
+
+    Raised for a typed ``stopReason: "refusal"`` (agy's quota exhaustion, not a safety refusal)
+    or an error step ending the turn in agy's session log. ``agy_outcome`` names the failure
+    (see :class:`agy_session_db.TurnFailure`); the client never rewraps it as a mid-turn error,
+    so ``classify_api_error`` can route quota into the plan-limit verdict.
+    """
+
+    def __init__(self, failure: _session_db.TurnFailure) -> None:
+        super().__init__(failure.message, status_code=failure.status_code)
+        self.failure = failure
+        self.agy_outcome = failure.kind
+        self.retryable = failure.retryable
+        self.needs_fresh_session = failure.needs_fresh_session
+        self.reset_after_seconds = failure.reset_after_seconds
 
 
 @dataclass
@@ -622,6 +677,134 @@ def _extract_tool_summary(call: Mapping[str, Any], limit: int = 120) -> str:
     return ""
 
 
+def _shell_output_preview(raw_out: Mapping[str, Any], limit: int) -> str:
+    """agy ``run_command`` output (``combinedOutput``/``exitCode``): the output tail + exit code."""
+    output = raw_out.get("combinedOutput")
+    if not isinstance(output, str):
+        output = raw_out.get("combined_output")
+    code = raw_out.get("exitCode", raw_out.get("exit_code"))
+    has_code = isinstance(code, int) and not isinstance(code, bool)
+    if not isinstance(output, str) and not has_code:
+        return ""
+    suffix = f"[exit {code}]" if has_code else ""
+    text = " ".join(output.split()) if isinstance(output, str) else ""
+    budget = max(1, limit - (len(suffix) + 1 if suffix else 0))
+    if len(text) > budget:
+        text = "…" + text[-(budget - 1):].lstrip()
+    return " ".join(part for part in (text, suffix) if part)
+
+
+def _native_image_path(call: Mapping[str, Any]) -> str:
+    """A local ``rawOutput.imagePath`` from agy's native ``generate_image`` ("" when absent/remote).
+
+    Only the path's shape is checked here; the client validates the file before attaching it.
+    """
+    raw_out = call.get("rawOutput")
+    if not isinstance(raw_out, Mapping):
+        return ""
+    raw = raw_out.get("imagePath")
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > _MAX_IMAGE_PATH_CHARS:
+        return ""
+    path = raw.strip()
+    if path.lower().startswith("file://"):
+        parsed = urllib_parse.urlsplit(path)
+        if parsed.netloc not in ("", "localhost"):
+            return ""
+        path = urllib_parse.unquote(parsed.path or "")
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:[/\\]", path):
+            path = path[1:]
+    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", path) and not re.match(r"^[A-Za-z]:[/\\]", path):
+        return ""
+    if not path or path.startswith(("\\\\", "//")) or not os.path.isabs(path):
+        return ""
+    return path
+
+
+def _is_update_steps_call(call: Mapping[str, Any]) -> bool:
+    kind = call.get("kind")
+    if kind not in (None, "", "other"):
+        return False
+    return call.get("name") == _UPDATE_STEPS_TOOL or call.get("title") in _UPDATE_STEPS_TITLES
+
+
+def _update_steps_plan_entries(call: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """ACP ``plan`` entries from an ``update_steps`` call's ``steps[{title, status}]`` (None if absent)."""
+    raw_input = call.get("rawInput") if isinstance(call.get("rawInput"), Mapping) else call.get("args")
+    if not isinstance(raw_input, Mapping) or not isinstance(raw_input.get("steps"), list):
+        return None
+    entries: list[dict[str, Any]] = []
+    for step in raw_input["steps"]:
+        if not isinstance(step, Mapping) or not isinstance(step.get("title"), str):
+            continue
+        raw_status = step.get("status")
+        status = (
+            _UPDATE_STEPS_STATUS.get(raw_status.strip().lower(), raw_status.strip().lower())
+            if isinstance(raw_status, str) and raw_status.strip()
+            else "pending"
+        )
+        entries.append({"content": step["title"], "status": status, "priority": "medium"})
+    return entries
+
+
+def _is_long_running_tool(call: Mapping[str, Any]) -> bool:
+    """A native command (not a daemon) or subagent call the turn waits on while it runs."""
+    kind = call.get("kind")
+    raw_input = call.get("rawInput") if isinstance(call.get("rawInput"), Mapping) else call.get("args")
+    if kind == "execute":
+        return not (isinstance(raw_input, Mapping) and raw_input.get("IsDaemon") is True)
+    if kind not in (None, "", "other"):
+        return False
+    return call.get("name") in _SUBAGENT_TOOL_NAMES or call.get("title") in _SUBAGENT_TITLES
+
+
+def is_interaction_request(call: Mapping[str, Any]) -> bool:
+    """True for agy's multiple-choice user question riding on ``session/request_permission``."""
+    call_id = call.get("toolCallId")
+    return isinstance(call_id, str) and call_id.startswith(INTERACTION_TOOL_CALL_PREFIX)
+
+
+def _bounded_question_text(text: str, limit: int) -> str:
+    cleaned = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", text).split())
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1].rstrip() + "…"
+
+
+def extract_interaction_question(
+    call: Mapping[str, Any],
+    options: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """``{"id", "question", "options": [{"optionId", "label"}]}`` for an agy question, or None.
+
+    Mirrors T3 Code's ``extractAntigravityUserInputQuestion``: the question is the tool call's
+    title, each option's label its name (or id); options need unique non-empty ids. Labels are
+    sanitized (control chars, length, redaction) and made unique so an answer maps back to one id.
+    """
+    if not is_interaction_request(call) or not options:
+        return None
+    seen_ids: set[str] = set()
+    labels_seen: dict[str, int] = {}
+    out_options: list[dict[str, str]] = []
+    for opt in options:
+        option_id = opt.get("optionId")
+        if not isinstance(option_id, str) or not option_id.strip() or option_id in seen_ids:
+            return None
+        seen_ids.add(option_id)
+        raw_name = opt.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else option_id
+        label = _bounded_question_text(_redact_title_fallback(name), _QUESTION_LABEL_LIMIT) or option_id
+        count = labels_seen.get(label, 0) + 1
+        labels_seen[label] = count
+        if count > 1:
+            label = f"{label} ({count})"
+        out_options.append({"optionId": option_id, "label": label})
+    raw_title = call.get("title")
+    title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else "Choose an option."
+    return {
+        "id": str(call.get("toolCallId")),
+        "question": _bounded_question_text(_redact_title_fallback(title), _QUESTION_TEXT_LIMIT),
+        "options": out_options,
+    }
+
+
 def _extract_result_preview(
     call: Mapping[str, Any],
     limit: int = 200,
@@ -672,6 +855,9 @@ def _extract_result_preview(
     if isinstance(raw_out, str) and raw_out.strip():
         return " ".join(raw_out.split())[:limit]
     if isinstance(raw_out, Mapping):
+        shell_preview = _shell_output_preview(raw_out, limit)
+        if shell_preview:
+            return shell_preview
         for key in ("output", "text", "message", "error", "stdout", "result"):
             val = raw_out.get(key)
             if isinstance(val, str) and val.strip():
@@ -754,6 +940,9 @@ def _build_tool_call_meta(
             val = update.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 meta[key] = val
+    image_path = _native_image_path(existing)
+    if image_path:
+        meta["image_path"] = image_path
     return meta
 
 
@@ -817,6 +1006,10 @@ class _TurnState:
         self.usage: dict[str, Any] = {}
         self.cancelled: bool = False
         self.cancelled_at: float | None = None
+        # Open native command/subagent tool calls (pause the inactivity timeout, bounded).
+        self.open_long_tools: set[str] = set()
+        # update_steps calls, translated into on_plan updates instead of tool cards.
+        self.update_steps_calls: set[str] = set()
 
 
 @dataclass
@@ -856,6 +1049,7 @@ class ACPSession:
         auto_permission: PermissionHandler | None = None,
         interactive_permission: PermissionHandler | None = None,
         elicitation_handler: ElicitationHandler | None = None,
+        question_handler: QuestionHandler | None = None,
         client_name: str = "hermes-antigravity-acp",
         client_title: str = "Hermes Antigravity ACP",
         client_version: str = PLUGIN_VERSION,
@@ -868,6 +1062,7 @@ class ACPSession:
         self.auto_permission = auto_permission
         self.interactive_permission = interactive_permission
         self.elicitation_handler = elicitation_handler
+        self.question_handler = question_handler
         self.client_name = client_name
         self.client_title = client_title
         self.client_version = client_version
@@ -1044,6 +1239,11 @@ class ACPSession:
     def touch_activity(self) -> None:
         self._last_activity = time.monotonic()
 
+    @property
+    def agy_data_root(self) -> Path:
+        """agy's native data dir for this session's ``--gemini-dir`` (session logs live below it)."""
+        return _session_db.resolve_agy_data_root(self.settings.gemini_dir)
+
     async def _send(self, payload: Mapping[str, Any]) -> None:
         if self.proc is None or self.proc.returncode is not None or self.proc.stdin is None:
             raise ACPError("Antigravity process is not running", status_code=503)
@@ -1138,11 +1338,26 @@ class ACPSession:
         proc = self.proc
         if proc is None or proc.stdout is None:
             return
+        non_json_run = 0
         try:
             while line := await proc.stdout.readline():
                 if not line.strip():
                     continue
-                msg = json.loads(line)
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    # A stray native diagnostic on stdout: skip it (never log its content,
+                    # which may carry auth URLs) unless the stream is persistently garbage.
+                    non_json_run += 1
+                    logger.debug(
+                        "antigravity-acp: skipped a non-JSON agy stdout line (%d bytes, %d in a row)",
+                        len(line),
+                        non_json_run,
+                    )
+                    if non_json_run > MAX_CONSECUTIVE_NON_JSON_LINES:
+                        raise
+                    continue
+                non_json_run = 0
                 if not isinstance(msg, dict):
                     continue
                 if "id" in msg and "method" not in msg:
@@ -1288,6 +1503,13 @@ class ACPSession:
                     _safe_invoke(self._turn.callbacks.on_usage, dict(usage_payload))
             return
 
+        if self._turn is None and not self._replaying:
+            # Measuring how often agy streams after the turn settled before adding any holding.
+            logger.info(
+                "antigravity-acp: session update %r arrived after the turn settled (dropped)",
+                str(kind)[:64],
+            )
+            return
         if self._replaying or self._turn is None or self._turn.cancelled:
             return
 
@@ -1356,6 +1578,8 @@ class ACPSession:
                 evicted_id = next(iter(turn.tool_calls))
                 turn.tool_calls.pop(evicted_id, None)
                 turn.last_tool_progress.pop(evicted_id, None)
+                turn.open_long_tools.discard(evicted_id)
+                turn.update_steps_calls.discard(evicted_id)
 
         for field_name, value in update.items():
             if value is None:
@@ -1377,10 +1601,25 @@ class ACPSession:
             else:
                 existing[field_name] = value
 
+        status = str(existing.get("status") or "").lower()
+        if status in _TERMINAL_TOOL_STATUSES:
+            turn.open_long_tools.discard(call_id)
+        elif _is_long_running_tool(existing):
+            turn.open_long_tools.add(call_id)
+
+        if call_id in turn.update_steps_calls or _is_update_steps_call(existing):
+            # agy's checklist: a plan update, never a raw-JSON tool card.
+            turn.update_steps_calls.add(call_id)
+            entries = _update_steps_plan_entries(update)
+            if entries is not None:
+                normalized_entries = _normalize_plan_entries(entries)
+                if normalized_entries or not entries:
+                    _safe_invoke(turn.callbacks.on_plan, normalized_entries)
+            return
+
         was_already_started = call_id in turn.started_tools
         tool_name = _extract_tool_name(existing)
         summary = _extract_tool_summary(existing)
-        status = str(existing.get("status") or "").lower()
         existing["name"] = tool_name
         existing["summary"] = summary
         call_meta = _build_tool_call_meta(existing, update=update, status=status)
@@ -1529,6 +1768,11 @@ class ACPSession:
                 })
                 return
 
+            if method in ("session/request_permission", "elicitation/create") and self._turn is None:
+                logger.info(
+                    "antigravity-acp: %s arrived with no active turn (after the turn settled)",
+                    method,
+                )
             if method == "session/request_permission":
                 if self._is_turn_cancelled():
                     await self._send_interaction_response(
@@ -1580,6 +1824,10 @@ class ACPSession:
         options = [dict(o) for o in raw_options if isinstance(o, Mapping)] if isinstance(raw_options, list) else []
         valid_ids = {o.get("optionId") for o in options if isinstance(o.get("optionId"), str)}
 
+        if is_interaction_request(call):
+            # A multiple-choice question, not a tool approval: never auto-answered.
+            return await self._handle_interaction_question(rid, call, options)
+
         chosen: str | None = None
         if self.auto_permission is not None:
             candidate = await _maybe_await(self.auto_permission(call, options))
@@ -1611,6 +1859,47 @@ class ACPSession:
                 return {"outcome": {"outcome": "selected", "optionId": candidate}}
 
         return {"outcome": {"outcome": "cancelled"}}
+
+    async def _handle_interaction_question(
+        self,
+        rid: Any,
+        call: Mapping[str, Any],
+        options: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Route an agy ``interaction_*`` question to the human (``cancelled`` if unanswered).
+
+        Never goes through the auto/approval permission handlers, so ``/yolo`` or
+        ``approvals.mode: off`` can never pick an answer; secret-like questions are refused.
+        """
+        cancelled_result: dict[str, Any] = {"outcome": {"outcome": "cancelled"}}
+        question = extract_interaction_question(call, options)
+        if question is None or self.question_handler is None:
+            return cancelled_result
+        probe = json.dumps(
+            [question["question"], [o["label"] for o in question["options"]]], ensure_ascii=False
+        )
+        if SECRET_FIELD_RE.search(probe):
+            logger.info("antigravity-acp: refused an agy question that appears to ask for a secret")
+            return cancelled_result
+        async with self._interaction_lock:
+            if self._is_turn_cancelled():
+                return cancelled_result
+            self._waiting_for_user_count += 1
+            try:
+                cancelled, answer = await self._await_cancellable_interaction(
+                    rid,
+                    "permission",
+                    self.question_handler(dict(question)),
+                )
+            finally:
+                self._waiting_for_user_count -= 1
+                self.touch_activity()
+        if cancelled or self._is_turn_cancelled():
+            return cancelled_result
+        valid_ids = {o["optionId"] for o in question["options"]}
+        if isinstance(answer, str) and answer in valid_ids:
+            return {"outcome": {"outcome": "selected", "optionId": answer}}
+        return cancelled_result
 
     async def _handle_elicitation_request(
         self,
@@ -1946,6 +2235,13 @@ class ACPSession:
         dropped: list[_PromptRpc] = []
 
         try:
+            # agy hides upstream failures behind end_turn; its session log shows them. Read only
+            # the last step index now (fail-safe: None skips the check, never the turn).
+            log_mark: _session_db.SessionLogMark | None = None
+            with suppress(Exception):
+                log_mark = await asyncio.to_thread(
+                    _session_db.mark_session_log, self.agy_data_root, self.session_id
+                )
             await self._send_prompt_rpc(rpcs, blocks)
             self._pending_first_prompt = None
 
@@ -2019,13 +2315,17 @@ class ACPSession:
                     self._last_activity = now
                     continue
 
-                if inactivity_timeout > 0 and (now - self._last_activity) >= inactivity_timeout:
+                timeout_limit = float(inactivity_timeout)
+                if timeout_limit > 0 and turn.open_long_tools:
+                    # A native command or subagent may run silently: wait longer, but bounded.
+                    timeout_limit = max(timeout_limit * 2.0, float(OPEN_TOOL_TIMEOUT_FLOOR_SECONDS))
+                if timeout_limit > 0 and (now - self._last_activity) >= timeout_limit:
                     turn.cancelled = True
                     turn.cancelled_at = now
                     with suppress(Exception):
                         await self.cancel_turn()
                     raise ACPError(
-                        f"Antigravity turn timed out after {inactivity_timeout:.0f}s of inactivity"
+                        f"Antigravity turn timed out after {timeout_limit:.0f}s of inactivity"
                     ) from None
 
             result = rpcs[-1].fut.result()
@@ -2052,6 +2352,19 @@ class ACPSession:
                 "canceled",
                 "interrupted",
             )
+            if not interrupted:
+                step: _session_db.LastStep | None = None
+                if log_mark is not None:
+                    with suppress(Exception):
+                        step = await asyncio.to_thread(_session_db.read_last_step, log_mark)
+                failure = _session_db.classify_turn_failure(stop_reason, step)
+                if failure is not None:
+                    logger.warning(
+                        "antigravity-acp: agy ended the turn on an upstream failure (%s, stopReason=%s)",
+                        failure.kind,
+                        stop_reason[:32],
+                    )
+                    raise AntigravityTurnOutcomeError(failure)
             return TurnResult(
                 text="".join(turn.text_parts),
                 reasoning="".join(turn.reasoning_parts),
@@ -2339,3 +2652,22 @@ async def probe_agy_metadata(
             return result
         finally:
             await session.close()
+            await remove_throwaway_session_files(session, tmpdir)
+
+
+async def remove_throwaway_session_files(session: ACPSession, owned_cwd: str | Path) -> bool:
+    """After *session* closed, remove its native files if it provably ran in *owned_cwd*.
+
+    Only for probe/aux sessions created in a unique temp dir this process owns; never raises.
+    """
+    if session.is_alive or not session.session_id:
+        return False
+    try:
+        return await asyncio.to_thread(
+            _session_db.remove_throwaway_session_files,
+            session.agy_data_root,
+            session.session_id,
+            owned_cwd,
+        )
+    except Exception:
+        return False

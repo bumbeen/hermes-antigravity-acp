@@ -38,6 +38,17 @@ Prompt directives (inside user text blocks):
   - `@@ignore_cancel <seconds>`: emits one chunk, then ignores `session/cancel` for <seconds>
   - `@@auth_error`: returns JSON-RPC `-32000` Authentication required
   - `@@dump_log`: flushes received RPC transcript to `--log` / `FAKE_AGY_LOG`
+  - `@@refusal`: streams a partial chunk, then `stopReason: "refusal"` (agy's quota exhaustion)
+  - `@@error_step <kind>`: like live agy, replies with a normal `end_turn` but appends an error
+    step (`step_type` 17) to `$HOME/.gemini/antigravity-cli/conversations/<sid>.db`; kinds:
+    `quota`, `rate`, `server`, `signature`, `notfound_after`, `notfound_before`, `status_quota`
+  - `@@stray_stdout <n>`: writes <n> non-JSON lines to stdout, then replies normally
+  - `@@silent_command <seconds> [daemon]`: opens a native `execute` tool call, stays silent for
+    <seconds>, then completes it with `combinedOutput`/`exitCode`
+  - `@@interaction`: asks an `interaction_*` multiple-choice question; echoes `ANSWER:<json>`
+  - `@@update_steps`: agy's `update_steps` checklist tool calls (two revisions)
+  - `@@native_image <path>`: a native `generate_image` call completing with `rawOutput.imagePath`
+  - `@@after_settle`: answers `end_turn`, then streams one more chunk after the turn settled
 """
 from __future__ import annotations
 
@@ -419,6 +430,158 @@ class FakeAgyServer:
                     proc.kill()
                     await proc.wait()
 
+    _ERROR_STEP_PAYLOADS: dict[str, tuple[str, bool]] = {
+        # kind -> (error step payload text, whether the model answered first)
+        "quota": (
+            "Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED, "
+            "Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com "
+            "metadata:map[quotaResetDelay:3600s quotaResetTimeStamp:soon] reason:QUOTA_EXHAUSTED]]\n"
+            "goroutine 1 [running]:\nmain.main()\n\t/home/someone/src/agy/main.go:42",
+            False,
+        ),
+        "rate": (
+            "Error 429, Message: Resource has been exhausted (e.g. check quota)., Status: "
+            "RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.RetryInfo "
+            "retryDelay:42s]]",
+            False,
+        ),
+        "server": (
+            "Error 502, Message: Bad Gateway: Failed to connect to backend API, Status: 502 Bad Gateway, "
+            "Details: []",
+            False,
+        ),
+        "signature": (
+            'Error 400, Message: {"type":"error","error":{"type":"invalid_request_error","message":'
+            '"messages.1.content.0.thinking.signature: Field required"}}, Status: INVALID_ARGUMENT, '
+            "Details: []",
+            False,
+        ),
+        "notfound_after": ("Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: []", True),
+        "notfound_before": ("Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: []", False),
+        "status_quota": (
+            "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4m42s.",
+            False,
+        ),
+    }
+
+    def _append_error_step(self, sid: str, kind: str) -> None:
+        import sqlite3
+
+        payload, reached = self._ERROR_STEP_PAYLOADS[kind]
+        conv = Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli" / "conversations"
+        conv.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(conv / f"{sid}.db")
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS steps (idx integer, step_type integer NOT NULL DEFAULT 0, "
+                "status integer NOT NULL DEFAULT 0, error_details blob, step_payload blob, "
+                "PRIMARY KEY (idx))"
+            )
+            row = conn.execute("SELECT max(idx) FROM steps").fetchone()
+            idx = (row[0] if row and row[0] is not None else -1) + 1
+            conn.execute("INSERT INTO steps (idx, step_type, step_payload) VALUES (?, 14, ?)", (idx, b"user"))
+            if reached:
+                idx += 1
+                conn.execute("INSERT INTO steps (idx, step_type, step_payload) VALUES (?, 15, ?)", (idx, b"answer"))
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, 17, ?)",
+                (idx + 1, payload.encode("utf-8")),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    async def _finish(self, sid: str, rid: Any, text: str, stop: str = "end_turn") -> None:
+        await self.send_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+        await self.send({"id": rid, "result": {"stopReason": stop}})
+
+    async def _handle_parity_scenario(self, sid: str, rid: Any, text: str) -> bool:
+        """T3 Code parity scenarios (see the module docstring); True when one handled the prompt."""
+        if "@@refusal" in text:
+            await self._finish(sid, rid, "Partial ", stop="refusal")
+            return True
+        match = re.search(r"@@error_step\s+(\w+)", text)
+        if match:
+            self._append_error_step(sid, match.group(1))
+            await self._finish(sid, rid, "Error: the upstream request failed.")
+            return True
+        match = re.search(r"@@stray_stdout\s+(\d+)", text)
+        if match:
+            async with self._write_lock:
+                for idx in range(int(match.group(1))):
+                    sys.stdout.buffer.write(f"native diagnostic {idx}: not json {{\n".encode())
+                sys.stdout.buffer.flush()
+            await self._finish(sid, rid, "STRAY_OK")
+            return True
+        match = re.search(r"@@silent_command\s+([0-9.]+)(\s+daemon)?", text)
+        if match:
+            raw_input: dict[str, Any] = {"CommandLine": "sleep 1 && echo done", "Cwd": "/tmp/work"}
+            if match.group(2):
+                raw_input["IsDaemon"] = True
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call", "toolCallId": "cmd-1", "name": "run_command",
+                "title": "sleep 1 && echo done", "kind": "execute", "status": "in_progress",
+                "rawInput": raw_input,
+            })
+            await asyncio.sleep(float(match.group(1)))
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update", "toolCallId": "cmd-1", "status": "completed",
+                "rawOutput": {"combinedOutput": "line one\nline two\ndone\n", "exitCode": 0},
+            })
+            await self._finish(sid, rid, "COMMAND_DONE")
+            return True
+        if "@@interaction" in text:
+            try:
+                answer = await self.server_request("session/request_permission", {
+                    "sessionId": sid,
+                    "toolCall": {"toolCallId": "interaction_7", "title": "Which database should I use?"},
+                    "options": [
+                        {"optionId": "opt-pg", "name": "PostgreSQL", "kind": "allow_once"},
+                        {"optionId": "opt-sqlite", "name": "SQLite", "kind": "allow_once"},
+                        {"optionId": "opt-none", "name": "Neither", "kind": "reject_once"},
+                    ],
+                })
+            except Exception as exc:  # noqa: BLE001
+                answer = {"error": type(exc).__name__}
+            await self._finish(sid, rid, f"ANSWER:{json.dumps(answer, sort_keys=True)}")
+            return True
+        if "@@update_steps" in text:
+            for revision, statuses in enumerate((("in_progress", "pending"), ("done", "in_progress")), start=1):
+                await self.send_update(sid, {
+                    "sessionUpdate": "tool_call", "toolCallId": f"steps-{revision}", "name": "update_steps",
+                    "title": "Run update_steps", "kind": "other", "status": "pending",
+                    "rawInput": {"steps": [
+                        {"title": "Read the code", "status": statuses[0]},
+                        {"title": "Write the fix", "status": statuses[1]},
+                    ], "toolSummary": "Update steps"},
+                })
+                await self.send_update(sid, {
+                    "sessionUpdate": "tool_call_update", "toolCallId": f"steps-{revision}", "status": "completed",
+                })
+            await self._finish(sid, rid, "STEPS_DONE")
+            return True
+        match = re.search(r"@@native_image\s+(\S+)", text)
+        if match:
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call", "toolCallId": "img-1", "name": "generate_image",
+                "title": "Generating image", "kind": "other", "status": "in_progress",
+                "rawInput": {"Prompt": "a red square"},
+            })
+            await self.send_update(sid, {
+                "sessionUpdate": "tool_call_update", "toolCallId": "img-1", "status": "completed",
+                "rawOutput": {"imagePath": match.group(1)},
+            })
+            await self._finish(sid, rid, "Here is your image.")
+            return True
+        if "@@after_settle" in text:
+            await self._finish(sid, rid, "SETTLED")
+            await asyncio.sleep(0.05)
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "LATE"},
+            })
+            return True
+        return False
+
     async def handle_prompt(self, rid: Any, params: dict[str, Any]) -> None:
         sid = str(params.get("sessionId") or "")
         sess = self._sessions.get(sid)
@@ -530,6 +693,9 @@ class FakeAgyServer:
             })
             await asyncio.sleep(float(ignore_match.group(1)))
             await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        if await self._handle_parity_scenario(sid, rid, last_text):
             return
 
         if "@@plan_update" in full_prompt:
