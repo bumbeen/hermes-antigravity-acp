@@ -139,6 +139,65 @@ def is_interrupted_assistant_row(
     return bool(partial_norm) and partial_norm.startswith(norm)
 
 
+def is_unsent_turn_placeholder_row(msg: Any) -> bool:
+    """Return True iff *msg* is an empty or hidden-placeholder assistant row.
+
+    This is the only assistant row Hermes can record for a turn that was cancelled before
+    ``session/prompt`` was sent: agy never ran it, so any real text (a full or partial
+    reply, or tool calls) means some other run produced it and the row is rejected.
+    """
+    if not isinstance(msg, Mapping):
+        return False
+    if str(msg.get("role") or "").strip().lower() != "assistant":
+        return False
+    if msg.get("tool_calls"):
+        return False
+    norm = _normalize_content_for_fp(msg.get("content"))
+    return not norm or norm in _HERMES_INTERRUPT_PLACEHOLDERS
+
+
+def unsent_redirect_messages(
+    prior_messages: Sequence[Mapping[str, Any]],
+    *,
+    committed_count: int,
+    committed_transcript_fp: str,
+    committed_last_assistant_fp: str,
+) -> list[Mapping[str, Any]] | None:
+    """Return the user messages agy never saw when *prior_messages* only add unsent turns.
+
+    Matches the committed prefix (``committed_count`` messages, checked against the given
+    fingerprints when set) followed by one or more ``[user, empty-or-placeholder assistant]``
+    pairs: Hermes's record of turns cancelled before dispatch (mid-turn redirect during
+    ``set_mode``/``set_model``/block building). Returns those user messages in order, or
+    ``None`` when the history has no such tail or anything else after the prefix.
+    """
+    if committed_count < 0:
+        return None
+    tail = list(prior_messages[committed_count:])
+    if not tail or len(tail) % 2:
+        return None
+    if committed_count > 0:
+        prefix = prior_messages[:committed_count]
+        if committed_last_assistant_fp and (
+            last_assistant_fingerprint(prefix) != committed_last_assistant_fp
+        ):
+            return None
+        if committed_transcript_fp and (
+            _session_store.transcript_fingerprint(prefix) != committed_transcript_fp
+        ):
+            return None
+    unsent: list[Mapping[str, Any]] = []
+    for user_msg, reply in zip(tail[0::2], tail[1::2]):
+        if not isinstance(user_msg, Mapping):
+            return None
+        if str(user_msg.get("role") or "").strip().lower() != "user":
+            return None
+        if not is_unsent_turn_placeholder_row(reply):
+            return None
+        unsent.append(user_msg)
+    return unsent
+
+
 def pending_interrupt_matches(
     prior_messages: Sequence[Mapping[str, Any]],
     *,
@@ -381,6 +440,8 @@ def _record_matches_session(
     :func:`pending_interrupt_matches`). A pending record never matches the bare committed
     transcript: without the interrupted text on disk a ``/undo`` cannot be told apart
     from Hermes merging the interrupted message into the new one, so start fresh.
+    Without a pending interrupt, the committed transcript followed only by turns that
+    were cancelled before dispatch (see :func:`unsent_redirect_messages`) also matches.
     """
     if not (
         bool(candidate.acp_session_id)
@@ -399,17 +460,21 @@ def _record_matches_session(
             user_fp=candidate.interrupted_user_fp,
             partial_fp=candidate.interrupted_partial_fp,
         )
-    prior_count = len(prior_messages)
-    return (
-        candidate.committed_history_count > 0
-        and candidate.committed_history_count == prior_count
-        and bool(candidate.committed_transcript_fp)
-        and candidate.committed_transcript_fp == prior_transcript_fp
-        and (
-            not candidate.committed_last_assistant_fp
-            or last_assistant_fingerprint(prior_messages)
-            == candidate.committed_last_assistant_fp
+    if candidate.committed_history_count <= 0 or not candidate.committed_transcript_fp:
+        return False
+    if candidate.committed_history_count != len(prior_messages):
+        return (
+            unsent_redirect_messages(
+                prior_messages,
+                committed_count=candidate.committed_history_count,
+                committed_transcript_fp=candidate.committed_transcript_fp,
+                committed_last_assistant_fp=candidate.committed_last_assistant_fp,
+            )
+            is not None
         )
+    return candidate.committed_transcript_fp == prior_transcript_fp and (
+        not candidate.committed_last_assistant_fp
+        or last_assistant_fingerprint(prior_messages) == candidate.committed_last_assistant_fp
     )
 
 
@@ -530,6 +595,10 @@ class PooledACPSession:
     interrupted_user_text: str = field(default="", repr=False)
     # True when the current acquisition reused this session across a pending interrupt.
     resumed_after_interrupt: bool = False
+    # User messages of turns cancelled before dispatch that the current acquisition's
+    # history adds after the committed boundary: agy never saw them, so the next prompt
+    # must carry them (see ``unsent_redirect_messages``). Reset on every acquisition.
+    unsent_redirect_messages: tuple[Mapping[str, Any], ...] = field(default=(), repr=False)
     _catalog_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _auto_permission_fn: PermissionHandler | None = field(default=None, repr=False)
     _interactive_permission_fn: PermissionHandler | None = field(default=None, repr=False)
@@ -682,6 +751,21 @@ class PooledACPSession:
         # The stored text is stripped; the raw interrupted message may have ended in spaces/tabs.
         rest = current[len(self.interrupted_user_text):].lstrip(" \t")
         return rest.startswith("\n\n") and bool(rest[2:].strip())
+
+    def unsent_after_committed(
+        self,
+        prior_messages: Sequence[Mapping[str, Any]],
+    ) -> list[Mapping[str, Any]] | None:
+        """Return the never-dispatched user messages *prior_messages* add after the committed
+        boundary, or ``None``. Never matches while a dispatched interrupt is pending."""
+        if self.has_pending_interrupt:
+            return None
+        return unsent_redirect_messages(
+            prior_messages,
+            committed_count=self.committed_history_count,
+            committed_transcript_fp=self.committed_transcript_fp,
+            committed_last_assistant_fp=self.committed_last_assistant_fp,
+        )
 
     def to_session_record(
         self,
@@ -846,10 +930,11 @@ class ACPSessionPool:
             return pooled.pending_interrupt_matches(prior_messages, current_message)
 
         prior_count = len(prior_messages)
-        if pooled.committed_history_count == 0:
-            return prior_count == 0
         if prior_count != pooled.committed_history_count:
-            return False
+            # Turns cancelled before dispatch (agy never saw them) may follow the boundary.
+            return pooled.unsent_after_committed(prior_messages) is not None
+        if pooled.committed_history_count == 0:
+            return True
         if pooled.committed_last_assistant_fp:
             if last_assistant_fingerprint(prior_messages) != pooled.committed_last_assistant_fp:
                 return False
@@ -1053,6 +1138,9 @@ class ACPSessionPool:
                         ):
                             locked_existing.settings = settings
                             locked_existing.resumed_after_interrupt = locked_existing.has_pending_interrupt
+                            locked_existing.unsent_redirect_messages = tuple(
+                                locked_existing.unsent_after_committed(prior_messages) or ()
+                            )
                             locked_existing.touch()
                             if acquire_turn_lock:
                                 locked_existing.in_use = True
@@ -1195,6 +1283,9 @@ class ACPSessionPool:
                         )
                         pooled.hydrate_from_record(resume_record)
                         pooled.resumed_after_interrupt = pooled.has_pending_interrupt
+                        pooled.unsent_redirect_messages = tuple(
+                            pooled.unsent_after_committed(prior_messages) or ()
+                        )
                         hydrated = True
                     except (ACPError, TimeoutError, OSError) as exc:
                         if isinstance(exc, ACPError) and exc.is_auth_required:
@@ -1237,6 +1328,9 @@ class ACPSessionPool:
                         )
                         pooled.hydrate_from_record(fork_record)
                         pooled.resumed_after_interrupt = pooled.has_pending_interrupt
+                        pooled.unsent_redirect_messages = tuple(
+                            pooled.unsent_after_committed(prior_messages) or ()
+                        )
                         hydrated = True
                     except (ACPError, TimeoutError, OSError) as exc:
                         if isinstance(exc, ACPError) and exc.is_auth_required:

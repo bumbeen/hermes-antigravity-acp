@@ -340,6 +340,248 @@ class TestCleanInterruptKeepsSession:
         assert _wait_idle(pool, key) is pooled
 
 
+PLACEHOLDER = {"role": "assistant", "content": "[interrupt: no assistant output for this turn]"}
+UNSENT_HEADER = acp_client_mod.UNSENT_REQUEST_HEADER
+
+
+def _cancel_turns_in_set_mode(client: Any, monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """Patch ``set_mode`` so that, while the returned event is set, the turn is redirected
+    (``client.cancel()``) during set-up, before ``session/prompt`` can be sent."""
+    armed = threading.Event()
+    orig_set_mode = acp_protocol.ACPSession.set_mode
+
+    async def _set_mode_then_redirect(self_sess: Any, mode: str | None) -> None:
+        if armed.is_set():
+            client.cancel()
+        await orig_set_mode(self_sess, mode)
+
+    monkeypatch.setattr(acp_protocol.ACPSession, "set_mode", _set_mode_then_redirect)
+    return armed
+
+
+def _redirect_before_dispatch(
+    client: Any,
+    armed: threading.Event,
+    messages: list[dict[str, Any]],
+    sid: str,
+) -> None:
+    armed.set()
+    try:
+        with pytest.raises(acp_client_mod.AntigravityTurnCancelled):
+            _complete(client, messages, sid)
+    finally:
+        armed.clear()
+
+
+class TestPreDispatchRedirectKeepsSession:
+    """A redirect landing before ``session/prompt`` was sent leaves agy untouched: Hermes's
+    ``[u2, empty/placeholder assistant]`` rows must not throw the healthy session away."""
+
+    def test_redirect_during_set_mode_reuses_same_session_and_forwards_unsent_request(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        pool: pool_mod.ACPSessionPool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-predispatch-redirect")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        sid = "sess-predispatch-redirect"
+        key = _key(hermes_home, sid)
+        client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+        armed = _cancel_turns_in_set_mode(client, monkeypatch)
+
+        u1 = {"role": "user", "content": "Remember token KESTREL-9"}
+        a1 = {"role": "assistant", "content": _complete(client, [SYSTEM, u1], sid)}
+        pooled = _wait_idle(pool, key)
+        u2 = {"role": "user", "content": "Write the report UNSENT_U2"}
+        _redirect_before_dispatch(client, armed, [SYSTEM, u1, a1, u2], sid)
+
+        assert _wait_idle(pool, key) is pooled
+        assert pooled.acp.is_alive and pooled.needs_reset is False
+        assert not pooled.has_pending_interrupt
+        assert len(_methods(fake, "session/prompt")) == 1, "u2 never reached agy"
+
+        correction = {"role": "user", "content": "Actually make it a table REDIRECT_FIX"}
+        out = _complete(client, [SYSTEM, u1, a1, u2, PLACEHOLDER, correction], sid)
+        assert "sid=fake-sess-1,turn=2" in out
+        assert len(_methods(fake, "session/new")) == 1
+        assert "KESTREL-9" not in out, "must not reseed condensed history"
+        # agy gets the request it never saw, the pivot note, then the correction, in order.
+        assert out.index(UNSENT_HEADER) < out.index("UNSENT_U2") < out.index(NOTE)
+        assert out.index(NOTE) < out.index("REDIRECT_FIX")
+
+        assert _wait_idle(pool, key) is pooled
+        assert pooled.committed_history_count == 6
+        rec = session_store.SessionStore(hermes_home).load(*key)
+        assert rec is not None and rec.acp_session_id == "fake-sess-1"
+        assert rec.committed_history_count == 6
+
+        # The next normal turn reuses the session via the new committed boundary.
+        a3 = {"role": "assistant", "content": out}
+        u4 = {"role": "user", "content": "Plain follow-up T4"}
+        t4 = _complete(client, [SYSTEM, u1, a1, u2, PLACEHOLDER, correction, a3, u4], sid)
+        assert "sid=fake-sess-1,turn=3" in t4
+        assert UNSENT_HEADER not in t4 and NOTE not in t4
+        assert len(_methods(fake, "session/new")) == 1
+
+    def test_back_to_back_pre_dispatch_redirects_forward_every_unsent_request(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        pool: pool_mod.ACPSessionPool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-predispatch-chain")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        sid = "sess-predispatch-chain"
+        key = _key(hermes_home, sid)
+        client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+        armed = _cancel_turns_in_set_mode(client, monkeypatch)
+
+        u1 = {"role": "user", "content": "Remember token KESTREL-9"}
+        a1 = {"role": "assistant", "content": _complete(client, [SYSTEM, u1], sid)}
+        pooled = _wait_idle(pool, key)
+        u2 = {"role": "user", "content": "First ask CHAIN_U2"}
+        _redirect_before_dispatch(client, armed, [SYSTEM, u1, a1, u2], sid)
+        empty_row = {"role": "assistant", "content": ""}
+        u3 = {"role": "user", "content": "Second ask CHAIN_U3"}
+        _redirect_before_dispatch(client, armed, [SYSTEM, u1, a1, u2, empty_row, u3], sid)
+        assert _wait_idle(pool, key) is pooled
+        assert len(_methods(fake, "session/prompt")) == 1
+
+        u4 = {"role": "user", "content": "Final correction CHAIN_U4"}
+        out = _complete(client, [SYSTEM, u1, a1, u2, empty_row, u3, PLACEHOLDER, u4], sid)
+        assert "sid=fake-sess-1,turn=2" in out
+        assert "KESTREL-9" not in out
+        assert out.count(UNSENT_HEADER) == 2
+        assert out.index("CHAIN_U2") < out.index("CHAIN_U3") < out.index(NOTE) < out.index("CHAIN_U4")
+        assert len(_methods(fake, "session/new")) == 1
+        assert _wait_idle(pool, key) is pooled
+        assert pooled.committed_history_count == 8
+
+    def test_turn1_redirect_before_dispatch_reuses_fresh_session(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        pool: pool_mod.ACPSessionPool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-predispatch-t1")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        sid = "sess-predispatch-t1"
+        key = _key(hermes_home, sid)
+        client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+        armed = _cancel_turns_in_set_mode(client, monkeypatch)
+
+        u1 = {"role": "user", "content": "Opening ask T1_UNSENT"}
+        _redirect_before_dispatch(client, armed, [SYSTEM, u1], sid)
+        pooled = _wait_idle(pool, key)
+        assert pooled.committed_history_count == 0
+        assert not _methods(fake, "session/prompt")
+
+        correction = {"role": "user", "content": "Shorter please T1_FIX"}
+        out = _complete(client, [SYSTEM, u1, PLACEHOLDER, correction], sid)
+        assert "sid=fake-sess-1,turn=1" in out
+        assert out.index("T1_UNSENT") < out.index(NOTE) < out.index("T1_FIX")
+        assert len(_methods(fake, "session/new")) == 1
+        assert _wait_idle(pool, key) is pooled
+        assert pooled.committed_history_count == 4
+
+    def test_pre_dispatch_redirect_survives_restart_via_session_resume(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-predispatch-restart")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        sid = "sess-predispatch-restart"
+        key = _key(hermes_home, sid)
+
+        u1 = {"role": "user", "content": "Remember token KESTREL-9"}
+        u2 = {"role": "user", "content": "Write the report RESTART_U2"}
+        pool1 = pool_mod.ACPSessionPool()
+        try:
+            c1 = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool1)
+            armed = _cancel_turns_in_set_mode(c1, monkeypatch)
+            a1 = {"role": "assistant", "content": _complete(c1, [SYSTEM, u1], sid)}
+            _redirect_before_dispatch(c1, armed, [SYSTEM, u1, a1, u2], sid)
+            _wait_idle(pool1, key)
+        finally:
+            pool1.shutdown_all_sync()
+
+        rec = session_store.SessionStore(hermes_home).load(*key)
+        assert rec is not None, "a pre-dispatch redirect must keep the resume record"
+        assert rec.committed_history_count == 2
+        assert rec.interrupted_prefix_count == 0
+
+        pool2 = pool_mod.ACPSessionPool()
+        try:
+            c2 = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool2)
+            correction = {"role": "user", "content": "Make it a table RESTART_FIX"}
+            out = _complete(c2, [SYSTEM, u1, a1, u2, PLACEHOLDER, correction], sid)
+            assert "sid=fake-sess-1,turn=2" in out
+            assert "KESTREL-9" not in out
+            assert out.index("RESTART_U2") < out.index(NOTE) < out.index("RESTART_FIX")
+            methods2 = [m.get("method") for m in fake["read_log"]() if "method" in m]
+            assert "session/resume" in methods2
+            assert "session/new" not in methods2
+            rec2 = session_store.SessionStore(hermes_home).load(*key)
+            assert rec2 is not None
+            assert rec2.acp_session_id == "fake-sess-1"
+            assert rec2.committed_history_count == 6
+        finally:
+            pool2.shutdown_all_sync()
+
+    @pytest.mark.parametrize("reply_kind", ["other_provider_reply", "interrupted_partial", "tool_call"])
+    def test_real_assistant_reply_after_unsent_user_reseeds(
+        self,
+        reply_kind: str,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        pool: pool_mod.ACPSessionPool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """agy never ran u2, so a real assistant row after it came from elsewhere: reseed."""
+        fake = make_fake_agy(name=f"agy-predispatch-guard-{reply_kind}")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        sid = f"sess-predispatch-guard-{reply_kind}"
+        key = _key(hermes_home, sid)
+        client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+        armed = _cancel_turns_in_set_mode(client, monkeypatch)
+
+        u1 = {"role": "user", "content": "Remember token KESTREL-9"}
+        a1 = {"role": "assistant", "content": _complete(client, [SYSTEM, u1], sid)}
+        u2 = {"role": "user", "content": "Write the report GUARD_U2"}
+        _redirect_before_dispatch(client, armed, [SYSTEM, u1, a1, u2], sid)
+        first = _wait_idle(pool, key)
+
+        if reply_kind == "other_provider_reply":
+            reply = {"role": "assistant", "content": "A complete reply from some other provider."}
+        elif reply_kind == "interrupted_partial":
+            reply = {"role": "assistant", "content": "Partial text from a lost run", "finish_reason": "interrupted"}
+        else:
+            reply = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "x", "arguments": "{}"}}],
+            }
+        correction = {"role": "user", "content": "Next question GUARD_NEW"}
+        history = [SYSTEM, u1, a1, u2, reply, correction]
+        out = _complete(client, history, sid)
+        assert ",turn=1," in out, out
+        assert "<prior_conversation_context>" in out
+        assert "KESTREL-9" in out and "GUARD_NEW" in out
+        assert UNSENT_HEADER not in out
+
+        second = _wait_idle(pool, key)
+        assert second is not first
+        assert first.acp.is_alive is False
+        rec = session_store.SessionStore(hermes_home).load(*key)
+        assert rec is not None and rec.committed_history_count == len(history)
+
+
 class TestDivergedHistoryAfterInterruptReseeds:
     @pytest.mark.parametrize("variant", ["undo", "edited_past_turn", "completed_assistant_in_gap"])
     def test_diverged_history_after_interrupt_falls_back_to_condensed_reseed(
@@ -861,5 +1103,69 @@ class TestLiveAgyInterruptKeepsSession:
             assert after[0].acp.proc.pid == pid
             assert after[0].committed_history_count == 6
             assert not after[0].has_pending_interrupt
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_live_agy_redirect_before_dispatch_reuses_session_with_unsent_context(
+        self,
+        isolated_hermes_env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if not shutil.which("agy"):
+            pytest.skip("`agy` CLI is not installed on PATH")
+        monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_USE_ENV_HOME", raising=False)
+
+        work_dir = isolated_hermes_env["tmp_path"] / "live-predispatch-workspace"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        sid = "live-predispatch-redirect"
+        common: dict[str, Any] = {
+            "model": "gemini-4-hydrogen",
+            "_acp_session_id": sid,
+            "_acp_cwd": str(work_dir),
+            "_acp_reasoning_config": {"effort": "low"},
+        }
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(pool=pool)
+            armed = _cancel_turns_in_set_mode(client, monkeypatch)
+            u1 = {"role": "user", "content": "Remember the code word HERON-5 and reply OK."}
+            r1 = client.chat.completions.create(messages=[u1], stream=False, **common)
+            a1 = {"role": "assistant", "content": r1.choices[0].message.content}
+            assert a1["content"]
+            first = list(pool._sessions.values())
+            assert len(first) == 1
+            acp_sid = first[0].acp_session_id
+            pid = first[0].acp.proc.pid
+
+            # Redirected during set-up: session/prompt is never sent for u2.
+            u2 = {"role": "user", "content": "Count slowly from 1 to 200 with a short note on each number."}
+            armed.set()
+            try:
+                with pytest.raises(acp_client_mod.AntigravityTurnCancelled):
+                    client.chat.completions.create(messages=[u1, a1, u2], stream=False, **common)
+            finally:
+                armed.clear()
+
+            u3 = {
+                "role": "user",
+                "content": (
+                    "Don't do that. In one short line: what was the code word, and what number "
+                    "had I asked you to count up to?"
+                ),
+            }
+            r3 = client.chat.completions.create(
+                messages=[u1, a1, u2, PLACEHOLDER, u3],
+                stream=False,
+                **common,
+            )
+            text3 = str(r3.choices[0].message.content)
+            assert "HERON-5" in text3.upper(), text3
+            assert "200" in text3, text3
+
+            after = list(pool._sessions.values())
+            assert len(after) == 1
+            assert after[0].acp_session_id == acp_sid, "must reuse the same agy session"
+            assert after[0].acp.proc.pid == pid
+            assert after[0].committed_history_count == 6
         finally:
             pool.shutdown_all_sync()

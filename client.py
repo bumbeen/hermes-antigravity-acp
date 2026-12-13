@@ -125,6 +125,7 @@ INSTALL_HINT = (
 
 # Prefixed to the delta prompt when a session is reused right after a clean user interrupt.
 INTERRUPTED_PIVOT_NOTE = "[Previous request was interrupted by the user.]"
+UNSENT_REQUEST_HEADER = "[Earlier user request, interrupted before you could answer it:]"
 
 
 class AntigravityBinaryMissing(RuntimeError):
@@ -645,6 +646,35 @@ def message_to_acp_blocks(
             blocks.append({"type": "text", "text": part["text"]})
 
     return blocks or [{"type": "text", "text": ""}]
+
+
+def build_unsent_redirect_blocks(
+    unsent_messages: Sequence[Mapping[str, Any]],
+    *,
+    supports_images: bool = True,
+    supports_audio: bool = False,
+    supports_embedded_context: bool = False,
+) -> list[dict[str, Any]]:
+    """Return ACP blocks replaying user requests agy never received, before the pivot note.
+
+    Used when a turn was cancelled before ``session/prompt`` was sent (a mid-turn redirect
+    during set-up): the reused session lacks that request, but the current message (the
+    correction) refers to it.
+    """
+    blocks: list[dict[str, Any]] = []
+    for msg in unsent_messages:
+        blocks.append({"type": "text", "text": UNSENT_REQUEST_HEADER})
+        blocks.extend(
+            message_to_acp_blocks(
+                msg.get("content"),
+                supports_images=supports_images,
+                supports_audio=supports_audio,
+                supports_embedded_context=supports_embedded_context,
+            )
+        )
+    if blocks:
+        blocks.append({"type": "text", "text": INTERRUPTED_PIVOT_NOTE})
+    return blocks
 
 
 def _split_messages(
@@ -2664,6 +2694,16 @@ class AntigravityACPClient:
                                             {"type": "text", "text": INTERRUPTED_PIVOT_NOTE},
                                             *content_blocks,
                                         ]
+                                    elif pooled.unsent_redirect_messages:
+                                        content_blocks = [
+                                            *build_unsent_redirect_blocks(
+                                                pooled.unsent_redirect_messages,
+                                                supports_images=pooled.acp.supports_images,
+                                                supports_audio=pooled.acp.supports_audio,
+                                                supports_embedded_context=pooled.acp.supports_embedded_context,
+                                            ),
+                                            *content_blocks,
+                                        ]
 
                                     if _is_cancelled() or pooled.acp._turn_cancelled:
                                         raise _make_cancel_exc()
@@ -2887,12 +2927,17 @@ class AntigravityACPClient:
                 try:
                     kind, payload = turn.queue.get(timeout=0.2)
                 except queue.Empty:
-                    if fut.done():
+                    if not fut.done():
+                        continue
+                    # The producer may have queued its last items (final chunk, "done" or
+                    # "error") between the timeout and this check: drain them first.
+                    try:
+                        kind, payload = turn.queue.get_nowait()
+                    except queue.Empty:
                         exc = fut.exception()
                         if exc is not None:
                             raise exc
                         break
-                    continue
 
                 if kind == "chunk":
                     yield payload

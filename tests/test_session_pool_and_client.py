@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import queue
 import threading
 import time
 from types import SimpleNamespace
@@ -2584,3 +2585,76 @@ class TestMultimodalAndAttachmentParity:
         # Inner body respects max_chars
         inner = formatted.split("\n\n", 1)[1].rsplit("\n</prior_conversation_context>", 1)[0]
         assert len(inner) <= 2000
+
+
+class _FinalChunkRaceQueue(queue.Queue):
+    """Turn queue that reproduces the consumer race once: when the final chunk is next,
+    wait until the producer future is done, then report an empty ``get(timeout=...)``."""
+
+    def __init__(self, turn: Any) -> None:
+        super().__init__()
+        self.turn = turn
+        self.raced = False
+
+    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        if not self.raced and timeout is not None:
+            deadline = time.monotonic() + timeout
+            while not self.qsize() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            with self.mutex:
+                head = self.queue[0] if self.queue else None
+            if head and head[0] == "chunk" and getattr(head[1], "_response", None) is not None:
+                self.raced = True
+                end = time.monotonic() + 5.0
+                while time.monotonic() < end:
+                    fut = self.turn._future
+                    if fut is not None and fut.done() and self.qsize() >= 2:
+                        break
+                    time.sleep(0.005)
+                raise queue.Empty
+        return super().get(block, timeout)
+
+
+class TestConsumerDrainsQueueAfterProducerDone:
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_final_chunk_queued_after_empty_poll_is_not_dropped(
+        self,
+        stream: bool,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name=f"agy-drain-{stream}")
+        queues: list[_FinalChunkRaceQueue] = []
+        orig_init = acp_client_mod._ActiveTurn.__init__
+
+        def _init(self_turn: Any, pool: Any) -> None:
+            orig_init(self_turn, pool)
+            self_turn.queue = _FinalChunkRaceQueue(self_turn)
+            queues.append(self_turn.queue)
+
+        monkeypatch.setattr(acp_client_mod._ActiveTurn, "__init__", _init)
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            result = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "system", "content": "Be helpful."}, {"role": "user", "content": "@@tool"}],
+                stream=stream,
+                _acp_session_id=f"sess-drain-{stream}",
+            )
+            if stream:
+                chunks = list(result)
+                assert "".join(c.choices[0].delta.content or "" for c in chunks) == "Before tool.\n\nAfter tool."
+                final = chunks[-1]
+                assert final.choices[0].finish_reason == "stop"
+                usage = final.usage
+            else:
+                assert result.choices[0].message.content == "Before tool.\n\nAfter tool."
+                assert result.choices[0].finish_reason == "stop"
+                usage = result.usage
+            assert queues and queues[0].raced, "the race was not reproduced"
+            assert usage.prompt_tokens == 30
+            assert usage.completion_tokens == 15
+            assert usage.total_tokens == 45
+        finally:
+            pool.shutdown_all_sync()

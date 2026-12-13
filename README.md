@@ -1,5 +1,8 @@
 # Hermes Antigravity ACP
 
+> [!IMPORTANT]
+> **This plugin was entirely vibe coded.** Before installing or trusting it with your setup, have your own AI agent review the source code against how you use Hermes to make sure it actually helps your workflow and does what you expect.
+
 Standalone **Hermes Agent v1.0.0** `kind: model-provider` plugin that drives the official, unmodified Google Antigravity CLI (`agy acp`) over persistent stateful **Agent Client Protocol (ACP)** sessions.
 
 Works across **Hermes Desktop**, **Ink TUI**, **CLI**, **Discord**, **Telegram**, **Slack**, **WhatsApp**, and **Memory Providers** (built-in memory + external providers like Honcho, Mem0, and Hindsight) with **zero core Hermes patches**.
