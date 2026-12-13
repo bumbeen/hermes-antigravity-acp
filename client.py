@@ -2194,6 +2194,34 @@ class AntigravityACPClient:
                 return InterruptedError("Antigravity turn interrupted")
             return AntigravityTurnCancelled("Antigravity ACP turn cancelled")
 
+        def _steer_poll() -> str | None:
+            """Drain Hermes's pending ``/steer`` text for the running turn (None when idle/cancelled)."""
+            if _is_cancelled() or not getattr(agent, "_pending_steer", None):
+                return None
+            drain = getattr(agent, "_drain_pending_steer", None)
+            if not callable(drain):
+                return None
+            text = drain()
+            return text if isinstance(text, str) and text.strip() else None
+
+        def _requeue_steer(text: str) -> None:
+            """Put steer text agy never accepted back, so Hermes delivers it after the turn."""
+            try:
+                from agent.interrupt_control import requeue_drained_steer
+            except ImportError:
+                requeue_drained_steer = None
+            try:
+                if requeue_drained_steer is not None:
+                    requeue_drained_steer(agent, text)
+                    return
+            except Exception:
+                logger.debug("antigravity-acp: requeue_drained_steer failed", exc_info=True)
+            steer = getattr(agent, "steer", None)
+            if callable(steer):
+                steer(text)
+            else:
+                logger.warning("antigravity-acp: could not requeue a steer agy never accepted")
+
         async def _producer() -> None:
             emitted_text_parts: list[str] = []
             emitted_reasoning_parts: list[str] = []
@@ -2728,6 +2756,12 @@ class AntigravityACPClient:
                                         inactivity_timeout=settings.turn_inactivity_timeout_seconds,
                                         keepalive_interval=10.0,
                                         cancel_check=_is_cancelled,
+                                        # agy < 1.5.0 queues a second prompt as its own turn: leave
+                                        # the steer buffered for Hermes's post-turn leftover_steer.
+                                        steer_poll=(
+                                            _steer_poll if pooled.acp.supports_prompt_steer else None
+                                        ),
+                                        on_steer_requeue=_requeue_steer,
                                     )
                                     if not _is_cancelled() and not turn_result.interrupted:
                                         full_text = "".join(emitted_text_parts) or turn_result.text

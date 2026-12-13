@@ -219,6 +219,51 @@ _MAX_DIFF_LINE_PRODUCT = 4_000_000
 _DIFF_OMITTED_NOTE = "[diff omitted: file too large for inline preview]"
 _AUTH_LOGIN_HINT = "Antigravity CLI (`agy`) is not signed in. Run `agy login` in a terminal, then try again."
 CANCEL_GRACE_SECONDS: float = 10.0
+# `agy acp` 1.5.0+ steers a running turn with another `session/prompt` on the same session
+# (verified live on 1.5.30): it answers the running prompt `end_turn` (no usage) at once and
+# carries the turn on under the new one; 1.4 queues the second prompt as its own turn.
+PROMPT_STEER_MIN_VERSION: tuple[int, int, int] = (1, 5, 0)
+# How often a turn that can be steered checks for a pending steer.
+STEER_POLL_SECONDS: float = 0.2
+_AGY_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+# Token counters that add up across the prompts of one steered turn (context fill does not).
+_SUMMED_USAGE_GROUPS: tuple[tuple[str, ...], ...] = tuple(
+    group for group in _USAGE_FIELD_GROUPS if group[0] not in ("used", "size")
+)
+
+
+def parse_agy_version(raw: Any) -> tuple[int, int, int] | None:
+    """``agentInfo.version`` as ``(major, minor, patch)``; None when missing or unparseable."""
+    if not isinstance(raw, str):
+        return None
+    match = _AGY_VERSION_RE.match(raw.strip())
+    return (int(match[1]), int(match[2]), int(match[3])) if match else None
+
+
+def _usage_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def sum_segment_usage(segments: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Add the token counters of a steered turn's prompt responses (context fill excluded).
+
+    Live agy 1.5.30 answers a superseded prompt with no usage and reports the whole steered
+    turn on the last prompt, so the sum counts each token once; a prompt that ended on its own
+    before the steer arrived reports its own tokens, which the sum then adds correctly.
+    """
+    total: dict[str, Any] = {}
+    for group in _SUMMED_USAGE_GROUPS:
+        values = [
+            num
+            for seg in segments
+            for num in (_usage_number(extract_usage_fields(seg).get(key)) for key in group)
+            if num is not None
+        ]
+        if values:
+            total[group[0]] = sum(values)
+    return total
 
 
 class ACPError(RuntimeError):
@@ -774,6 +819,29 @@ class _TurnState:
         self.cancelled_at: float | None = None
 
 
+@dataclass
+class _PromptRpc:
+    """One ``session/prompt`` RPC of a running turn (a steer carries its text for requeue)."""
+
+    rid: int
+    fut: asyncio.Future[dict[str, Any]]
+    steer_text: str | None = None
+
+
+def _prompt_response_usage(result: Mapping[str, Any]) -> dict[str, Any]:
+    """A ``session/prompt`` response's usage merged with its ``_meta.antigravity.turnUsage``."""
+    usage: dict[str, Any] = {}
+    resp_usage = result.get("usage")
+    if isinstance(resp_usage, Mapping):
+        merge_usage_fields(usage, resp_usage)
+    meta = result.get("_meta")
+    ag_meta = meta.get("antigravity") if isinstance(meta, Mapping) else None
+    turn_meta_usage = ag_meta.get("turnUsage") if isinstance(ag_meta, Mapping) else None
+    if isinstance(turn_meta_usage, Mapping):
+        merge_usage_fields(usage, turn_meta_usage)
+    return usage
+
+
 class ACPSession:
     """Persistent stateful JSON-RPC 2.0 ACP client driving one ``agy acp`` subprocess."""
 
@@ -868,6 +936,16 @@ class ACPSession:
     def supports_embedded_context(self) -> bool:
         prompt_caps = self.agent_capabilities.get("promptCapabilities")
         return isinstance(prompt_caps, Mapping) and prompt_caps.get("embeddedContext") is True
+
+    @property
+    def agy_version(self) -> tuple[int, int, int] | None:
+        return parse_agy_version(self.agent_info.get("version"))
+
+    @property
+    def supports_prompt_steer(self) -> bool:
+        """True when agy (>= 1.5.0) steers a running turn with a concurrent ``session/prompt``."""
+        version = self.agy_version
+        return version is not None and version >= PROMPT_STEER_MIN_VERSION
 
     @property
     def supports_system_append(self) -> bool:
@@ -1826,8 +1904,18 @@ class ACPSession:
         keepalive_interval: float = 10.0,
         *,
         cancel_check: Callable[[], bool] | None = None,
+        steer_poll: Callable[[], str | None] | None = None,
+        on_steer_requeue: Callable[[str], None] | None = None,
     ) -> TurnResult:
-        """Send one ``session/prompt`` turn and stream updates until completion."""
+        """Send one ``session/prompt`` turn and stream updates until completion.
+
+        With ``steer_poll`` on agy >= 1.5.0 (:attr:`supports_prompt_steer`), steer text it returns
+        while the turn runs goes to agy as another ``session/prompt`` on the same session, never
+        ``session/cancel``: agy settles the running prompt and carries the turn on, which then
+        follows the newest prompt (steers chain). Steer text agy never accepted (the send failed,
+        or agy refused it while the prompt before it still ran) goes back via ``on_steer_requeue``.
+        ``steer_poll`` is never called on older agy, or once the turn is cancelled.
+        """
         if not self.session_id:
             raise ACPError("Cannot prompt before start_session()")
         if self._turn is not None:
@@ -1851,20 +1939,14 @@ class ACPSession:
                 *blocks,
             ]
 
-        self._counter += 1
-        rid = self._counter
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._waiters[rid] = fut
+        steerable = steer_poll is not None and self.supports_prompt_steer
+        # The turn's session/prompt RPCs in send order; the last one is live, earlier ones
+        # were superseded by a steer.
+        rpcs: list[_PromptRpc] = []
+        dropped: list[_PromptRpc] = []
 
         try:
-            await self._send({
-                "id": rid,
-                "method": "session/prompt",
-                "params": {
-                    "sessionId": self.session_id,
-                    "prompt": blocks,
-                },
-            })
+            await self._send_prompt_rpc(rpcs, blocks)
             self._pending_first_prompt = None
 
             last_keepalive = time.monotonic()
@@ -1875,62 +1957,89 @@ class ACPSession:
             cancel_grace = max(0.0, float(CANCEL_GRACE_SECONDS))
             if cancel_grace > 0:
                 poll_slice = min(poll_slice, max(0.02, cancel_grace / 4.0))
+            if steerable:
+                poll_slice = min(poll_slice, STEER_POLL_SECONDS)
 
-            while not fut.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(fut), timeout=poll_slice)
-                except TimeoutError:
-                    now = time.monotonic()
-                    if not turn.cancelled and (
-                        self._turn_cancelled or (cancel_check is not None and cancel_check())
-                    ):
-                        turn.cancelled = True
-                        if turn.cancelled_at is None:
-                            turn.cancelled_at = now
-                        with suppress(Exception):
-                            await self.cancel_turn()
+            while True:
+                if turn.cancelled:
+                    # A cancelled turn waits for every prompt it sent, superseded ones included.
+                    outstanding = [rpc.fut for rpc in rpcs if not rpc.fut.done()]
+                    if not outstanding:
+                        break
+                else:
+                    live = rpcs[-1]
+                    if live.fut.done():
+                        if self._drop_refused_steer(rpcs, dropped, on_steer_requeue):
+                            # Requeued steers wait for the turn's end (no re-send loop).
+                            steerable = False
+                            continue
+                        break
+                    outstanding = [live.fut]
+                done, _ = await asyncio.wait(outstanding, timeout=poll_slice)
+                if done:
+                    continue
 
-                    if turn.cancelled:
-                        if turn.cancelled_at is None:
-                            turn.cancelled_at = now
-                        if (now - turn.cancelled_at) >= max(0.0, float(CANCEL_GRACE_SECONDS)):
-                            return TurnResult(
-                                stop_reason="cancelled",
-                                interrupted=True,
-                                cancel_grace_expired=True,
-                            )
-                        continue
-
-                    if keepalive_interval > 0 and (now - last_keepalive) >= keepalive_interval:
-                        last_keepalive = now
-                        _safe_invoke(cb.on_keepalive)
-
-                    if self.waiting_for_user:
-                        # Pause inactivity timeout while waiting on interactive permission/elicitation.
-                        self._last_activity = now
-                        continue
-
-                    if inactivity_timeout > 0 and (now - self._last_activity) >= inactivity_timeout:
-                        turn.cancelled = True
+                now = time.monotonic()
+                if not turn.cancelled and (
+                    self._turn_cancelled or (cancel_check is not None and cancel_check())
+                ):
+                    turn.cancelled = True
+                    if turn.cancelled_at is None:
                         turn.cancelled_at = now
-                        with suppress(Exception):
-                            await self.cancel_turn()
-                        raise ACPError(
-                            f"Antigravity turn timed out after {inactivity_timeout:.0f}s of inactivity"
-                        ) from None
+                    with suppress(Exception):
+                        await self.cancel_turn()
 
-            result = fut.result()
+                if turn.cancelled:
+                    if turn.cancelled_at is None:
+                        turn.cancelled_at = now
+                    if (now - turn.cancelled_at) >= max(0.0, float(CANCEL_GRACE_SECONDS)):
+                        return TurnResult(
+                            stop_reason="cancelled",
+                            interrupted=True,
+                            cancel_grace_expired=True,
+                        )
+                    continue
+
+                # A steer waits while a permission/elicitation prompt is open, so agy never
+                # moves the turn on under a question the user is still answering.
+                if (
+                    steerable
+                    and steer_poll is not None
+                    and not self._turn_cancelled
+                    and not self.waiting_for_user
+                ):
+                    steerable = await self._dispatch_steer(rpcs, steer_poll, on_steer_requeue)
+
+                if keepalive_interval > 0 and (now - last_keepalive) >= keepalive_interval:
+                    last_keepalive = now
+                    _safe_invoke(cb.on_keepalive)
+
+                if self.waiting_for_user:
+                    # Pause inactivity timeout while waiting on interactive permission/elicitation.
+                    self._last_activity = now
+                    continue
+
+                if inactivity_timeout > 0 and (now - self._last_activity) >= inactivity_timeout:
+                    turn.cancelled = True
+                    turn.cancelled_at = now
+                    with suppress(Exception):
+                        await self.cancel_turn()
+                    raise ACPError(
+                        f"Antigravity turn timed out after {inactivity_timeout:.0f}s of inactivity"
+                    ) from None
+
+            result = rpcs[-1].fut.result()
             stop_reason = str(result.get("stopReason") or result.get("stop_reason") or "")
-            resp_usage = result.get("usage")
-            if isinstance(resp_usage, Mapping):
-                merge_usage_fields(turn.usage, resp_usage)
-            meta = result.get("_meta")
-            if isinstance(meta, Mapping):
-                ag_meta = meta.get("antigravity")
-                if isinstance(ag_meta, Mapping):
-                    turn_meta_usage = ag_meta.get("turnUsage")
-                    if isinstance(turn_meta_usage, Mapping):
-                        merge_usage_fields(turn.usage, turn_meta_usage)
+            segments = [
+                _prompt_response_usage(rpc.fut.result())
+                for rpc in rpcs
+                if rpc.fut.done() and not rpc.fut.cancelled() and rpc.fut.exception() is None
+            ]
+            for segment in segments:
+                merge_usage_fields(turn.usage, segment)
+            if len(segments) > 1:
+                # A steered turn: add the prompts' token counters, keep the latest context fill.
+                merge_usage_fields(turn.usage, sum_segment_usage(segments))
             if turn.usage:
                 self._record_session_context_usage(turn.usage)
 
@@ -1953,11 +2062,88 @@ class ACPSession:
                 interrupted=interrupted,
             )
         finally:
-            self._waiters.pop(rid, None)
-            if not fut.done():
-                fut.cancel()
+            for rpc in (*rpcs, *dropped):
+                self._waiters.pop(rpc.rid, None)
+                if not rpc.fut.done():
+                    rpc.fut.cancel()
+                elif not rpc.fut.cancelled():
+                    rpc.fut.exception()  # Mark retrieved: a superseded prompt's error is not the turn's.
             if self._turn is turn:
                 self._turn = None
+
+    async def _send_prompt_rpc(
+        self,
+        rpcs: list[_PromptRpc],
+        blocks: list[dict[str, Any]],
+        steer_text: str | None = None,
+    ) -> None:
+        """Register and send one ``session/prompt`` of the running turn (appended to *rpcs* first)."""
+        self._counter += 1
+        rpc = _PromptRpc(self._counter, asyncio.get_running_loop().create_future(), steer_text)
+        self._waiters[rpc.rid] = rpc.fut
+        rpcs.append(rpc)
+        await self._send({
+            "id": rpc.rid,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": self.session_id,
+                "prompt": blocks,
+            },
+        })
+
+    async def _dispatch_steer(
+        self,
+        rpcs: list[_PromptRpc],
+        steer_poll: Callable[[], str | None],
+        on_steer_requeue: Callable[[str], None] | None,
+    ) -> bool:
+        """Send pending steer text as the turn's next ``session/prompt`` (no ``session/cancel``).
+
+        False once a steer had to be requeued: the turn steers no more (no re-send loop).
+        """
+        try:
+            text = steer_poll()
+        except Exception:
+            return True
+        if not isinstance(text, str) or not text.strip():
+            return True
+        try:
+            await self._send_prompt_rpc(rpcs, [{"type": "text", "text": text}], steer_text=text)
+        except Exception:
+            # agy never saw it: hand the text back so Hermes delivers it after the turn.
+            failed = rpcs.pop()
+            self._waiters.pop(failed.rid, None)
+            failed.fut.cancel()
+            _safe_invoke(on_steer_requeue, text)
+            return False
+        self.touch_activity()
+        return True
+
+    def _drop_refused_steer(
+        self,
+        rpcs: list[_PromptRpc],
+        dropped: list[_PromptRpc],
+        on_steer_requeue: Callable[[str], None] | None,
+    ) -> bool:
+        """Undo a steer agy refused while the prompt it would supersede still runs; True if so.
+
+        agy settles the running prompt the moment it accepts a steer, so an error on the steer
+        while that prompt is still open means agy never took it: requeue its text and follow the
+        earlier prompt again. Once the earlier prompt settled, the steer's error is the turn's.
+        """
+        live = rpcs[-1]
+        if (
+            live.steer_text is None
+            or len(rpcs) < 2
+            or rpcs[-2].fut.done()
+            or live.fut.cancelled()
+            or not isinstance(live.fut.exception(), ACPError)
+        ):
+            return False
+        dropped.append(rpcs.pop())
+        self._waiters.pop(live.rid, None)
+        _safe_invoke(on_steer_requeue, live.steer_text)
+        return True
 
     async def cancel_turn(self) -> None:
         """Cancel pending interactive requests and send ``session/cancel``."""

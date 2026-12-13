@@ -27,6 +27,14 @@ Prompt directives (inside user text blocks):
   - `@@slow <seconds>`: waits cleanly while honoring `session/cancel`
   - `@@stream_until_cancel [tag]`: streams `<tag>-N` chunks until `session/cancel`, then
     returns `stopReason: cancelled`; the session stays alive and remembers the prompt
+  - `@@steerable [tag] [max_chunks] [deaf]`: streams `<tag>-N` chunks until `session/cancel`, a
+    steer, or `max_chunks` (default 500; `deaf` ignores `session/cancel` from then on). Like live
+    agy 1.5.30 (`--version` >= 1.5.0), a second `session/prompt` on the session while it runs
+    is a steer: the running prompt is answered `end_turn` (no usage) at once, the current step
+    streams a few more chunks, then the steer runs as the next step under the new prompt (a steer
+    whose text is itself `@@steerable <tag2>` keeps streaming, so steers chain). The last prompt
+    returns the whole turn's usage; `session/cancel` answers it `cancelled` with that usage.
+    A steer containing `@@reject_steer` is refused with a JSON-RPC error and changes nothing.
   - `@@ignore_cancel <seconds>`: emits one chunk, then ignores `session/cancel` for <seconds>
   - `@@auth_error`: returns JSON-RPC `-32000` Authentication required
   - `@@dump_log`: flushes received RPC transcript to `--log` / `FAKE_AGY_LOG`
@@ -42,6 +50,9 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+
+# `@@steerable [tag] [max_chunks] [deaf]` (see the module docstring).
+_STEERABLE_RE = re.compile(r"@@steerable(?:[ \t]+(?!deaf\b)([^\s\d]\S*))?((?:[ \t]+(?:\d+|deaf)\b)*)")
 
 DEFAULT_AVAILABLE_MODELS: list[dict[str, Any]] = [
     {"modelId": "gemini-4-neon", "name": "Gemini 4 Neon", "description": "Default Gemini 4"},
@@ -151,6 +162,8 @@ class FakeAgyServer:
         self.per_model_thinking = False
         # With --per-model-thinking: the model a fresh session starts on (agy's account default).
         self.default_model = "gemini-4-neon"
+        # agentInfo.version; >= 1.5.0 steers a running `@@steerable` prompt with the next prompt.
+        self.version = "1.5.30"
 
         i = 0
         while i < len(argv):
@@ -189,7 +202,11 @@ class FakeAgyServer:
                 self.per_model_thinking = True
             elif arg.startswith("--default-model="):
                 self.default_model = arg.split("=", 1)[1]
+            elif arg.startswith("--version="):
+                self.version = arg.split("=", 1)[1]
             i += 1
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)", self.version)
+        self.steers_with_prompt = bool(match) and tuple(int(g) for g in match.groups()) >= (1, 5, 0)
 
         self._write_lock = asyncio.Lock()
         self._server_req_id = 1000
@@ -473,6 +490,12 @@ class FakeAgyServer:
         # The interrupt triggers match only the final text block (the actual user message), so a
         # condensed-history reseed that quotes an earlier interrupted prompt does not re-fire them.
         last_text = text_parts[-1] if text_parts else ""
+        if _STEERABLE_RE.search(last_text):
+            sess["history"].append(full_prompt)
+            self._save_shared_session(sid, sess)
+            await self._run_steerable_turn(sid, sess, rid, last_text, turn_num)
+            return
+
         stream_match = re.search(r"@@stream_until_cancel(?:\s+(\S+))?", last_text)
         if stream_match:
             # Like real agy 1.5.30: the interrupted prompt stays in session memory and
@@ -1057,6 +1080,101 @@ class FakeAgyServer:
         })
         await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
 
+    async def _accept_steer(self, steered: dict[str, Any], rid: Any, params: dict[str, Any]) -> None:
+        """A `session/prompt` while a `@@steerable` turn runs: supersede the live prompt (agy 1.5.x)."""
+        text = "\n".join(
+            str(blk.get("text") or "")
+            for blk in params.get("prompt") or []
+            if isinstance(blk, dict) and blk.get("type") == "text"
+        )
+        if "@@reject_steer" in text:
+            await self.send({"id": rid, "error": {"code": -32603, "message": "Steer rejected"}})
+            return
+        superseded = steered["live_rid"]
+        steered["live_rid"] = rid
+        steered["pending"].append(text)
+        self._record_log({"_event": "steer_superseded", "rid": superseded, "by": rid})
+        await self.send({"id": superseded, "result": {"stopReason": "end_turn"}})
+
+    async def _run_steerable_turn(
+        self, sid: str, sess: dict[str, Any], rid: Any, text: str, turn_num: int
+    ) -> None:
+        steered: dict[str, Any] = {"live_rid": rid, "pending": []}
+        sess["steerable"] = steered
+        usage = {"inputTokens": 0, "outputTokens": 0, "thoughtTokens": 0, "totalTokens": 0}
+        step = 1
+        segment = 0
+        current = text
+        deaf = False  # Set by a `deaf` segment: ignores session/cancel from then on.
+        while True:
+            match = _STEERABLE_RE.search(current)
+            if match:
+                tag = match.group(1) or f"seg{segment}"
+                opts = (match.group(2) or "").split()
+                max_chunks = next((int(o) for o in opts if o.isdigit()), 500)
+                deaf = deaf or "deaf" in opts
+                tail = None  # Chunks the current step still streams after a steer lands.
+                for idx in range(max_chunks):
+                    if sess["cancel_event"].is_set() and not deaf:
+                        break
+                    if steered["pending"] and tail is None:
+                        tail = 3
+                    if tail is not None:
+                        if tail == 0:
+                            break
+                        tail -= 1
+                    await self.send_update(sid, {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": f"step-{step}",
+                        "content": {"type": "text", "text": f"{tag}-{idx} "},
+                    })
+                    await asyncio.sleep(0.02)
+                # Each step re-reads the whole context: input grows, context fill does not add up.
+                seg_usage = (5000 + 200 * segment, 20, 4)
+            else:
+                # Like live agy, the steered step's text opens with a paragraph break.
+                await self.send_update(sid, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": f"step-{step}",
+                    "content": {
+                        "type": "text",
+                        "text": f"\n\nSTEERED[sid={sid},turn={turn_num},segment={segment}]: {current}",
+                    },
+                })
+                seg_usage = (5000 + 200 * segment, 10, 2)
+            usage["inputTokens"] += seg_usage[0]
+            usage["outputTokens"] += seg_usage[1]
+            usage["thoughtTokens"] += seg_usage[2]
+            usage["totalTokens"] = usage["inputTokens"] + usage["outputTokens"]
+            context_used = seg_usage[0] + seg_usage[1]
+            if sess["cancel_event"].is_set() and not deaf:
+                sess["steerable"] = None
+                await self.send({
+                    "id": steered["live_rid"],
+                    "result": {"stopReason": "cancelled", "usage": dict(usage)},
+                })
+                return
+            if steered["pending"]:
+                current = "\n".join(steered["pending"])
+                steered["pending"] = []
+                sess["history"].append(current)
+                self._save_shared_session(sid, sess)
+                segment += 1
+                step += 2
+                continue
+            sess["steerable"] = None
+            # Live agy's usage_update carries only context fill at the top level.
+            await self.send_update(sid, {
+                "sessionUpdate": "usage_update",
+                "used": context_used,
+                "size": 1048576,
+            })
+            await self.send({
+                "id": steered["live_rid"],
+                "result": {"stopReason": "end_turn", "usage": dict(usage)},
+            })
+            return
+
     async def handle_message(self, msg: dict[str, Any]) -> None:
         self._record_log(msg)
 
@@ -1087,7 +1205,7 @@ class FakeAgyServer:
                 "id": rid,
                 "result": {
                     "protocolVersion": 2,
-                    "agentInfo": {"name": "fake-agy", "version": "1.5.30-fake"},
+                    "agentInfo": {"name": "fake-agy", "version": self.version},
                     "agentCapabilities": {
                         "promptCapabilities": {
                             "image": not self.no_images,
@@ -1248,6 +1366,10 @@ class FakeAgyServer:
             return
 
         if method == "session/prompt":
+            steered = self._sessions.get(str(params.get("sessionId") or ""), {}).get("steerable")
+            if steered is not None and self.steers_with_prompt:
+                await self._accept_steer(steered, rid, params)
+                return
             task = asyncio.create_task(self.handle_prompt(rid, params))
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
