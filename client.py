@@ -90,7 +90,6 @@ _AUDIO_FORMAT_MIME: dict[str, str] = {
     "pcm": "audio/pcm",
     "pcm16": "audio/pcm",
 }
-_THINKING_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 _THINKING_ALIASES: dict[str, str] = {
     "minimal": "low",
     "low": "low",
@@ -100,11 +99,24 @@ _THINKING_ALIASES: dict[str, str] = {
     "max": "xhigh",
 }
 # Explicitly disabled reasoning: lowered to the model's lowest advertised thought_level.
-THINKING_DISABLED = "none"
+THINKING_DISABLED = _acp_protocol.THINKING_DISABLED
 _DISABLED_EFFORTS: frozenset[str] = frozenset({"none", "off", "false", "disabled"})
-# Hermes surfaces that print MEDIA: tags as literal text (agent/prompt_builder.py PLATFORM_HINTS);
-# an unset platform is the bare CLI (agent_init.py: ``agent.platform or "cli"``).
-_NON_RENDERING_MEDIA_PLATFORMS: frozenset[str] = frozenset({"cli", "tui"})
+# Hermes surfaces where an auto-appended MEDIA: tag is not turned into an attachment: terminals
+# print it as literal text (agent/prompt_builder.py PLATFORM_HINTS), and API/automation/agent
+# surfaces would leak a raw host filesystem path. An unset platform is the bare CLI
+# (agent_init.py: ``agent.platform or "cli"``). Messaging platforms, cron and desktop render it.
+_NON_RENDERING_MEDIA_PLATFORMS: frozenset[str] = frozenset({
+    "cli",
+    "tui",
+    "api_server",
+    "acp",
+    "batch",
+    "subagent",
+    "local",
+    "webhook",
+    "msgraph_webhook",
+    "a2a",
+})
 
 INSTALL_HINT = (
     "Antigravity CLI (`agy`) was not found on PATH. Install Google Antigravity CLI, "
@@ -978,46 +990,22 @@ def _extract_requested_thinking(
     return _THINKING_ALIASES.get(effort, effort)
 
 
-def _renders_media_tags(agent: Any) -> bool:
-    """Whether the agent's surface turns ``MEDIA:`` tags into attachments (not cli/tui/unset)."""
+def _agent_platform(agent: Any) -> str | None:
+    """The agent's normalized Hermes platform name, or ``None`` when unset."""
     platform = getattr(agent, "platform", None)
     if not isinstance(platform, str) or not platform.strip():
-        return False
-    return platform.strip().lower() not in _NON_RENDERING_MEDIA_PLATFORMS
-
-
-def _clamp_thinking_to_levels(thinking: str | None, available: Sequence[str]) -> str | None:
-    """Clamp *thinking* onto *available* levels; ``THINKING_DISABLED`` picks the lowest level."""
-    if not thinking or not available:
         return None
-    if thinking == THINKING_DISABLED:
-        return min(
-            available,
-            key=lambda lv: _THINKING_ORDER.index(lv) if lv in _THINKING_ORDER else len(_THINKING_ORDER),
-        )
-    if thinking in available:
-        return thinking
-    if thinking in _THINKING_ORDER:
-        idx = _THINKING_ORDER.index(thinking)
-        for weaker in reversed(_THINKING_ORDER[:idx]):
-            if weaker in available:
-                return weaker
-    return available[0]
+    return platform.strip().lower()
 
 
-def _clamp_thinking_for_session(acp: ACPSession, thinking: str | None) -> str | None:
-    """Clamp requested thinking effort to the active session's advertised choices."""
-    if not thinking:
-        return None
-    opt = acp._find_config_option("thought_level")
-    if opt is None:
-        return None
-    available = [
-        str(item["value"]).lower()
-        for item in _acp_protocol.options_flat(opt.get("options") or [])
-        if isinstance(item.get("value"), str) and item["value"]
-    ]
-    return _clamp_thinking_to_levels(thinking, available)
+def _renders_media_tags(agent: Any) -> bool:
+    """Whether the agent's surface turns ``MEDIA:`` tags into attachments (messaging, cron, desktop)."""
+    platform = _agent_platform(agent)
+    return platform is not None and platform not in _NON_RENDERING_MEDIA_PLATFORMS
+
+
+_clamp_thinking_to_levels = _acp_protocol.clamp_thinking_to_levels
+_clamp_thinking_for_session = _acp_protocol.clamp_thinking_for_session
 
 
 def _map_finish_reason(stop_reason: str) -> str:
@@ -2522,10 +2510,8 @@ class AntigravityACPClient:
                         content_blocks=aux_blocks,
                         system_prompt=system_prompt,
                         model=effective_model,
-                        # A fresh aux session: clamp against the model's known levels up front.
-                        thinking=_clamp_thinking_to_levels(
-                            thinking, _config.thinking_levels_for_model(effective_model)
-                        ),
+                        # Clamped inside against the fresh session's live configOptions.
+                        thinking=thinking,
                         extra_args=self._extra_args,
                         callbacks=callbacks,
                         inactivity_timeout=settings.turn_inactivity_timeout_seconds,
@@ -2707,7 +2693,7 @@ class AntigravityACPClient:
                                         full_text = "".join(emitted_text_parts) or turn_result.text
                                         if turn_media and _renders_media_tags(agent):
                                             media_suffix = _bridge_tools.build_turn_media_suffix(
-                                                turn_media, full_text
+                                                turn_media, full_text, platform=_agent_platform(agent)
                                             )
                                         # Hermes stores the reply with its MEDIA: suffix, so the
                                         # committed transcript must hash the same text.

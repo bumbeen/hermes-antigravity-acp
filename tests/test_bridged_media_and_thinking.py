@@ -162,7 +162,88 @@ class TestProducerMediaExtraction:
         assert extract("text_to_speech", voice) == (["/tts/say.ogg"], True)
         plain = json.dumps({"success": True, "media_tag": "MEDIA:/tts/say.mp3"})
         assert extract("text_to_speech", plain) == (["/tts/say.mp3"], False)
-        assert extract("text_to_speech", json.dumps({"success": True, "file_path": "/tts/say.ogg"})) == ([], False)
+        # The stock JSON result's own path fields count; voice_compatible alone sets the flag.
+        assert extract("text_to_speech", json.dumps({"success": True, "file_path": "/tts/say.ogg"})) == (
+            ["/tts/say.ogg"],
+            False,
+        )
+        assert extract("text_to_speech_tool", {"success": True, "file_path": "/tts/v.ogg", "voice_compatible": True}) == (
+            ["/tts/v.ogg"],
+            True,
+        )
+        # A non-JSON text result still uses the extension-anchored MEDIA: tags.
+        assert extract("text_to_speech", "[[audio_as_voice]]\nMEDIA:/tts/text.ogg") == (["/tts/text.ogg"], True)
+
+    def test_tts_multi_chunk_json_result(self) -> None:
+        a, b = "/tmp/hermes-tts/part1.ogg", "/tmp/hermes-tts/part2.ogg"
+        raw = json.dumps({
+            "success": True,
+            "file_path": a,
+            "file_paths": [a, b],
+            "media_tag": f"[[audio_as_voice]]\nMEDIA:{a}\nMEDIA:{b}",
+            "provider": "edge",
+            "voice_compatible": True,
+        })
+        assert hermes_bridge_tools.extract_produced_media("text_to_speech", raw) == ([a, b], True)
+        # media_tag alone (no path fields) splits on its real newlines too.
+        tag_only = json.dumps({"success": True, "media_tag": f"MEDIA:{a}\nMEDIA:{b}"})
+        assert hermes_bridge_tools.extract_produced_media("text_to_speech", tag_only) == ([a, b], False)
+
+    def test_tts_windows_and_spaced_paths_survive_intact(self) -> None:
+        extract = hermes_bridge_tools.extract_produced_media
+        # ``\n`` here is a literal backslash + "n" inside a Windows path, never a line break.
+        win = "C:\\Users\\nobody\\AppData\\Local\\Temp\\tts.ogg"
+        raw_win = json.dumps({
+            "success": True,
+            "file_path": win,
+            "file_paths": [win],
+            "media_tag": f"[[audio_as_voice]]\nMEDIA:{win}",
+            "voice_compatible": True,
+        })
+        assert extract("text_to_speech", raw_win) == ([win], True)
+        spaced = "/Users/Jane Doe/audio.ogg"
+        raw_spaced = json.dumps({
+            "success": True,
+            "file_path": spaced,
+            "media_tag": f"MEDIA:{spaced}",
+            "voice_compatible": False,
+        })
+        assert extract("text_to_speech", raw_spaced) == ([spaced], False)
+
+    def test_tts_failed_json_yields_nothing(self) -> None:
+        extract = hermes_bridge_tools.extract_produced_media
+        assert extract("text_to_speech", json.dumps({"success": False})) == ([], False)
+        assert extract("text_to_speech", json.dumps({
+            "success": False,
+            "error": "provider down",
+            "file_path": "/tts/stale.ogg",
+            "media_tag": "[[audio_as_voice]]\nMEDIA:/tts/stale.ogg",
+        })) == ([], False)
+        assert extract("text_to_speech", {"error": "no success key", "file_path": "/tts/x.ogg"}) == ([], False)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Sent. MEDIA: /tmp/a.png",
+            'MEDIA:"/tmp/my file.png"',
+            "See MEDIA:`/tmp/a.png`",
+            "Here it is: MEDIA:/tmp/my file.png.",
+            "**MEDIA:/tmp/my file.png**",
+        ],
+    )
+    def test_spaced_quoted_and_emphasized_media_tags_are_not_duplicated(self, text: str) -> None:
+        path = "/tmp/my file.png" if "my file" in text else "/tmp/a.png"
+        assert hermes_bridge_tools.build_turn_media_suffix([(path, False)], text, platform="discord") == ""
+
+    def test_longer_path_with_same_prefix_is_not_a_reference(self) -> None:
+        suffix = hermes_bridge_tools.build_turn_media_suffix([("/tmp/a.png", False)], "MEDIA:/tmp/a.png.bak")
+        assert suffix == "\nMEDIA:/tmp/a.png"
+
+    def test_desktop_suffix_omits_voice_directive(self) -> None:
+        build = hermes_bridge_tools.build_turn_media_suffix
+        entries = [("/tts/a.ogg", True)]
+        assert build(entries, "Hi", platform="desktop") == "\nMEDIA:/tts/a.ogg"
+        assert build(entries, "Hi", platform="discord") == "\n[[audio_as_voice]]\nMEDIA:/tts/a.ogg"
 
     def test_constants_match_live_hermes_collector(self) -> None:
         run_media_append = pytest.importorskip("gateway.run_media_append")
@@ -221,7 +302,32 @@ class TestBridgedMediaAutoAttach:
             platform="desktop",
             session_id="media-vid-tts",
         )
-        assert final == f"Here you go.\n[[audio_as_voice]]\nMEDIA:{video}\nMEDIA:{ogg}"
+        # Desktop renders MEDIA: lines as cards but would print [[audio_as_voice]] literally.
+        assert final == f"Here you go.\nMEDIA:{video}\nMEDIA:{ogg}"
+        assert streamed == final
+
+    def test_multi_chunk_spaced_voice_tts_on_discord_gets_voice_directive(
+        self,
+        media_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        part1 = str(media_env["media_dir"] / "reply 1.ogg")
+        part2 = str(media_env["media_dir"] / "reply 2.ogg")
+        media_env["results"]["text_to_speech"] = json.dumps({
+            "success": True,
+            "file_path": part1,
+            "file_paths": [part1, part2],
+            "media_tag": f"[[audio_as_voice]]\nMEDIA:{part1}\nMEDIA:{part2}",
+            "voice_compatible": True,
+        })
+        streamed, final, _ = _run_turn(
+            media_env["fake"],
+            monkeypatch,
+            prompt_lines=[_quiet("text_to_speech", {"text": "hello"})],
+            platform="discord",
+            session_id="media-tts-discord",
+        )
+        assert final == f"Here you go.\n[[audio_as_voice]]\nMEDIA:{part1}\nMEDIA:{part2}"
         assert streamed == final
 
     def test_dedup_against_model_text_and_repeated_results(
@@ -267,8 +373,8 @@ class TestBridgedMediaAutoAttach:
         assert final2 == f"MEDIA:{img}"
         assert streamed2 == final2
 
-    @pytest.mark.parametrize("platform", ["cli", "tui", None, ""])
-    def test_no_append_on_terminal_surfaces(
+    @pytest.mark.parametrize("platform", ["cli", "tui", None, "", "api_server", "acp", "subagent", "batch"])
+    def test_no_append_on_non_rendering_surfaces(
         self,
         media_env: dict[str, Any],
         monkeypatch: pytest.MonkeyPatch,
@@ -588,6 +694,103 @@ class TestThinkingAppliedToSession:
                 assert _thought_sets(fake["read_log"]()) == expected
         finally:
             pool.shutdown_all_sync()
+
+
+def _current(acp: acp_protocol.ACPSession, category: str) -> str | None:
+    opt = acp._find_config_option(category)
+    return None if opt is None else opt.get("currentValue")
+
+
+class TestEffortSuffixedModelSwitch:
+    """``set_model("<model>-<effort>")`` across models whose thinking tiers differ."""
+
+    def _switch(self, make_fake_agy: Any, start: str, target: str, thinking: str | None = None) -> dict[str, Any]:
+        fake = make_fake_agy(name="agy-switch", extra_flags=["--per-model-thinking"])
+        pool = pool_mod.ACPSessionPool()
+
+        async def _go() -> dict[str, Any]:
+            with tempfile.TemporaryDirectory(prefix="agy-switch-") as tmp:
+                acp = acp_protocol.ACPSession(str(fake["binary"]), plugin_config.PluginSettings(), cwd=tmp)
+                try:
+                    await acp.open(cwd=tmp, timeout=30)
+                    await acp.start_session(cwd=tmp, mcp_servers=[], model=start, timeout=30)
+                    await acp.set_model(target, thinking)
+                    return {"model": _current(acp, "model"), "thinking": _current(acp, "thought_level")}
+                finally:
+                    await acp.close()
+
+        try:
+            return pool.run_sync(_go(), timeout=60)
+        finally:
+            pool.shutdown_all_sync()
+
+    def test_orchestrator_to_opus_high(self, make_fake_agy: Any) -> None:
+        seen = self._switch(make_fake_agy, "gemini-pro-orchestrator-neon", "claude-opus-5-5-high")
+        assert seen == {"model": "claude-opus-5-5", "thinking": "high"}
+
+    def test_opus_to_neon_xhigh(self, make_fake_agy: Any) -> None:
+        seen = self._switch(make_fake_agy, "claude-opus-5-5", "gemini-4-neon-xhigh")
+        assert seen == {"model": "gemini-4-neon", "thinking": "xhigh"}
+
+    def test_neon_to_opus_xhigh_clamps_to_high(self, make_fake_agy: Any) -> None:
+        seen = self._switch(make_fake_agy, "gemini-4-neon", "claude-opus-5-5-xhigh")
+        assert seen == {"model": "claude-opus-5-5", "thinking": "high"}
+
+    def test_switch_to_orchestrator_with_thinking_skips_thought_level(self, make_fake_agy: Any) -> None:
+        seen = self._switch(make_fake_agy, "gemini-4-neon", "gemini-pro-orchestrator-neon", "high")
+        assert seen == {"model": "gemini-pro-orchestrator-neon", "thinking": None}
+
+
+class TestAuxTurnClampsAgainstLiveSession:
+    @pytest.mark.parametrize(
+        ("default_model", "reasoning", "expected"),
+        [
+            ("claude-opus-5-5", {"enabled": True, "effort": "xhigh"}, ["high"]),
+            ("gemini-pro-orchestrator-neon", {"enabled": False}, []),
+        ],
+        ids=["xhigh-on-3-level-default", "disabled-on-orchestrator-default"],
+    )
+    def test_aux_turn_without_model_uses_live_levels(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        default_model: str,
+        reasoning: dict[str, Any],
+        expected: list[str],
+    ) -> None:
+        fake = make_fake_agy(
+            name="agy-aux-default",
+            extra_flags=["--per-model-thinking", f"--default-model={default_model}"],
+        )
+        agent = SimpleNamespace(session_id="aux-default", platform="cli", _memory_store=None, _memory_manager=None)
+        monkeypatch.setattr(acp_client_mod, "_get_active_agent", lambda: agent)
+        real_load = plugin_config.load_settings
+
+        def _aux_allowed(*a: Any, **kw: Any) -> plugin_config.PluginSettings:
+            from dataclasses import replace
+
+            return replace(real_load(*a, **kw), allow_aux_calls=True, aux_model="", default_model="")
+
+        monkeypatch.setattr(plugin_config, "load_settings", _aux_allowed)
+        pool = pool_mod.ACPSessionPool()
+        try:
+            client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+            resp = client.chat.completions.create(
+                model="",  # effective_model=None: agy's account default model answers.
+                messages=[{"role": "user", "content": "aux"}],
+                stream=False,
+                _acp_is_aux=True,
+                _acp_reasoning_config=reasoning,
+            )
+            assert resp.choices[0].message.content
+        finally:
+            pool.shutdown_all_sync()
+        log = fake["read_log"]()
+        assert _thought_sets(log) == expected
+        assert not [
+            m for m in log
+            if m.get("method") == "session/set_config_option" and m["params"].get("configId") == "model"
+        ]
 
 
 @pytest.mark.live_agy

@@ -18,6 +18,7 @@ from typing import Any
 try:
     from .config import (
         PLUGIN_VERSION,
+        REASONING_EFFORTS,
         PluginSettings,
         record_observed_thinking_levels,
         resolve_extra_args,
@@ -31,6 +32,7 @@ try:
 except ImportError:
     from config import (
         PLUGIN_VERSION,
+        REASONING_EFFORTS,
         PluginSettings,
         record_observed_thinking_levels,
         resolve_extra_args,
@@ -308,6 +310,42 @@ def options_flat(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         else:
             flat.append(dict(item))
     return flat
+
+
+# Explicitly disabled reasoning: lowered to the model's lowest advertised thought_level.
+THINKING_DISABLED = "none"
+
+
+def clamp_thinking_to_levels(thinking: str | None, available: Sequence[str]) -> str | None:
+    """Clamp *thinking* onto *available* levels; ``THINKING_DISABLED`` picks the lowest level."""
+    if not thinking or not available:
+        return None
+    order = REASONING_EFFORTS
+    if thinking == THINKING_DISABLED:
+        return min(available, key=lambda lv: order.index(lv) if lv in order else len(order))
+    if thinking in available:
+        return thinking
+    if thinking in order:
+        idx = order.index(thinking)
+        for weaker in reversed(order[:idx]):
+            if weaker in available:
+                return weaker
+    return available[0]
+
+
+def clamp_thinking_for_session(acp: ACPSession, thinking: str | None) -> str | None:
+    """Clamp requested thinking onto the session's live ``thought_level`` choices (``None`` if absent)."""
+    if not thinking:
+        return None
+    opt = acp._find_config_option("thought_level")
+    if opt is None:
+        return None
+    available = [
+        str(item["value"]).lower()
+        for item in options_flat(opt.get("options") or [])
+        if isinstance(item.get("value"), str) and item["value"]
+    ]
+    return clamp_thinking_to_levels(thinking, available)
 
 
 def is_secret_elicitation(params: Mapping[str, Any]) -> bool:
@@ -1722,7 +1760,6 @@ class ACPSession:
             return
 
         model_option = self._find_config_option("model")
-        thought_option = self._find_config_option("thought_level")
         full_ids = [
             o["modelId"]
             for o in self.available_models
@@ -1730,25 +1767,33 @@ class ACPSession:
         ]
 
         embedded_effort: str | None = None
+        switched_config_model = False
         if model:
             if model_option is not None:
                 base_values = options_flat(model_option.get("options") or [])
                 base_ids = [str(o["value"]) for o in base_values if "value" in o]
                 selected_base = model
                 if model not in base_ids:
-                    thought_values = (
-                        {str(o["value"]).casefold() for o in options_flat(thought_option.get("options") or []) if "value" in o}
-                        if thought_option is not None
-                        else set()
-                    )
+                    # The current model's levels may differ from the target's (``-xhigh`` on an
+                    # Opus session targeting Neon), so any known effort name is a valid suffix.
+                    thought_option = self._find_config_option("thought_level")
+                    effort_suffixes = set(REASONING_EFFORTS)
+                    if thought_option is not None:
+                        effort_suffixes |= {
+                            str(o["value"]).casefold()
+                            for o in options_flat(thought_option.get("options") or [])
+                            if "value" in o
+                        }
                     for base in sorted(base_ids, key=len, reverse=True):
                         if model.startswith(f"{base}-"):
                             suffix = model[len(base) + 1:]
-                            if model in full_ids or suffix.casefold() in thought_values:
+                            if model in full_ids or suffix.casefold() in effort_suffixes:
                                 selected_base = base
                                 embedded_effort = suffix
                                 break
+                # Switch first: configOptions (and thought_level choices) follow the target model.
                 await self._select_config("model", selected_base)
+                switched_config_model = True
             else:
                 legacy_target = model
                 if thinking and f"{model}-{thinking}" in full_ids:
@@ -1757,8 +1802,16 @@ class ACPSession:
                 await self._select_config("model", legacy_target)
 
         effective_thinking = thinking or embedded_effort
-        if effective_thinking:
-            await self._select_config("thought_level", effective_thinking)
+        if not effective_thinking:
+            return
+        if switched_config_model:
+            if self._find_config_option("thought_level") is None:
+                return  # The target model has no thinking control (e.g. orchestrator models).
+            if effective_thinking.casefold() in (*REASONING_EFFORTS, THINKING_DISABLED):
+                effective_thinking = (
+                    clamp_thinking_for_session(self, effective_thinking.casefold()) or effective_thinking
+                )
+        await self._select_config("thought_level", effective_thinking)
 
     def prepare_for_turn(self) -> None:
         """Reset per-turn cancellation latch before attaching a new turn handle."""

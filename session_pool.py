@@ -1510,9 +1510,14 @@ class ACPSessionPool:
                     mcp_servers=[],
                     system_prompt=system_prompt,
                     model=model,
-                    thinking=thinking,
+                    thinking=None,
                     mode="default",
                 )
+                # Clamp against the live session (the default or unobserved model's real levels,
+                # none at all on orchestrator models) so a requested level never raises.
+                clamped_thinking = _acp_protocol.clamp_thinking_for_session(acp, thinking)
+                if clamped_thinking:
+                    await acp.set_model(None, clamped_thinking)
                 if acp._turn_cancelled or (cancel_check is not None and cancel_check()):
                     return TurnResult(stop_reason="cancelled", interrupted=True)
                 timeout = (

@@ -49,7 +49,7 @@ Or drop/symlink the repository into `~/.hermes/plugins/model-providers/antigravi
 ### Hermes Desktop
 1. Open **Settings → Models** (or the in-chat **Model Picker**).
 2. Choose **Antigravity ACP** and select one of your account's discovered models (for example `gemini-4-neon`, `gemini-4-hydrogen`, `claude-opus-5-5`, or `claude-sonnet-5-5`).
-3. Optional: adjust reasoning effort (`low`, `medium`, `high`, `xhigh`).
+3. Optional: adjust reasoning effort — the picker offers only the levels the selected model supports (see [Per-Model Thinking Levels](#per-model-thinking-levels)).
 
 ### Hermes CLI / TUI
 ```bash
@@ -71,6 +71,8 @@ You can also use short model aliases in `/model`:
 - `opus` → `claude-opus-5-5`
 - `sonnet` → `claude-sonnet-5-5`
 
+An effort suffix selects the model and its thinking level in one step (`opus-high`, `neon-xhigh`, `claude-opus-5-5-high`), clamped to what the target model supports.
+
 ---
 
 ## Configuration Reference
@@ -87,12 +89,14 @@ plugins:
         # Default model when a Hermes turn does not specify one
         default_model: ""
         # Default thinking effort: "", "low", "medium", "high", "xhigh"
+        # (clamped to the active model's supported levels)
         default_thinking: ""
         # ACP permission mode: "default", "accept-edits", "auto", "plan"
         # ("default"/"plan" enforce Hermes human-in-the-loop approval;
         # "accept-edits"/"auto" auto-approve native edits/tools inside `agy`)
         default_mode: "default"
-        # Optional `--gemini-dir` passed to `agy acp` (empty = ~/.gemini)
+        # Optional `--gemini-dir` passed to `agy acp` (empty = ~/.gemini).
+        # When set, /usage quota bars are skipped (`agy usage` cannot target it).
         gemini_dir: ""
         # Keep false (recommended) so Hermes owns instructions & bridged tools cleanly
         include_default_customizations: false
@@ -150,6 +154,7 @@ plugins:
 - **Cross-restart session resume (`persist_sessions: true`):** Opaque Antigravity session IDs and transcript fingerprints are persisted under `<hermes_home>/cache/antigravity-acp/`. Restarting Hermes or reopening a conversation automatically resumes the existing Antigravity session via `session/resume` without resending prior history or losing the prompt cache.
 - **Native `/branch` session forking & graceful close:** Branched Hermes conversations fork directly from the parent Antigravity session via ACP `session/fork` (when supported by `agy`) while preserving prompt cache continuity, and idle or evicted sessions shut down cleanly via `session/close`.
 - **Live mode & `/yolo` sync:** Changes to `default_mode` apply to live pooled sessions between turns with zero restart overhead, while Hermes `/yolo` and `approvals.mode: off` stay strictly live per-tool-call through Hermes's approval gate.
+- **Sessions survive `/stop`, interrupts & mid-turn redirects:** When `agy` acknowledges `session/cancel` in time, the Antigravity session (and its resume record) stays alive, and the next turn sends only your new message — so `/stop`, Desktop stop, and redirecting a turn mid-flight keep the full context and prompt cache. Crashes, cancel timeouts, `/undo`, and edited history still start from a fresh or reseeded session.
 
 ### Live Plan Checklists, Redacted Tool Cards & Inline Edit Diffs
 - **Live task checklists:** Antigravity ACP `plan` updates sync live into Hermes's task store (`todo_list` / Desktop task panel) with monotonic revision tracking and clean fallbacks when no task store is attached.
@@ -159,16 +164,36 @@ plugins:
 ### Usage, Cache Hits, Thinking Tokens & `/usage` Parity
 - **Per-turn token accounting:** Accurately reports prompt, completion, cached-read, cache-write, and thinking/reasoning tokens per turn, syncing the live context window advertised by `agy` directly to Hermes without double-counting multi-tool turns.
 - **Subscription-included cost & `/usage`:** Reports Antigravity usage as subscription-included (`$0` / `included` in Hermes) and integrates with Hermes `/usage` to display your active Antigravity plan, CLI version, and available model count. Note that Google AI plan overage credits may still apply on your Google account if you have overage credits enabled.
+- **Real 5-hour & weekly quota bars:** `/usage` shows each model group's 5-hour and weekly plan quota (percent left and reset time) from the official, read-only `agy usage --json` command (zero inference, cached for 60 seconds). With a custom `gemini_dir`, quota is skipped rather than shown for the wrong account, since `agy usage` always reports the default login.
+- **Plan-limit exhaustion:** When a turn fails and `agy usage --json` shows the active model's quota group used up, Hermes reports a plan-limit error with the reset time and skips provider fallback, so the turn is never silently moved to another (possibly paid API) provider. The message suggests a `/model` from the other model group when it still has quota.
 
 ### Cross-Platform Support & Resilience (Linux, macOS, Windows)
 - **Desktop GUI binary discovery & Windows `.cmd` support:** Automatically discovers `agy` across common macOS, Linux, and Windows GUI install paths (Homebrew, mise, npm, bun, Volta, asdf, Scoop, WinGet, `~/.hermes/bin`), expands `$VAR`/`%VAR%` paths, prefers Windows `.exe`/`.cmd`/`.bat` executables over extensionless POSIX shims, wraps `.cmd`/`.bat` shims via `cmd.exe`, and cleans up full Windows child process trees (`taskkill /T`).
-- **Clean `/stop` interrupts & pre-delta crash recovery:** User interrupts (`/stop` / Desktop stop) cancel the active ACP turn cleanly via `session/cancel` without spurious retries or error logs, and an unexpected `agy` transport crash before the first output delta automatically invalidates the dead session and retries once on a fresh or resumed session.
+- **Clean `/stop` interrupts & pre-delta crash recovery:** User interrupts (`/stop` / Desktop stop) cancel the active ACP turn cleanly via `session/cancel` without spurious retries or error logs (keeping the session, as above), and an unexpected `agy` transport crash before the first output delta automatically invalidates the dead session and retries once on a fresh or resumed session.
 
 ### Multimodal & Attachment Parity
 - **Images (`image_url`, `input_image`, `image`):** Base64 data URLs and safe local image paths or `file://` URIs (checked against Hermes's file-safety rules, image MIME type, and a 15 MB size limit) are sent as native ACP image blocks whenever the active session advertises image input; remote HTTP/HTTPS URLs and blocked/oversized paths fall back cleanly to safe text references.
 - **Audio (`input_audio`, `audio`):** OpenAI `input_audio` (`wav`, `mp3`, `ogg`, `flac`, `m4a`, etc.) and ACP audio blocks forward natively when `agy` advertises `promptCapabilities.audio`, falling back cleanly to text otherwise.
 - **Files (`file`, `input_file`):** Inline text and base64 files forward as ACP embedded-context `resource` blocks when `agy` advertises `promptCapabilities.embeddedContext`, with safe filename/URI text fallbacks otherwise.
 - **Hermes attachment directories (`share_hermes_attachment_dirs: true`):** Hermes's attachment and media cache directories (`attachments`, `cache/documents`, `cache/images`, `cache/audio` — honoring populated legacy `document_cache`, `image_cache`, `audio_cache` layouts under `<hermes_home>`) are passed via ACP `additionalDirectories` (when supported by `agy`) on both `session/new` and `session/resume` so Antigravity can read attached files directly without restarting the session.
+
+### Bridged Media Auto-Attach
+Files produced by bridged Hermes media tools (`image_generate`, `video_generate`, `text_to_speech`) are attached to the reply automatically: at the end of a completed turn, the plugin appends a `MEDIA:` line for each produced file the model's reply does not already include, mirroring stock Hermes auto-attach. Voice-compatible speech also gets `[[audio_as_voice]]`, so it arrives as a voice bubble.
+- **Where:** messaging platforms (Discord, Telegram, Slack, WhatsApp, Signal, Matrix, …), cron deliveries, and Hermes Desktop (which renders `MEDIA:` files inline but would print `[[audio_as_voice]]` as text, so it is left out there). Not on CLI/TUI, `api_server`, ACP, batch, subagent, or webhook surfaces, where a `MEDIA:` tag would print as text or expose a host file path.
+- **Not on** failed tool results or interrupted turns.
+
+### Per-Model Thinking Levels
+Thinking levels follow the selected model, as `agy` advertises them for that model:
+
+| Models | Levels |
+| --- | --- |
+| Gemini 4 Neon, Gemini 4 Hydrogen | `low`, `medium`, `high`, `xhigh` |
+| Gemini 4 Carbon, Claude Opus, Claude Sonnet | `low`, `medium`, `high` |
+| Orchestrator models (`gemini-pro-orchestrator-*`) | no thinking control |
+
+- A level the model does not support steps down to the nearest one it does (`xhigh` on Opus runs at `high`); on models with no thinking control the level is ignored.
+- `/reasoning none` (reasoning disabled) lowers the session to the model's lowest supported level; Antigravity has no "off" setting.
+- Leaving reasoning unset keeps the session's current level.
 
 ### Memory Providers
 Built-in Hermes `memory` (both `memory` and `user` targets), `session_search`, and active external **Memory Providers** (e.g., Honcho, Mem0, Hindsight) are discovered dynamically per turn and bridged automatically through the local loopback MCP server. Writes to built-in `memory` mirror to active external memory providers identically to stock Hermes.

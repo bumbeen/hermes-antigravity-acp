@@ -149,6 +149,8 @@ class FakeAgyServer:
         self.legacy_models = False
         # Mirror live agy 1.5.30: thought_level choices follow the selected model.
         self.per_model_thinking = False
+        # With --per-model-thinking: the model a fresh session starts on (agy's account default).
+        self.default_model = "gemini-4-neon"
 
         i = 0
         while i < len(argv):
@@ -185,6 +187,8 @@ class FakeAgyServer:
                 self.legacy_models = True
             elif arg == "--per-model-thinking":
                 self.per_model_thinking = True
+            elif arg.startswith("--default-model="):
+                self.default_model = arg.split("=", 1)[1]
             i += 1
 
         self._write_lock = asyncio.Lock()
@@ -288,11 +292,11 @@ class FakeAgyServer:
             "config_options": (
                 []
                 if self.legacy_models
-                else _per_model_config_options("gemini-4-neon", "high")
+                else _per_model_config_options(self.default_model, None)
                 if self.per_model_thinking
                 else _default_config_options()
             ),
-            "current_model": "gemini-4-neon",
+            "current_model": self.default_model if self.per_model_thinking else "gemini-4-neon",
             "current_thinking": "medium",
             "current_mode": "default",
             "turn_count": 0,

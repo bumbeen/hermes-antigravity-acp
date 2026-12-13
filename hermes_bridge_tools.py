@@ -137,11 +137,13 @@ JSON_MEDIA_TOOL_PATH_FIELDS: dict[str, tuple[str, ...]] = {
     "image_generate": ("host_image", "image", "agent_visible_image"),
     "video_generate": ("video",),
 }
+TTS_MEDIA_TOOL_NAMES: frozenset[str] = frozenset({"text_to_speech", "text_to_speech_tool"})
 AUTO_APPEND_MEDIA_TOOL_NAMES: frozenset[str] = frozenset({
-    "text_to_speech",
-    "text_to_speech_tool",
+    *TTS_MEDIA_TOOL_NAMES,
     *JSON_MEDIA_TOOL_PATH_FIELDS,
 })
+# Surfaces that render MEDIA: lines but print ``[[audio_as_voice]]`` as literal text.
+NO_VOICE_DIRECTIVE_PLATFORMS: frozenset[str] = frozenset({"desktop"})
 _ABS_PATH_PREFIX = r'(?:[A-Za-z]:[/\\]|/|~\/)'
 _MEDIA_EXTENSION = (r'\.(?:png|jpe?g|gif|webp|'
                     r'mp4|mov|avi|mkv|webm|ogg|opus|mp3|wav|m4a|'
@@ -160,37 +162,73 @@ def _is_safe_media_path(path: str) -> bool:
     )
 
 
+def _is_json_media_path(path: Any) -> bool:
+    return isinstance(path, str) and bool(path) and _JSON_MEDIA_PATH_RE.fullmatch(path) is not None and (
+        _is_safe_media_path(path)
+    )
+
+
+def _tts_media_from_payload(payload: Mapping[str, Any]) -> tuple[list[str], bool]:
+    """Paths and voice flag of a stock Hermes ``text_to_speech_tool`` JSON result.
+
+    Reads ``file_paths``/``file_path`` and the decoded ``media_tag`` lines (split on real
+    newlines only), so paths with spaces or Windows backslashes survive intact.
+    """
+    if not payload.get("success"):
+        return [], False
+    candidates: list[Any] = []
+    file_paths = payload.get("file_paths")
+    if isinstance(file_paths, Sequence) and not isinstance(file_paths, (str, bytes, bytearray)):
+        candidates.extend(file_paths)
+    candidates.append(payload.get("file_path"))
+    media_tag = payload.get("media_tag")
+    tag_text = media_tag if isinstance(media_tag, str) else ""
+    for line in tag_text.splitlines():
+        line = line.strip()
+        if line.startswith("MEDIA:"):
+            candidates.append(line[len("MEDIA:"):].strip())
+    paths: list[str] = []
+    for candidate in candidates:
+        if _is_json_media_path(candidate) and candidate not in paths:
+            paths.append(candidate)
+    is_voice = bool(paths) and (bool(payload.get("voice_compatible")) or VOICE_DIRECTIVE in tag_text)
+    return paths, is_voice
+
+
 def extract_produced_media(tool_name: str, raw: Any) -> tuple[list[str], bool]:
-    """``(paths, is_voice)`` a successful producer-tool result delivers, Hermes's rules exactly.
+    """``(paths, is_voice)`` a successful producer-tool result delivers.
 
     JSON producers yield only the first valid path field of a ``success`` payload (their text
-    echoes the prompt, so a ``MEDIA:`` in it can neither hide nor forge an attachment); TTS yields
-    its extension-anchored ``MEDIA:`` tags and the ``[[audio_as_voice]]`` flag.
+    echoes the prompt, so a ``MEDIA:`` in it can neither hide nor forge an attachment). TTS reads
+    the stock JSON result (``file_paths``/``file_path``/``media_tag``/``voice_compatible``) and
+    falls back to extension-anchored ``MEDIA:`` tags only for a non-JSON text result.
     """
     if tool_name not in AUTO_APPEND_MEDIA_TOOL_NAMES:
         return [], False
+    payload: Any = raw
+    text_result: str | None = None
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    if isinstance(raw, str):
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = None
+            text_result = raw
     fields = JSON_MEDIA_TOOL_PATH_FIELDS.get(tool_name)
     if fields:
-        payload: Any = raw
-        if isinstance(raw, (str, bytes, bytearray)):
-            try:
-                payload = json.loads(raw)
-            except ValueError:
-                return [], False
         if not (isinstance(payload, Mapping) and payload.get("success")):
             return [], False
         for field_name in fields:
             path = payload.get(field_name)
-            if isinstance(path, str) and path and _JSON_MEDIA_PATH_RE.fullmatch(path) and _is_safe_media_path(path):
+            if _is_json_media_path(path):
                 return [path], False
         return [], False
-    if isinstance(raw, str):
-        content = raw
-    else:
-        try:
-            content = json.dumps(raw, ensure_ascii=False)
-        except (TypeError, ValueError):
-            content = str(raw)
+    if isinstance(payload, Mapping):
+        return _tts_media_from_payload(payload)
+    if text_result is None:
+        return [], False
+    content = text_result
     if "MEDIA:" not in content:
         return [], False
     paths: list[str] = []
@@ -211,18 +249,23 @@ def record_turn_media(tool_name: str, raw: Any, session_meta: Mapping[str, Any] 
         sink.append((path, is_voice))
 
 
+# What may follow a referenced path: end, whitespace, a closing quote/emphasis/bracket, or
+# sentence punctuation that itself ends there (so ``/a.png.bak`` never counts as ``/a.png``).
+_MEDIA_REF_CLOSERS = r'[\s"\'`*_)\]}>]'
+_MEDIA_REF_END = r'(?=$|' + _MEDIA_REF_CLOSERS + r'|[.,;:!?](?:$|' + _MEDIA_REF_CLOSERS + r'))'
+
+
 def _text_references_media(text: str, path: str) -> bool:
-    if any(m.group(1).strip().rstrip('",}') == path for m in _TOOL_MEDIA_RE.finditer(text)):
-        return True
-    # Paths with spaces (JSON-field producers) are not \S+; match the literal tag at a boundary.
-    return re.search(re.escape(f"MEDIA:{path}") + r'(?=$|[\s"\'`),\]}>])', text) is not None
+    """Whether *text* already delivers *path*: ``MEDIA:`` with optional space, quote or backtick."""
+    return re.search(r'MEDIA:\s*[`"\']?' + re.escape(path) + _MEDIA_REF_END, text) is not None
 
 
-def build_turn_media_suffix(entries: Iterable[Any], text: str) -> str:
+def build_turn_media_suffix(entries: Iterable[Any], text: str, *, platform: str | None = None) -> str:
     """Closing ``MEDIA:`` lines for recorded media that *text* does not already deliver.
 
     Deduplicated in record order; ``[[audio_as_voice]]`` leads when any appended path came from
-    a voice TTS result (the same layout as Hermes ``_append_auto_media_tags``).
+    a voice TTS result (the same layout as Hermes ``_append_auto_media_tags``), except on
+    *platform* values in ``NO_VOICE_DIRECTIVE_PLATFORMS`` that would print it literally.
     """
     text = text or ""
     tags: list[str] = []
@@ -241,6 +284,8 @@ def build_turn_media_suffix(entries: Iterable[Any], text: str) -> str:
         voice = voice or bool(is_voice)
     if not tags:
         return ""
+    if platform in NO_VOICE_DIRECTIVE_PLATFORMS:
+        voice = False
     lines = ([VOICE_DIRECTIVE] if voice and VOICE_DIRECTIVE not in text else []) + tags
     separator = "" if not text or text.endswith("\n") else "\n"
     return separator + "\n".join(lines)
