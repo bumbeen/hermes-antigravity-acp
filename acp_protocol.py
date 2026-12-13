@@ -258,7 +258,7 @@ _UPDATE_STEPS_STATUS: dict[str, str] = {
     "in_progress": "in_progress",
     "pending": "pending",
 }
-_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({"start_subagent", "invoke_subagent"})
+_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({"start_subagent", "invoke_subagent", "subagent"})
 _SUBAGENT_TITLES: frozenset[str] = frozenset({
     "Running start_subagent",
     "Run start_subagent?",
@@ -266,6 +266,27 @@ _SUBAGENT_TITLES: frozenset[str] = frozenset({
     "Run invoke_subagent?",
     "Run invoke_subagent",
 })
+# agy keeps its own `schedule` call in progress until the wake fires, then replies by itself
+# (T3 AntigravityProtocol.ts ANTIGRAVITY_SCHEDULE_TITLES).
+_SCHEDULE_TOOL_NAMES: frozenset[str] = frozenset({"schedule"})
+_SCHEDULE_TITLES: frozenset[str] = frozenset({"Run schedule", "Running schedule"})
+# Post-settle hold (T3 enablePostSettleContinuation / deferFinalizeForBackgroundWork): when
+# `session/prompt` ends `end_turn` while a native command, scheduled wake or subagent it started
+# still runs, agy goes on with it and replies by itself (permission requests included) with no
+# prompt open. The turn stays open until those tools end, then until agy's own reply ends.
+# Hard cap on one hold (T3 postSettleCommandHold: 30 minutes), for a lost terminal update.
+POST_SETTLE_HOLD_MAX_SECONDS: float = 1800.0
+# Quiet after agy's self-started reply closed with its `usage_update` (replyEndsWithUsageUpdate).
+POST_SETTLE_REPLY_GRACE_SECONDS: float = 0.75
+# Quiet after the last held tool ended with no reply from agy (it may already have said it all).
+POST_SETTLE_QUIET_SECONDS: float = 3.0
+# Silence allowed inside a self-started reply that has not sent its closing `usage_update` yet
+# (T3 ACP_OPEN_REPLY_QUIET_LIMIT).
+POST_SETTLE_OPEN_REPLY_QUIET_SECONDS: float = 120.0
+# How often a held turn re-checks its tools, quiet timers, cancel and steer.
+POST_SETTLE_POLL_SECONDS: float = 0.1
+# Tool statuses before a call really started: it has nothing to report after the prompt.
+_NOT_STARTED_TOOL_STATUSES: frozenset[str] = frozenset({"", "pending"})
 _MAX_IMAGE_PATH_CHARS = 4096
 
 
@@ -747,11 +768,20 @@ def _update_steps_plan_entries(call: Mapping[str, Any]) -> list[dict[str, Any]] 
 
 
 def _is_long_running_tool(call: Mapping[str, Any]) -> bool:
-    """A native command (not a daemon) or subagent call the turn waits on while it runs."""
+    """A native command (not a daemon), scheduled wake or subagent call that may outlive its prompt.
+
+    The turn waits on it while it runs (inactivity pause) and holds open after ``end_turn``
+    while it is still running (post-settle hold); a daemon may never finish, so it does neither.
+    """
+    if call.get("title") in _SCHEDULE_TITLES or call.get("name") in _SCHEDULE_TOOL_NAMES:
+        return True
     kind = call.get("kind")
     raw_input = call.get("rawInput") if isinstance(call.get("rawInput"), Mapping) else call.get("args")
     if kind == "execute":
-        return not (isinstance(raw_input, Mapping) and raw_input.get("IsDaemon") is True)
+        return not (
+            isinstance(raw_input, Mapping)
+            and (raw_input.get("IsDaemon") is True or raw_input.get("isDaemon") is True)
+        )
     if kind not in (None, "", "other"):
         return False
     return call.get("name") in _SUBAGENT_TOOL_NAMES or call.get("title") in _SUBAGENT_TITLES
@@ -1010,6 +1040,24 @@ class _TurnState:
         self.open_long_tools: set[str] = set()
         # update_steps calls, translated into on_plan updates instead of tool cards.
         self.update_steps_calls: set[str] = set()
+        # Post-settle hold: set while the last prompt has ended but a tool it started still runs.
+        self.post_settle: bool = False
+        self.post_settle_last_update_at: float = 0.0
+        # agy's self-started reply streamed output and its closing usage_update has not come.
+        self.post_settle_reply_open: bool = False
+        self.post_settle_output_at: float | None = None
+        self.post_settle_usage_at: float | None = None
+        self.post_settle_usage: dict[str, Any] = {}
+        self.long_tool_done_at: float | None = None
+
+    def held_tools(self) -> list[str]:
+        """Open command/schedule/subagent calls that really started (they outlive the prompt)."""
+        return [
+            call_id
+            for call_id in self.open_long_tools
+            if str((self.tool_calls.get(call_id) or {}).get("status") or "").lower()
+            not in _NOT_STARTED_TOOL_STATUSES
+        ]
 
 
 @dataclass
@@ -1019,6 +1067,8 @@ class _PromptRpc:
     rid: int
     fut: asyncio.Future[dict[str, Any]]
     steer_text: str | None = None
+    # Sent during a post-settle hold: no running prompt it supersedes, so an error is a refusal.
+    after_settle: bool = False
 
 
 def _prompt_response_usage(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -1500,11 +1550,18 @@ class ACPSession:
                 self._record_session_context_usage(usage_payload)
                 if self._turn is not None and not self._replaying:
                     merge_usage_fields(self._turn.usage, usage_payload)
+                    if self._turn.post_settle:
+                        # Closes agy's self-started reply (replyEndsWithUsageUpdate).
+                        now = time.monotonic()
+                        merge_usage_fields(self._turn.post_settle_usage, usage_payload)
+                        self._turn.post_settle_reply_open = False
+                        self._turn.post_settle_usage_at = now
+                        self._turn.post_settle_last_update_at = now
                     _safe_invoke(self._turn.callbacks.on_usage, dict(usage_payload))
             return
 
         if self._turn is None and not self._replaying:
-            # Measuring how often agy streams after the turn settled before adding any holding.
+            # A turn held for background work keeps self._turn; this is output after it ended.
             logger.info(
                 "antigravity-acp: session update %r arrived after the turn settled (dropped)",
                 str(kind)[:64],
@@ -1514,6 +1571,12 @@ class ACPSession:
             return
 
         turn = self._turn
+        if turn.post_settle:
+            turn.post_settle_last_update_at = time.monotonic()
+            if kind in ("agent_message_chunk", "agent_thought_chunk", "plan", "tool_call"):
+                # agy streams a reply of its own; its usage_update ends it.
+                turn.post_settle_reply_open = True
+                turn.post_settle_output_at = turn.post_settle_last_update_at
         if kind == "agent_message_chunk":
             content = update.get("content")
             if isinstance(content, Mapping) and content.get("type") == "text":
@@ -1603,7 +1666,9 @@ class ACPSession:
 
         status = str(existing.get("status") or "").lower()
         if status in _TERMINAL_TOOL_STATUSES:
-            turn.open_long_tools.discard(call_id)
+            if call_id in turn.open_long_tools:
+                turn.open_long_tools.discard(call_id)
+                turn.long_tool_done_at = time.monotonic()
         elif _is_long_running_tool(existing):
             turn.open_long_tools.add(call_id)
 
@@ -2255,6 +2320,9 @@ class ACPSession:
                 poll_slice = min(poll_slice, max(0.02, cancel_grace / 4.0))
             if steerable:
                 poll_slice = min(poll_slice, STEER_POLL_SECONDS)
+            hold_slice = min(poll_slice, max(0.01, float(POST_SETTLE_POLL_SECONDS)))
+            # Monotonic start of the current post-settle hold (None while a prompt runs).
+            hold_started: float | None = None
 
             while True:
                 if turn.cancelled:
@@ -2269,11 +2337,33 @@ class ACPSession:
                             # Requeued steers wait for the turn's end (no re-send loop).
                             steerable = False
                             continue
-                        break
-                    outstanding = [live.fut]
-                done, _ = await asyncio.wait(outstanding, timeout=poll_slice)
-                if done:
-                    continue
+                        if hold_started is None:
+                            # Ordinary turns (no running command/schedule/subagent) end here.
+                            if not await self._should_hold_after_settle(turn, live, log_mark):
+                                break
+                            hold_started = self._begin_post_settle_hold(turn)
+                        elif not self.is_alive:
+                            # agy died with the work still running: nothing will report back.
+                            raise ACPError(
+                                "Antigravity process exited while background work was still running",
+                                status_code=503,
+                            )
+                        elif self._post_settle_hold_done(turn, hold_started):
+                            break
+                        outstanding = []
+                    else:
+                        if hold_started is not None:
+                            # A steer sent during the hold: follow its prompt until it settles.
+                            hold_started = None
+                            turn.post_settle = False
+                            turn.post_settle_usage.clear()
+                        outstanding = [live.fut]
+                if outstanding:
+                    done, _ = await asyncio.wait(outstanding, timeout=poll_slice)
+                    if done:
+                        continue
+                else:
+                    await asyncio.sleep(hold_slice)
 
                 now = time.monotonic()
                 if not turn.cancelled and (
@@ -2304,7 +2394,11 @@ class ACPSession:
                     and not self._turn_cancelled
                     and not self.waiting_for_user
                 ):
-                    steerable = await self._dispatch_steer(rpcs, steer_poll, on_steer_requeue)
+                    # During a post-settle hold the steer is a fresh prompt: agy's running
+                    # commands and subagents go on (no session/cancel).
+                    steerable = await self._dispatch_steer(
+                        rpcs, steer_poll, on_steer_requeue, after_settle=hold_started is not None
+                    )
 
                 if keepalive_interval > 0 and (now - last_keepalive) >= keepalive_interval:
                     last_keepalive = now
@@ -2313,6 +2407,14 @@ class ACPSession:
                 if self.waiting_for_user:
                     # Pause inactivity timeout while waiting on interactive permission/elicitation.
                     self._last_activity = now
+                    if turn.post_settle:
+                        # agy goes on with its own reply once the question is answered.
+                        turn.post_settle_last_update_at = now
+                        turn.post_settle_reply_open = True
+                    continue
+
+                if hold_started is not None:
+                    # The hold ends on its own quiet timers and hard cap, never as an error.
                     continue
 
                 timeout_limit = float(inactivity_timeout)
@@ -2335,11 +2437,19 @@ class ACPSession:
                 for rpc in rpcs
                 if rpc.fut.done() and not rpc.fut.cancelled() and rpc.fut.exception() is None
             ]
-            for segment in segments:
-                merge_usage_fields(turn.usage, segment)
+            if segments:
+                # Only the last prompt's own fields: an earlier prompt's context fill is older
+                # than the usage_update agy streamed under the prompts after it.
+                merge_usage_fields(turn.usage, segments[-1])
             if len(segments) > 1:
                 # A steered turn: add the prompts' token counters, keep the latest context fill.
                 merge_usage_fields(turn.usage, sum_segment_usage(segments))
+            if turn.post_settle_usage:
+                # A usage_update from agy's post-settle reply is newer than any prompt response.
+                merge_usage_fields(
+                    turn.usage,
+                    {k: v for k, v in turn.post_settle_usage.items() if k in ("used", "size")},
+                )
             if turn.usage:
                 self._record_session_context_usage(turn.usage)
 
@@ -2389,10 +2499,14 @@ class ACPSession:
         rpcs: list[_PromptRpc],
         blocks: list[dict[str, Any]],
         steer_text: str | None = None,
+        *,
+        after_settle: bool = False,
     ) -> None:
         """Register and send one ``session/prompt`` of the running turn (appended to *rpcs* first)."""
         self._counter += 1
-        rpc = _PromptRpc(self._counter, asyncio.get_running_loop().create_future(), steer_text)
+        rpc = _PromptRpc(
+            self._counter, asyncio.get_running_loop().create_future(), steer_text, after_settle
+        )
         self._waiters[rpc.rid] = rpc.fut
         rpcs.append(rpc)
         await self._send({
@@ -2404,16 +2518,92 @@ class ACPSession:
             },
         })
 
+    async def _should_hold_after_settle(
+        self,
+        turn: _TurnState,
+        live: _PromptRpc,
+        log_mark: _session_db.SessionLogMark | None,
+    ) -> bool:
+        """True when the settled prompt left a command/schedule/subagent running (post-settle hold).
+
+        Only a clean ``end_turn`` holds: no error, no cancel, no upstream failure in agy's log.
+        """
+        if not turn.held_tools():
+            return False
+        if live.fut.cancelled() or live.fut.exception() is not None:
+            return False
+        result = live.fut.result()
+        stop_reason = str(result.get("stopReason") or result.get("stop_reason") or "")
+        if stop_reason.strip().lower() != "end_turn":
+            return False
+        if log_mark is not None:
+            step: _session_db.LastStep | None = None
+            with suppress(Exception):
+                step = await asyncio.to_thread(_session_db.read_last_step, log_mark)
+            if _session_db.classify_turn_failure(stop_reason, step) is not None:
+                return False
+        return True
+
+    def _begin_post_settle_hold(self, turn: _TurnState) -> float:
+        """Keep the turn (and its permission/question handlers) open past ``end_turn``."""
+        now = time.monotonic()
+        turn.post_settle = True
+        turn.post_settle_last_update_at = now
+        turn.post_settle_reply_open = False
+        turn.post_settle_output_at = None
+        turn.post_settle_usage_at = None
+        turn.post_settle_usage.clear()
+        logger.info(
+            "antigravity-acp: prompt ended with %d background tool(s) still running; "
+            "holding the turn open until they finish",
+            len(turn.held_tools()),
+        )
+        return now
+
+    def _post_settle_hold_done(self, turn: _TurnState, hold_started: float) -> bool:
+        """True once the held tools ended and agy's own reply (if any) ended, or at the hard cap."""
+        if self.waiting_for_user:
+            return False
+        now = time.monotonic()
+        if (now - hold_started) >= float(POST_SETTLE_HOLD_MAX_SECONDS):
+            logger.warning(
+                "antigravity-acp: post-settle hold reached its %.0fs cap with %d tool(s) open; "
+                "ending the turn",
+                float(POST_SETTLE_HOLD_MAX_SECONDS),
+                len(turn.held_tools()),
+            )
+            return True
+        if turn.held_tools():
+            return False
+        quiet = now - turn.post_settle_last_update_at
+        if turn.post_settle_reply_open:
+            return quiet >= float(POST_SETTLE_OPEN_REPLY_QUIET_SECONDS)
+        # agy's reply ends with usage_update; one after the last held tool ended closes the turn.
+        reply_closed = (
+            turn.post_settle_output_at is not None
+            and turn.post_settle_usage_at is not None
+            and turn.post_settle_usage_at >= turn.post_settle_output_at
+            and (turn.long_tool_done_at is None or turn.post_settle_output_at >= turn.long_tool_done_at)
+        )
+        limit = POST_SETTLE_REPLY_GRACE_SECONDS if reply_closed else POST_SETTLE_QUIET_SECONDS
+        return quiet >= float(limit)
+
     async def _dispatch_steer(
         self,
         rpcs: list[_PromptRpc],
         steer_poll: Callable[[], str | None],
         on_steer_requeue: Callable[[str], None] | None,
+        *,
+        after_settle: bool = False,
     ) -> bool:
         """Send pending steer text as the turn's next ``session/prompt`` (no ``session/cancel``).
 
         False once a steer had to be requeued: the turn steers no more (no re-send loop).
         """
+        if len(rpcs) > 1 and not rpcs[-2].fut.done():
+            # agy has not acknowledged the last steer yet (it settles the prompt it supersedes):
+            # newer steer text stays coalesced in Hermes's buffer until it does.
+            return True
         try:
             text = steer_poll()
         except Exception:
@@ -2421,12 +2611,17 @@ class ACPSession:
         if not isinstance(text, str) or not text.strip():
             return True
         try:
-            await self._send_prompt_rpc(rpcs, [{"type": "text", "text": text}], steer_text=text)
+            await self._send_prompt_rpc(
+                rpcs, [{"type": "text", "text": text}], steer_text=text, after_settle=after_settle
+            )
         except Exception:
             # agy never saw it: hand the text back so Hermes delivers it after the turn.
             failed = rpcs.pop()
             self._waiters.pop(failed.rid, None)
-            failed.fut.cancel()
+            if not failed.fut.done():
+                failed.fut.cancel()
+            elif not failed.fut.cancelled():
+                failed.fut.exception()  # Mark retrieved (failed by a closing connection).
             _safe_invoke(on_steer_requeue, text)
             return False
         self.touch_activity()
@@ -2442,13 +2637,15 @@ class ACPSession:
 
         agy settles the running prompt the moment it accepts a steer, so an error on the steer
         while that prompt is still open means agy never took it: requeue its text and follow the
-        earlier prompt again. Once the earlier prompt settled, the steer's error is the turn's.
+        earlier prompt again. Once the earlier prompt settled, the steer's error is the turn's,
+        except for a steer sent during a post-settle hold: nothing was running for it to
+        supersede, so its error is a refusal and the turn goes back to holding.
         """
         live = rpcs[-1]
         if (
             live.steer_text is None
             or len(rpcs) < 2
-            or rpcs[-2].fut.done()
+            or (rpcs[-2].fut.done() and not live.after_settle)
             or live.fut.cancelled()
             or not isinstance(live.fut.exception(), ACPError)
         ):

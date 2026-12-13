@@ -10,6 +10,7 @@ text agy never accepted, and on ``agy < 1.5.0`` leaves the steer for Hermes's po
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import json
 from pathlib import Path
@@ -23,6 +24,7 @@ import pytest
 from agent.interrupt_control import InterruptControlMixin
 import acp_protocol
 import client as acp_client_mod
+import config as plugin_config
 import session_pool as pool_mod
 import session_store
 
@@ -445,6 +447,138 @@ class TestPromptSteer:
             "thoughtTokens": 5,
             "totalTokens": 1342,
         }
+
+
+async def _session_steer_turn(
+    binary: str, cwd: Path, prompt: str, steer_text: str, *, after: str = "A-1 "
+) -> tuple[acp_protocol.TurnResult, list[str]]:
+    """One ACPSession turn that steers once with *steer_text* after *after* streamed."""
+    seen: list[str] = []
+    requeued: list[str] = []
+    pending = [steer_text]
+
+    def _poll() -> str | None:
+        return pending.pop() if pending and after in "".join(seen) else None
+
+    session = acp_protocol.ACPSession(binary, plugin_config.PluginSettings(), cwd=cwd)
+    try:
+        await session.open(cwd=cwd)
+        await session.start_session(cwd=cwd, mcp_servers=[])
+        result = await session.prompt(
+            [{"type": "text", "text": prompt}],
+            callbacks=acp_protocol.TurnCallbacks(on_text_delta=seen.append),
+            steer_poll=_poll,
+            on_steer_requeue=requeued.append,
+        )
+        return result, requeued
+    finally:
+        await session.close()
+
+
+class TestSteerReviewFixes:
+    def test_second_steer_waits_until_agy_acknowledges_the_first(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        pool: pool_mod.ACPSessionPool,
+        steer_agent: Callable[[str], _SteerAgent],
+    ) -> None:
+        fake = make_fake_agy(name="agy-steer-gate")
+        sid = "sess-steer-gate"
+        agent = steer_agent(sid)
+        client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+        def _second_steer() -> None:
+            _wait_until(lambda: len(_methods(fake, "session/prompt")) == 2)
+            assert agent.steer("Final answer GATED_TWO")
+
+        _, final = _stream(
+            client,
+            [SYSTEM, {"role": "user", "content": "@@steerable A 200"}],
+            sid,
+            [("A-1 ", lambda: agent.steer("@@steerable B 200 @@slow_ack 0.8")), ("A-2 ", _second_steer)],
+        )
+        content = final.choices[0].message.content
+        assert content.endswith("\n\nSTEERED[sid=fake-sess-1,turn=1,segment=2]: Final answer GATED_TWO")
+        log = fake["read_log"]()
+        prompts = [m for m in log if m.get("method") == "session/prompt"]
+        assert [_prompt_text(p) for p in prompts[1:]] == ["@@steerable B 200 @@slow_ack 0.8", "Final answer GATED_TWO"]
+        ack = next(
+            i for i, m in enumerate(log) if m.get("_event") == "steer_superseded" and m["rid"] == prompts[0]["id"]
+        )
+        assert ack < log.index(prompts[2]), "the second steer went out only after agy settled the first prompt"
+        assert _methods(fake, "session/cancel") == []
+
+    def test_refused_steer_with_a_buffered_second_steer_keeps_the_first_prompt(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        pool: pool_mod.ACPSessionPool,
+        steer_agent: Callable[[str], _SteerAgent],
+    ) -> None:
+        fake = make_fake_agy(name="agy-steer-gate-reject")
+        hermes_home = isolated_hermes_env["hermes_home"]
+        sid = "sess-steer-gate-reject"
+        agent = steer_agent(sid)
+        client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+        def _second_steer() -> None:
+            _wait_until(lambda: len(_methods(fake, "session/prompt")) == 2)
+            assert agent.steer("BUFFERED_TWO")
+
+        _, final = _stream(
+            client,
+            [SYSTEM, {"role": "user", "content": "@@steerable A 60"}],
+            sid,
+            [("A-1 ", lambda: agent.steer("@@reject_steer @@slow_ack 0.6 REFUSED_ONE")), ("A-2 ", _second_steer)],
+        )
+        content = final.choices[0].message.content
+        assert content.rstrip().endswith("A-59"), "the first prompt ran to its end"
+        assert "STEERED" not in content
+        assert len(_methods(fake, "session/prompt")) == 2, "the buffered steer never went out"
+        assert _methods(fake, "session/cancel") == []
+        leftover = agent._drain_leftover_steer() or ""
+        assert "REFUSED_ONE" in leftover and "BUFFERED_TWO" in leftover
+        assert _wait_idle(pool, _key(hermes_home, sid)).committed_history_count == 2
+
+    def test_pre_output_crash_retry_requeues_the_drained_steer(
+        self,
+        make_fake_agy: Any,
+        isolated_hermes_env: dict[str, Path],
+        pool: pool_mod.ACPSessionPool,
+        steer_agent: Callable[[str], _SteerAgent],
+    ) -> None:
+        fake = make_fake_agy(name="agy-steer-crash")
+        flag = isolated_hermes_env["tmp_path"] / "crash-on-steer.flag"
+        sid = "sess-steer-crash"
+        agent = steer_agent(sid)
+        client = acp_client_mod.AntigravityACPClient(command=str(fake["binary"]), pool=pool)
+
+        assert agent.steer("Carry on RETRY_STEER")
+        u1 = {"role": "user", "content": f"@@crash_once_after_steer {flag} @@steerable R 40"}
+        content = _complete(client, [SYSTEM, u1], sid)
+        assert flag.is_file(), "attempt 0 drained the steer, sent it, and agy crashed before output"
+        assert content.startswith("R-0 ")
+        assert content.endswith("]: Carry on RETRY_STEER"), "attempt 1 delivered the requeued steer"
+        assert agent._pending_steer is None
+        # The log holds the retry's process only: one prompt, then the steer once.
+        prompts = _methods(fake, "session/prompt")
+        assert [_prompt_text(p) for p in prompts[1:]] == ["Carry on RETRY_STEER"]
+
+    def test_newer_usage_update_context_fill_beats_an_earlier_prompt_response(
+        self, make_fake_agy: Any, tmp_path: Path
+    ) -> None:
+        fake = make_fake_agy(name="agy-steer-fill")
+        result, requeued = asyncio.run(
+            _session_steer_turn(str(fake["binary"]), tmp_path, "@@steerable A 40", "@@ack_usage Wrap up FILL")
+        )
+        assert requeued == []
+        assert result.text.endswith("]: @@ack_usage Wrap up FILL")
+        usage = result.usage or {}
+        # rpc1 answered with used 430; rpc2 streamed usage_update used 5210 and its response has none.
+        assert usage["used"] == 5210
+        assert usage["inputTokens"] == 400 + 5000 + 5200, "token counters still add every prompt"
+        assert usage["outputTokens"] == 30 + 20 + 10
 
 
 def _install_plugin_symlink(hermes_home: Path) -> None:

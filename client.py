@@ -2233,6 +2233,10 @@ class AntigravityACPClient:
                 return InterruptedError("Antigravity turn interrupted")
             return AntigravityTurnCancelled("Antigravity ACP turn cancelled")
 
+        # Steer text drained during the current attempt and not requeued: a pre-output crash
+        # retry hands it back to Hermes so the retry delivers it (agy's dead session lost it).
+        attempt_steers: list[str] = []
+
         def _steer_poll() -> str | None:
             """Drain Hermes's pending ``/steer`` text for the running turn (None when idle/cancelled)."""
             if _is_cancelled() or not getattr(agent, "_pending_steer", None):
@@ -2241,10 +2245,15 @@ class AntigravityACPClient:
             if not callable(drain):
                 return None
             text = drain()
-            return text if isinstance(text, str) and text.strip() else None
+            if not isinstance(text, str) or not text.strip():
+                return None
+            attempt_steers.append(text)
+            return text
 
         def _requeue_steer(text: str) -> None:
             """Put steer text agy never accepted back, so Hermes delivers it after the turn."""
+            with suppress(ValueError):
+                attempt_steers.remove(text)
             try:
                 from agent.interrupt_control import requeue_drained_steer
             except ImportError:
@@ -2627,6 +2636,7 @@ class AntigravityACPClient:
                 else:
                     for attempt in range(2):
                         retrying_crash = False
+                        attempt_steers.clear()
                         prompt_dispatched = False
                         committed = False
                         # Clean user interrupt: agy acknowledged session/cancel on a live
@@ -2935,6 +2945,11 @@ class AntigravityACPClient:
                         if retrying_crash:
                             latest_usage.clear()
                             turn_media.clear()
+                            # Steers sent to the crashed session go back to Hermes; the retry
+                            # drains them again. Newest first, so requeue_drained_steer can
+                            # still match the last drain and restore its tickets.
+                            for steer_text in reversed(list(attempt_steers)):
+                                _requeue_steer(steer_text)
                             continue
                         break
 

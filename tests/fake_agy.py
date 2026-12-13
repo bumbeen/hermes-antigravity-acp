@@ -49,6 +49,18 @@ Prompt directives (inside user text blocks):
   - `@@update_steps`: agy's `update_steps` checklist tool calls (two revisions)
   - `@@native_image <path>`: a native `generate_image` call completing with `rawOutput.imagePath`
   - `@@after_settle`: answers `end_turn`, then streams one more chunk after the turn settled
+  - `@@bg_tool <command|daemon|subagent|schedule> <seconds> [perm] [reply] [lost] [error] [die]`:
+    like live agy with a background command/subagent/wake, opens tool call `bg-1` (`in_progress`),
+    streams `STARTED ` and answers `end_turn` at once; the tool runs on with no prompt open and
+    completes after <seconds> (`cancelled` on `session/cancel`; `lost`: never ends; `die`: the
+    process exits after <seconds> instead). `perm` asks a
+    `session/request_permission` from the background work first; `error` appends an error step
+    (step_type 17) to the session log; `reply` then streams a self-started `BG_REPLY` (with the
+    permission outcome) closed by a `usage_update` (`used` 7777), as agy does after a wake
+  - `@@crash_once_after_steer <flag>`: without <flag>, waits silently for a steer prompt, then
+    writes <flag> and exits before any output; with <flag>, runs the rest as a normal prompt
+  - In steer text: `@@slow_ack <seconds>` acknowledges (or refuses) the steer only after
+    <seconds>; `@@ack_usage` answers the superseded prompt with its own usage (`used` 430)
 """
 from __future__ import annotations
 
@@ -580,7 +592,78 @@ class FakeAgyServer:
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "LATE"},
             })
             return True
+        match = re.search(
+            r"@@bg_tool\s+(command|daemon|subagent|schedule)\s+([0-9.]+)((?:[ \t]+(?:perm|reply|lost|error|die))*)",
+            text,
+        )
+        if match:
+            tool_kind, seconds, opts = match.group(1), float(match.group(2)), match.group(3).split()
+            call: dict[str, Any] = {"sessionUpdate": "tool_call", "toolCallId": "bg-1", "status": "in_progress"}
+            if tool_kind in ("command", "daemon"):
+                raw_input: dict[str, Any] = {"CommandLine": "make build", "Cwd": "/tmp/work"}
+                if tool_kind == "daemon":
+                    raw_input["IsDaemon"] = True
+                call.update(name="run_command", title="make build", kind="execute", rawInput=raw_input)
+            elif tool_kind == "subagent":
+                call.update(name="invoke_subagent", title="Running invoke_subagent", kind="other",
+                            rawInput={"prompt": "check the docs"})
+            else:
+                call.update(title="Running schedule", kind="other", rawInput={"DelaySeconds": seconds})
+            await self.send_update(sid, call)
+            await self._finish(sid, rid, "STARTED ")
+            task = asyncio.create_task(self._background_tool(sid, seconds, opts))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return True
         return False
+
+    async def _background_tool(self, sid: str, seconds: float, opts: list[str]) -> None:
+        """`@@bg_tool`'s work after its prompt ended (see the module docstring)."""
+        sess = self._sessions.get(sid)
+        if sess is None:
+            return
+        cancel_event = sess["cancel_event"]
+        perm_text = ""
+        if "perm" in opts:
+            await asyncio.sleep(0.2)
+            res = await self.server_request("session/request_permission", {
+                "sessionId": sid,
+                "toolCall": {
+                    "toolCallId": "bg-perm-1", "name": "run_command", "title": "rm -rf build",
+                    "kind": "execute", "rawInput": {"CommandLine": "rm -rf build"},
+                },
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"},
+                ],
+            }, timeout=30.0)
+            outcome = (res.get("outcome") or {}) if isinstance(res, dict) else {}
+            perm_text = f" PERM:{outcome.get('outcome')}:{outcome.get('optionId', '')}"
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        if "die" in opts:
+            await asyncio.sleep(seconds)
+            os._exit(1)
+        while "lost" in opts or loop.time() < deadline:
+            if cancel_event.is_set():
+                await self.send_update(sid, {
+                    "sessionUpdate": "tool_call_update", "toolCallId": "bg-1", "status": "cancelled",
+                })
+                return
+            await asyncio.sleep(0.02)
+        await self.send_update(sid, {
+            "sessionUpdate": "tool_call_update", "toolCallId": "bg-1", "status": "completed",
+            "rawOutput": {"combinedOutput": "build ok\n", "exitCode": 0},
+        })
+        if "error" in opts:
+            self._append_error_step(sid, "server")
+        if "reply" in opts:
+            await asyncio.sleep(0.1)
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk", "messageId": "bg-reply",
+                "content": {"type": "text", "text": f"BG_REPLY{perm_text}"},
+            })
+            await self.send_update(sid, {"sessionUpdate": "usage_update", "used": 7777, "size": 1048576})
 
     async def handle_prompt(self, rid: Any, params: dict[str, Any]) -> None:
         sid = str(params.get("sessionId") or "")
@@ -653,6 +736,14 @@ class FakeAgyServer:
         # The interrupt triggers match only the final text block (the actual user message), so a
         # condensed-history reseed that quotes an earlier interrupted prompt does not re-fire them.
         last_text = text_parts[-1] if text_parts else ""
+        crash_steer = re.search(r"@@crash_once_after_steer\s+(\S+)", last_text)
+        if crash_steer and not Path(crash_steer.group(1)).exists():
+            # handle_message crashes the process on the next prompt (the steer), before output.
+            sess["crash_on_steer"] = crash_steer.group(1)
+            while not sess["cancel_event"].is_set():
+                await asyncio.sleep(0.02)
+            await self.send({"id": rid, "result": {"stopReason": "cancelled"}})
+            return
         if _STEERABLE_RE.search(last_text):
             sess["history"].append(full_prompt)
             self._save_shared_session(sid, sess)
@@ -1246,13 +1337,26 @@ class FakeAgyServer:
         })
         await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
 
-    async def _accept_steer(self, steered: dict[str, Any], rid: Any, params: dict[str, Any]) -> None:
+    async def _accept_steer(
+        self, steered: dict[str, Any], rid: Any, params: dict[str, Any], *, delayed: bool = False
+    ) -> None:
         """A `session/prompt` while a `@@steerable` turn runs: supersede the live prompt (agy 1.5.x)."""
         text = "\n".join(
             str(blk.get("text") or "")
             for blk in params.get("prompt") or []
             if isinstance(blk, dict) and blk.get("type") == "text"
         )
+        slow_ack = re.search(r"@@slow_ack\s+([0-9.]+)", text)
+        if slow_ack and not delayed:
+            # Acknowledge later without blocking the read loop, so further prompts still arrive.
+            async def _later() -> None:
+                await asyncio.sleep(float(slow_ack.group(1)))
+                await self._accept_steer(steered, rid, params, delayed=True)
+
+            task = asyncio.create_task(_later())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return
         if "@@reject_steer" in text:
             await self.send({"id": rid, "error": {"code": -32603, "message": "Steer rejected"}})
             return
@@ -1260,7 +1364,11 @@ class FakeAgyServer:
         steered["live_rid"] = rid
         steered["pending"].append(text)
         self._record_log({"_event": "steer_superseded", "rid": superseded, "by": rid})
-        await self.send({"id": superseded, "result": {"stopReason": "end_turn"}})
+        result: dict[str, Any] = {"stopReason": "end_turn"}
+        if "@@ack_usage" in text:
+            # The superseded prompt had ended its own step: it reports its own usage.
+            result["usage"] = {"inputTokens": 400, "outputTokens": 30, "totalTokens": 430, "used": 430}
+        await self.send({"id": superseded, "result": result})
 
     async def _run_steerable_turn(
         self, sid: str, sess: dict[str, Any], rid: Any, text: str, turn_num: int
@@ -1321,8 +1429,8 @@ class FakeAgyServer:
                 })
                 return
             if steered["pending"]:
-                current = "\n".join(steered["pending"])
-                steered["pending"] = []
+                # Each accepted steer prompt runs as its own step, in order.
+                current = steered["pending"].pop(0)
                 sess["history"].append(current)
                 self._save_shared_session(sid, sess)
                 segment += 1
@@ -1532,6 +1640,10 @@ class FakeAgyServer:
             return
 
         if method == "session/prompt":
+            crash_flag = self._sessions.get(str(params.get("sessionId") or ""), {}).get("crash_on_steer")
+            if crash_flag:
+                Path(crash_flag).write_text("crashed on steer\n", encoding="utf-8")
+                os._exit(1)
             steered = self._sessions.get(str(params.get("sessionId") or ""), {}).get("steerable")
             if steered is not None and self.steers_with_prompt:
                 await self._accept_steer(steered, rid, params)
