@@ -267,6 +267,96 @@ class TestPostSettleHold:
         assert "BG_REPLY" in run.text, "the hold ran before the outcome check"
 
 
+class TestHoldReviewFixes:
+    """Regressions from the post-settle hold review (late daemon flag, names, steers, quiet timer)."""
+
+    def test_late_isdaemon_update_does_not_hold(
+        self, make_fake_agy: Any, tmp_path: Path, slow_quiet: None
+    ) -> None:
+        # The execute call's first frame has no rawInput; IsDaemon: True arrives on an update.
+        fake = make_fake_agy(name="agy-hold-late-daemon")
+        run = asyncio.run(_run_turn(str(fake["binary"]), tmp_path, "@@bg_tool latedaemon 30 lost reply"))
+        assert run.error is None and run.result is not None
+        assert run.result.text == "STARTED "
+        assert run.elapsed < 2.0, f"a daemon must not hold, took {run.elapsed:.2f}s"
+
+    def test_single_frame_tool_named_only_by_toolname_holds(
+        self, make_fake_agy: Any, tmp_path: Path, fast_grace: None
+    ) -> None:
+        fake = make_fake_agy(name="agy-hold-toolname")
+        run = asyncio.run(_run_turn(str(fake["binary"]), tmp_path, "@@bg_tool namedsubagent 0.5 reply"))
+        assert run.error is None and run.result is not None
+        assert run.result.text == "STARTED BG_REPLY"
+
+    @pytest.mark.parametrize("steer", ["@@auth_error HOLD_STEER", "@@reject_prompt 429 HOLD_STEER"])
+    def test_hold_steer_auth_or_rate_limit_error_is_raised(
+        self, make_fake_agy: Any, tmp_path: Path, slow_quiet: None, steer: str
+    ) -> None:
+        fake = make_fake_agy(name="agy-hold-steer-error")
+        pending = [steer]
+
+        def _poll(run: _Run) -> str | None:
+            return pending.pop() if pending and _after_started(run, 0.3) else None
+
+        run = asyncio.run(_run_turn(str(fake["binary"]), tmp_path, "@@bg_tool command 30 reply", steer_poll=_poll))
+        assert isinstance(run.error, acp_protocol.ACPError), f"expected an error, got {run.result!r}"
+        assert run.error.status_code in (401, 429)
+        assert run.elapsed < 5.0
+
+    def test_fast_settling_hold_steer_refusal_ends_the_hold(
+        self, make_fake_agy: Any, tmp_path: Path, slow_quiet: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        orig_dispatch = acp_protocol.ACPSession._dispatch_steer
+
+        async def _dispatch_and_wait(self_sess: Any, rpcs: list[Any], *args: Any, **kwargs: Any) -> bool:
+            sent_before = len(rpcs)
+            keep = await orig_dispatch(self_sess, rpcs, *args, **kwargs)
+            if len(rpcs) > sent_before:
+                # The steer settles before the prompt loop next looks at it.
+                await asyncio.wait([rpcs[-1].fut], timeout=5.0)
+            return keep
+
+        monkeypatch.setattr(acp_protocol.ACPSession, "_dispatch_steer", _dispatch_and_wait)
+        fake = make_fake_agy(name="agy-hold-steer-fast")
+        pending = ["@@refusal HOLD_STEER"]
+
+        def _poll(run: _Run) -> str | None:
+            return pending.pop() if pending and _after_started(run, 0.3) else None
+
+        run = asyncio.run(_run_turn(str(fake["binary"]), tmp_path, "@@bg_tool command 30 reply", steer_poll=_poll))
+        assert isinstance(run.error, acp_protocol.AntigravityTurnOutcomeError)
+        assert run.elapsed < 5.0, f"the refused steer must end the hold, took {run.elapsed:.2f}s"
+
+    def test_refused_hold_steer_keeps_the_post_settle_reply_streaming(
+        self, make_fake_agy: Any, tmp_path: Path, fast_grace: None
+    ) -> None:
+        fake = make_fake_agy(name="agy-hold-steer-refused")
+        pending = ["@@reject_prompt NOPE"]
+
+        def _poll(run: _Run) -> str | None:
+            return pending.pop() if pending and "BG_REPLY" in run.text else None
+
+        run = asyncio.run(
+            _run_turn(str(fake["binary"]), tmp_path, "@@bg_tool command 0.4 slowreply", steer_poll=_poll)
+        )
+        assert run.error is None and run.result is not None
+        assert not pending, "the steer was sent"
+        assert run.result.text == "STARTED BG_REPLY MORE"
+        assert run.result.usage is not None and run.result.usage["used"] == 7777
+
+    def test_permission_answered_while_tool_runs_does_not_wait_for_an_open_reply(
+        self, make_fake_agy: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(acp_protocol, "POST_SETTLE_QUIET_SECONDS", 0.5)
+        monkeypatch.setattr(acp_protocol, "POST_SETTLE_OPEN_REPLY_QUIET_SECONDS", 10.0)
+        fake = make_fake_agy(name="agy-hold-perm-quiet")
+        run = asyncio.run(_run_turn(str(fake["binary"]), tmp_path, "@@bg_tool command 0.6 perm"))
+        assert run.error is None and run.result is not None
+        assert [p.get("toolCallId") for p in run.permissions] == ["bg-perm-1"]
+        assert run.result.text == "STARTED "
+        assert run.elapsed < 4.0, f"no-reply quiet expected, took {run.elapsed:.2f}s"
+
+
 class TestClientPostSettleHold:
     def test_late_reply_is_committed_and_turn2_reuses_the_session(
         self,

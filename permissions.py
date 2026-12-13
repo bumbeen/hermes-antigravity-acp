@@ -703,13 +703,27 @@ def _match_interaction_answer(raw: Any, options: Sequence[Mapping[str, Any]]) ->
         raw = raw[0] if len(raw) == 1 else None
     if not isinstance(raw, str) or not raw.strip():
         return None
+
+    def _match_label(answer: str) -> str | None:
+        for opt in options:
+            if opt.get("label") == answer:
+                return opt.get("optionId")
+        folded = [opt for opt in options if str(opt.get("label") or "").casefold() == answer.casefold()]
+        if len(folded) == 1:
+            return folded[0].get("optionId")
+        return None
+
+    # agy labels may already carry "(Recommended)"; match the raw reply first and only
+    # strip the suffix when the UI appended it to a label that did not have it.
+    stripped_raw = raw.strip()
+    matched = _match_label(stripped_raw)
+    if matched is not None:
+        return matched
     answer = _strip_recommended(raw)
-    for opt in options:
-        if opt.get("label") == answer:
-            return opt.get("optionId")
-    folded = [opt for opt in options if str(opt.get("label") or "").casefold() == answer.casefold()]
-    if len(folded) == 1:
-        return folded[0].get("optionId")
+    if answer != stripped_raw:
+        matched = _match_label(answer)
+        if matched is not None:
+            return matched
     if answer.isdigit() and 1 <= int(answer) <= len(options):
         return options[int(answer) - 1].get("optionId")
     return None

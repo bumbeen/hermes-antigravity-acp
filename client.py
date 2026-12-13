@@ -434,11 +434,24 @@ def validate_native_image_path(raw_path: Any) -> str | None:
         return None
     try:
         raise_if_read_blocked(raw_path)
-        info = os.lstat(raw_path)
-        if not stat.S_ISREG(info.st_mode) or not (0 < info.st_size <= _MAX_LOCAL_IMAGE_BYTES):
-            return None
-        with open(raw_path, "rb") as fh:
-            head = fh.read(16)
+        # One descriptor for the type/size check and the header read (no lstat-then-open race);
+        # O_NOFOLLOW refuses a final-component symlink, O_NONBLOCK never hangs on a FIFO.
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        if not hasattr(os, "O_NOFOLLOW") and os.path.islink(raw_path):
+            return None  # Windows: no O_NOFOLLOW, so refuse a link up front.
+        fd = os.open(raw_path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not (1 <= info.st_size <= _MAX_LOCAL_IMAGE_BYTES):
+                return None
+            head = os.read(fd, 16)
+        finally:
+            os.close(fd)
     except Exception:
         return None
     return raw_path if _sniff_image_mime(head) else None

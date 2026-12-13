@@ -1,7 +1,9 @@
 # Hermes Antigravity ACP
 
 > [!IMPORTANT]
-> **This plugin was entirely vibe coded.** Before installing or trusting it with your setup, have your own AI agent review the source code against how you use Hermes to make sure it actually helps your workflow and does what you expect.
+> **This plugin was entirely vibe coded** using Claude (Anthropic), Gemini (Google), and ChatGPT / Codex (OpenAI). Before installing or trusting it with your setup, have your own AI agent review the source code against how you use Hermes to make sure it actually helps your workflow and behaves the way you expect.
+>
+> **Not actively maintained:** This repository is shared as-is to show what is possible with Hermes and Antigravity ACP. Pull requests and issues are turned off — please **fork this repo** if you want additional functionality or customization.
 
 Standalone **Hermes Agent v1.0.0** `kind: model-provider` plugin that drives the official, unmodified Google Antigravity CLI (`agy acp`) over persistent stateful **Agent Client Protocol (ACP)** sessions.
 
@@ -16,7 +18,7 @@ This plugin is designed to stay strictly within Google Antigravity's intended us
 - **Unmodified official CLI only:** Launches `agy acp` as a normal local subprocess using your existing OS user login (`agy login`).
 - **True persistent stateful ACP sessions:** Follows the standard `initialize` → `session/new` → `session/prompt` (and `session/resume`) lifecycle. Never fakes a stateless completions proxy or scrapes `<tool_call>` tags.
 - **No credential extraction or proxying:** Never reads, exports, relays, or intercepts Antigravity OAuth tokens, cookies, or refresh credentials. Strips unrelated API keys (`GEMINI_*`, `GOOGLE_*`, `OPENAI_*`, `ANTHROPIC_*`, etc.) from the spawned `agy` environment.
-- **Human-in-the-loop approval for ACP permission requests:** Under `default_mode: default` (the default) and `plan`, the plugin **never** auto-approves native `agy` tools (`run_command`, `write_file`, `edit_file`, etc.) — every permission request emitted by `agy` escalates through Hermes's interactive approval gate (`approval.gate.request_tool_approval`) using strictly one-time `allow_once` / `reject_once` picks. Note that `agy`'s own CLI permission rules/modes (`default_mode: accept-edits` or `auto`) and Hermes's `/yolo` or `approvals.mode` settings also apply. Form elicitations and bridged `clarify` prompts requesting secrets, passwords, PINs, OTPs, cookies, API keys, or recovery phrases are automatically refused.
+- **Human-in-the-loop approval for ACP permission requests:** Under `default_mode: default` (the default) and `plan`, the plugin **never** auto-approves native `agy` tools (`run_command`, `write_file`, `edit_file`, etc.) — every permission request emitted by `agy` escalates through Hermes's interactive approval gate (`approval.gate.request_tool_approval`) using strictly one-time `allow_once` / `reject_once` picks. Note that `agy`'s own CLI permission rules/modes (`default_mode: accept-edits` or `auto`) and Hermes's `/yolo` or `approvals.mode` settings also apply.
 - **Single-user personal entitlement ownership:** Your Antigravity CLI login is a personal entitlement. When running Hermes messaging gateways (Discord, Telegram, Slack, WhatsApp), restrict access via `allowed_users` strictly to the account owner per Google's Antigravity terms — never share a personal Antigravity login across multiple users.
 - **Opt-in auxiliary calls & billing transparency:** `allow_aux_calls` defaults to `false` (opt-in) so background title/summary tasks fall back to Hermes's configured auxiliary provider unless explicitly enabled. Hermes reports Antigravity usage as subscription-included (`$0` / `included`), though Google AI plan overage credits may apply if enabled on your Google account.
 
@@ -190,7 +192,7 @@ plugins:
 Files produced by bridged Hermes media tools (`image_generate`, `video_generate`, `text_to_speech`) are attached to the reply automatically: at the end of a completed turn, the plugin appends a `MEDIA:` line for each produced file the model's reply does not already include, mirroring stock Hermes auto-attach. Voice-compatible speech also gets `[[audio_as_voice]]`, so it arrives as a voice bubble.
 - **Where:** messaging platforms (Discord, Telegram, Slack, WhatsApp, Signal, Matrix, …), cron deliveries, and Hermes Desktop (which renders `MEDIA:` files inline but would print `[[audio_as_voice]]` as text, so it is left out there). Not on CLI/TUI, `api_server`, ACP, batch, subagent, or webhook surfaces, where a `MEDIA:` tag would print as text or expose a host file path.
 - **Not on** failed tool results or interrupted turns.
-- **`agy`'s native `generate_image`** is attached the same way when its `imagePath` is a local regular file that passes Hermes's file-safety guard, the 15 MB limit, and a PNG/JPEG/GIF/WebP magic-byte check (anything else is not attached).
+- **`agy`'s native `generate_image`** is attached the same way when its `imagePath` is a local regular file that passes Hermes's file-safety guard, the 15 MB limit, and a PNG/JPEG/GIF/WebP magic-byte check (anything else is not attached). Only `agy`'s own `generate_image` tool can attach this way: an `imagePath` returned by an MCP tool or any other tool is ignored.
 
 ### Per-Model Thinking Levels
 Thinking levels follow the selected model, as `agy` advertises them for that model:
@@ -221,6 +223,7 @@ Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
 - **Bridged Hermes MCP tools** auto-approve when `auto_approve_mcp: true`, except tools listed in `ask_tools` (default: `["computer_use", "browser_vault", "manage_catalog", "discord_admin"]`).
 - **`extra_mcp_servers`** require approval unless their server name is explicitly added to `auto_approve_servers`.
 - **`agy` multiple-choice questions** (`interaction_*` requests) are asked through Hermes's clarify prompt with the option labels as choices and are never answered automatically, not even under `/yolo` or `approvals.mode: off`; a question that looks like it asks for a secret, or one nobody answers, is cancelled.
+- **Secret requests are refused (chat-safety guardrail):** Form elicitations and bridged `clarify` prompts requesting secrets, passwords, PINs, OTPs, cookies, API keys, or recovery phrases are automatically refused. This is a chat-safety guardrail, not a Google ToS rule: `clarify` answers and ACP form replies travel through plaintext chat transcripts and model context. Keep secrets in Hermes's encrypted local vault, `.env`, or Hermes Desktop's masked skill-secret overlay instead.
 
 ### Environment Overrides
 - `HERMES_ANTIGRAVITY_ACP_COMMAND` or `AGY_COMMAND`: override the `agy` executable path.

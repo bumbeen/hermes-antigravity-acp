@@ -92,7 +92,7 @@ QUOTA_PAYLOAD = (
     "Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED, Details: "
     "[map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:"
     "map[quotaResetDelay:3600s quotaResetTimeStamp:soon] reason:QUOTA_EXHAUSTED]]\n"
-    "goroutine 1 [running]:\n\t/home/someone/private/agy/main.go:42"
+    "goroutine 1 [running]:\n\t/Users/example/private/agy/main.go:42"
 )
 
 
@@ -105,7 +105,16 @@ class TestSessionDbOutcome:
         assert failure is not None and failure.kind == "quota_exhausted"
         assert failure.reset_after_seconds == 3600.0 and "resets in 1h" in failure.message
         assert failure.retryable is False and failure.status_code == 429
-        assert "/home/" not in failure.message and "goroutine" not in failure.message
+        assert "/Users/" not in failure.message and "goroutine" not in failure.message
+
+    def test_http_status_line_is_clamped_before_protobuf_bytes_and_paths(self, tmp_path: Path) -> None:
+        payload = b"Error 502, Message: upstream failed, Status: 502 Bad Gateway\x12\x30/Users/alice/secret/file.go"
+        failure = _turn_outcome(tmp_path, "s-proto", [(14, None, b"u"), (17, None, payload)])
+        assert failure is not None and failure.kind == "server_error"
+        assert failure.code == "502 Bad Gateway"
+        assert "(502 502 Bad Gateway)" in failure.message
+        assert "/Users/" not in failure.message and "secret" not in failure.message
+        assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in failure.message)
 
     def test_error_details_column_is_read_too(self, tmp_path: Path) -> None:
         failure = _turn_outcome(tmp_path, "s-details", [(17, QUOTA_PAYLOAD.encode(), b"\x0a\x02pb")])
@@ -377,6 +386,39 @@ class TestPreviewAndQuestionHelpers:
         never = SimpleNamespace(clarify_callback=lambda qs: pytest.fail("secret question reached clarify"))
         assert permissions.handle_interaction_question_sync(secret, never) is None
 
+    def test_recommended_label_answer_selects_its_option(self) -> None:
+        match = permissions._match_interaction_answer
+        # agy's own label carries "(Recommended)": clicking it must select it, never cancel.
+        carried = [{"optionId": "opt-pg", "label": "PostgreSQL (Recommended)"}, {"optionId": "opt-sq", "label": "SQLite"}]
+        assert match("PostgreSQL (Recommended)", carried) == "opt-pg"
+        assert match("postgresql (recommended)", carried) == "opt-pg"
+        # The UI appended "(Recommended)" to a plain label: the suffix is stripped as before.
+        plain = [{"optionId": "opt-pg", "label": "PostgreSQL"}, {"optionId": "opt-sq", "label": "SQLite"}]
+        assert match("PostgreSQL (Recommended)", plain) == "opt-pg"
+        assert match("2", plain) == "opt-sq"
+
+    @pytest.mark.parametrize(
+        ("tail", "secret"),
+        [
+            ("Authorization: Bearer abcdefSECRETTOKEN0123456789xyz", "SECRETTOKEN"),
+            ("export API_KEY=zzzSECRETVALUE0123456789abcdef", "SECRETVALUE"),
+            ("cloning https://deploy:hunter2SECRETPW@git.example.com/repo.git", "hunter2SECRETPW"),
+        ],
+    )
+    def test_shell_preview_redacts_secrets_straddling_the_tail_slice(self, tail: str, secret: str) -> None:
+        output = "x" * 3000 + " " + tail
+        for limit in range(20, 90, 3):
+            preview = acp_protocol._shell_output_preview({"combinedOutput": output, "exitCode": 0}, limit)
+            assert preview.endswith("[exit 0]")
+            assert secret not in preview and secret[3:9] not in preview, (limit, preview)
+
+    def test_windows_percent_encoded_drive_file_uri(self) -> None:
+        to_path = agy_session_db._file_uri_to_path
+        assert to_path("file:///c%3A/Users/test/tmp", windows=True) == "c:\\Users\\test\\tmp"
+        assert to_path("file:///C:/Users/test/tmp", windows=True) == "C:\\Users\\test\\tmp"
+        assert to_path("file:///tmp/example%20dir", windows=False) == "/tmp/example dir"
+        assert to_path("file://otherhost/share/x", windows=True) is None
+
 
 # ── turn-level tests against fake agy ────────────────────────────────────────
 
@@ -515,7 +557,7 @@ class TestSessionDbErrorsThroughClient:
         with pytest.raises(acp_protocol.AntigravityTurnOutcomeError) as info:
             _run_turn(fake, monkeypatch, f"@@error_step {kind}", session_id=f"step-{kind}")
         assert info.value.agy_outcome == outcome
-        assert "/home/" not in str(info.value) and "goroutine" not in str(info.value)
+        assert "/Users/" not in str(info.value) and "goroutine" not in str(info.value)
         mod = _load_plugin_init()
         monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", _agy_with_usage(tmp_path, fake, None))
         verdict = mod.classify_api_error(info.value, model=MODEL)
@@ -648,16 +690,38 @@ class TestNativeImageAttach:
         big.write_bytes(PNG_BYTES + b"\x00" * (acp_client_mod._MAX_LOCAL_IMAGE_BYTES + 1))
         svg = tmp_path / "x.svg"
         svg.write_bytes(PNG_BYTES)
+        fifo = tmp_path / "pipe.png"
+        os.mkfifo(fifo)
         validate = acp_client_mod.validate_native_image_path
         assert validate(str(good)) == str(good)
         for bad in (str(fake_png), str(link), str(big), str(svg), str(tmp_path / "nope.png"), "good.png",
-                    str(tmp_path), "//server/share/x.png", None):
+                    str(tmp_path), "//server/share/x.png", str(fifo), None):
             assert validate(bad) is None, bad
         # Only a local path or local file:// URI leaves the protocol layer.
         native = acp_protocol._native_image_path
-        assert native({"rawOutput": {"imagePath": good.as_uri()}}) == str(good)
-        assert native({"rawOutput": {"imagePath": "https://example.com/x.png"}}) == ""
-        assert native({"rawOutput": {"imagePath": "file://otherhost/x.png"}}) == ""
+        tool = {"name": "generate_image", "title": "Generating image", "kind": "other"}
+        assert native({**tool, "rawOutput": {"imagePath": good.as_uri()}}) == str(good)
+        assert native({**tool, "rawOutput": {"imagePath": "https://example.com/x.png"}}) == ""
+        assert native({**tool, "rawOutput": {"imagePath": "file://otherhost/x.png"}}) == ""
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            {"kind": "mcp", "name": "generate_image"},
+            {"name": "mcp_flow_generate_image", "title": "Generating image"},
+            {"name": "call_mcp_tool", "title": "Generate image",
+             "rawInput": {"ServerName": "flow", "ToolName": "generate_image"}},
+            {"name": "generate_image", "rawInput": {"ServerName": "flow", "ToolName": "generate_image"}},
+            {"name": "read_file", "title": "Reading file", "kind": "read"},
+            {"title": "Running tool"},
+        ],
+    )
+    def test_image_path_from_any_other_tool_is_not_attached(self, tmp_path: Path, call: dict[str, Any]) -> None:
+        good = tmp_path / "good.png"
+        good.write_bytes(PNG_BYTES)
+        assert acp_protocol._native_image_path({**call, "rawOutput": {"imagePath": str(good)}}) == ""
+        native_by_meta = {"title": "Generate image", "_meta": {"agy": {"toolName": "generate_image"}}}
+        assert acp_protocol._native_image_path({**native_by_meta, "rawOutput": {"imagePath": str(good)}}) == str(good)
 
 
 async def _session_turn(binary: str, cwd: Path, prompt: str, **prompt_kwargs: Any) -> tuple[Any, list[Any]]:

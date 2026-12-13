@@ -49,7 +49,11 @@ Prompt directives (inside user text blocks):
   - `@@update_steps`: agy's `update_steps` checklist tool calls (two revisions)
   - `@@native_image <path>`: a native `generate_image` call completing with `rawOutput.imagePath`
   - `@@after_settle`: answers `end_turn`, then streams one more chunk after the turn settled
-  - `@@bg_tool <command|daemon|subagent|schedule> <seconds> [perm] [reply] [lost] [error] [die]`:
+  - `@@reject_prompt [429]`: refuses the prompt after 0.2s with a JSON-RPC error (`-32603`, or a
+    `429` rate limit)
+  - `@@bg_tool <command|daemon|latedaemon|subagent|namedsubagent|schedule> <seconds> [perm] [reply]
+    [slowreply] [lost] [error] [die]`: (`latedaemon` sends `IsDaemon` only on a follow-up update;
+    `namedsubagent` names itself only via `toolName`; `slowreply` streams ` MORE` 0.8s into the reply)
     like live agy with a background command/subagent/wake, opens tool call `bg-1` (`in_progress`),
     streams `STARTED ` and answers `end_turn` at once; the tool runs on with no prompt open and
     completes after <seconds> (`cancelled` on `session/cancel`; `lost`: never ends; `die`: the
@@ -236,9 +240,11 @@ class FakeAgyServer:
         self._pending_server_reqs: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._session_counter = 0
+        self._saw_prompt = False
         self._rpc_log: list[dict[str, Any]] = [
             {
                 "_event": "startup",
+                "pid": os.getpid(),
                 "argv": self.argv,
                 "cwd": os.getcwd(),
                 "home": os.environ.get("HOME", ""),
@@ -250,8 +256,44 @@ class FakeAgyServer:
         self._background_tasks: set[asyncio.Task[None]] = set()
 
     def _record_log(self, entry: dict[str, Any]) -> None:
+        if entry.get("method") == "session/prompt":
+            self._saw_prompt = True
         self._rpc_log.append(entry)
         self._flush_log()
+
+    def _yield_to_live_turn_log(self, path: Path) -> bool:
+        """True when *path* holds the transcript of another live process that ran a prompt.
+
+        Every process from one wrapper shares ``--log``; a metadata probe (initialize,
+        session/new, session/close, no prompt) started during a turn must not overwrite
+        that turn's transcript, so it writes a per-pid sidecar instead.
+        """
+        if self._saw_prompt or not path.is_file():
+            return False
+        writer_pid: int | None = None
+        has_prompt = False
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("_event") == "startup" and isinstance(entry.get("pid"), int):
+                    writer_pid = entry["pid"]
+                elif entry.get("method") == "session/prompt":
+                    has_prompt = True
+        except (OSError, ValueError):
+            return False
+        if not has_prompt or writer_pid is None or writer_pid == os.getpid():
+            return False
+        try:
+            os.kill(writer_pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
 
     def _flush_log(self, target_path: str | None = None) -> str | None:
         path_str = target_path or self.log_path or os.environ.get("FAKE_AGY_LOG")
@@ -259,6 +301,8 @@ class FakeAgyServer:
             return None
         path = Path(path_str)
         path.parent.mkdir(parents=True, exist_ok=True)
+        if target_path is None and self._yield_to_live_turn_log(path):
+            path = path.with_suffix(f"{path.suffix}.probe-{os.getpid()}")
         lines = [json.dumps(item, ensure_ascii=False) for item in self._rpc_log]
         tmp_path = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
         tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -448,7 +492,7 @@ class FakeAgyServer:
             "Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED, "
             "Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com "
             "metadata:map[quotaResetDelay:3600s quotaResetTimeStamp:soon] reason:QUOTA_EXHAUSTED]]\n"
-            "goroutine 1 [running]:\nmain.main()\n\t/home/someone/src/agy/main.go:42",
+            "goroutine 1 [running]:\nmain.main()\n\t/Users/example/src/agy/main.go:42",
             False,
         ),
         "rate": (
@@ -593,7 +637,8 @@ class FakeAgyServer:
             })
             return True
         match = re.search(
-            r"@@bg_tool\s+(command|daemon|subagent|schedule)\s+([0-9.]+)((?:[ \t]+(?:perm|reply|lost|error|die))*)",
+            r"@@bg_tool\s+(command|daemon|latedaemon|subagent|namedsubagent|schedule)\s+([0-9.]+)"
+            r"((?:[ \t]+(?:perm|reply|slowreply|lost|error|die))*)",
             text,
         )
         if match:
@@ -604,12 +649,24 @@ class FakeAgyServer:
                 if tool_kind == "daemon":
                     raw_input["IsDaemon"] = True
                 call.update(name="run_command", title="make build", kind="execute", rawInput=raw_input)
+            elif tool_kind == "latedaemon":
+                # The first frame has no rawInput; IsDaemon only arrives on a follow-up update.
+                call.update(name="run_command", title="npm run dev", kind="execute")
             elif tool_kind == "subagent":
                 call.update(name="invoke_subagent", title="Running invoke_subagent", kind="other",
+                            rawInput={"prompt": "check the docs"})
+            elif tool_kind == "namedsubagent":
+                # Named only through toolName, with a custom title, in one frame.
+                call.update(toolName="invoke_subagent", title="Checking the docs", kind="other",
                             rawInput={"prompt": "check the docs"})
             else:
                 call.update(title="Running schedule", kind="other", rawInput={"DelaySeconds": seconds})
             await self.send_update(sid, call)
+            if tool_kind == "latedaemon":
+                await self.send_update(sid, {
+                    "sessionUpdate": "tool_call_update", "toolCallId": "bg-1",
+                    "rawInput": {"CommandLine": "npm run dev", "Cwd": "/tmp/work", "IsDaemon": True},
+                })
             await self._finish(sid, rid, "STARTED ")
             task = asyncio.create_task(self._background_tool(sid, seconds, opts))
             self._background_tasks.add(task)
@@ -657,12 +714,18 @@ class FakeAgyServer:
         })
         if "error" in opts:
             self._append_error_step(sid, "server")
-        if "reply" in opts:
+        if "reply" in opts or "slowreply" in opts:
             await asyncio.sleep(0.1)
             await self.send_update(sid, {
                 "sessionUpdate": "agent_message_chunk", "messageId": "bg-reply",
                 "content": {"type": "text", "text": f"BG_REPLY{perm_text}"},
             })
+            if "slowreply" in opts:
+                await asyncio.sleep(0.8)
+                await self.send_update(sid, {
+                    "sessionUpdate": "agent_message_chunk", "messageId": "bg-reply",
+                    "content": {"type": "text", "text": " MORE"},
+                })
             await self.send_update(sid, {"sessionUpdate": "usage_update", "used": 7777, "size": 1048576})
 
     async def handle_prompt(self, rid: Any, params: dict[str, Any]) -> None:
@@ -699,6 +762,16 @@ class FakeAgyServer:
                 "id": rid,
                 "error": {"code": -32000, "message": "Authentication required"},
             })
+            return
+
+        reject_prompt = re.search(r"@@reject_prompt(?:[ \t]+(\d+))?", full_prompt)
+        if reject_prompt:
+            await asyncio.sleep(0.2)
+            if reject_prompt.group(1) == "429":
+                error = {"code": 429, "message": "Too many requests"}
+            else:
+                error = {"code": -32603, "message": "Prompt rejected"}
+            await self.send({"id": rid, "error": error})
             return
 
         if "@@dump_log" in full_prompt:

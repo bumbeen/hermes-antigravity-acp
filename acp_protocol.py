@@ -288,6 +288,12 @@ POST_SETTLE_POLL_SECONDS: float = 0.1
 # Tool statuses before a call really started: it has nothing to report after the prompt.
 _NOT_STARTED_TOOL_STATUSES: frozenset[str] = frozenset({"", "pending"})
 _MAX_IMAGE_PATH_CHARS = 4096
+# agy's native image tool; only it may hand back a local ``rawOutput.imagePath`` to attach.
+_NATIVE_IMAGE_TOOL = "generate_image"
+_NATIVE_IMAGE_TITLE_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])generat(?:e|ing)[ _]image(?![A-Za-z0-9_])")
+_MCP_CALL_TOOL_NAMES: frozenset[str] = frozenset({"call_mcp_tool", "mcp_call", "mcp_list"})
+# Shell output tail window redacted before the preview is sliced to its budget.
+_SHELL_REDACT_WINDOW = 4096
 
 
 def parse_agy_version(raw: Any) -> tuple[int, int, int] | None:
@@ -709,17 +715,49 @@ def _shell_output_preview(raw_out: Mapping[str, Any], limit: int) -> str:
         return ""
     suffix = f"[exit {code}]" if has_code else ""
     text = " ".join(output.split()) if isinstance(output, str) else ""
+    if text:
+        # Redact a bounded suffix window BEFORE tail-slicing, so a prefix-anchored secret
+        # (``Authorization: Bearer …``, ``API_KEY=…``, ``https://user:pass@host``) that
+        # straddles the slice boundary can never leak its raw tail.
+        text = " ".join(_redact_title_fallback(text[-_SHELL_REDACT_WINDOW:]).split())
     budget = max(1, limit - (len(suffix) + 1 if suffix else 0))
     if len(text) > budget:
         text = "…" + text[-(budget - 1):].lstrip()
     return " ".join(part for part in (text, suffix) if part)
 
 
+def _is_native_generate_image_call(call: Mapping[str, Any]) -> bool:
+    """True only for agy's own ``generate_image`` tool, never an MCP tool or server call."""
+    if str(call.get("kind") or "").strip().lower() == "mcp":
+        return False
+    raw_input = call.get("rawInput") if isinstance(call.get("rawInput"), Mapping) else call.get("args")
+    if isinstance(raw_input, Mapping) and any(
+        key in raw_input for key in ("ServerName", "serverName", "server_name", "ToolName", "toolName")
+    ):
+        return False
+    meta = call.get("_meta") if isinstance(call.get("_meta"), Mapping) else {}
+    names: list[str] = []
+    for candidate in (call.get("name"), call.get("toolName"), *(
+        value.get(key) for value in meta.values() if isinstance(value, Mapping) for key in ("toolName", "name")
+    )):
+        if isinstance(candidate, str) and candidate.strip():
+            names.append(candidate.strip().lower())
+    if any(name.startswith(("mcp_", "mcp:", "mcp__")) or name in _MCP_CALL_TOOL_NAMES for name in names):
+        return False
+    if _NATIVE_IMAGE_TOOL in names:
+        return True
+    title = call.get("title")
+    return isinstance(title, str) and bool(_NATIVE_IMAGE_TITLE_RE.search(title))
+
+
 def _native_image_path(call: Mapping[str, Any]) -> str:
     """A local ``rawOutput.imagePath`` from agy's native ``generate_image`` ("" when absent/remote).
 
     Only the path's shape is checked here; the client validates the file before attaching it.
+    Any other tool (an MCP tool included) returning ``rawOutput.imagePath`` is never attached.
     """
+    if not _is_native_generate_image_call(call):
+        return ""
     raw_out = call.get("rawOutput")
     if not isinstance(raw_out, Mapping):
         return ""
@@ -1288,6 +1326,9 @@ class ACPSession:
 
     def touch_activity(self) -> None:
         self._last_activity = time.monotonic()
+        if self._turn is not None and self._turn.post_settle:
+            # A fast/auto-approved interaction during a hold is activity for its quiet timer.
+            self._turn.post_settle_last_update_at = self._last_activity
 
     @property
     def agy_data_root(self) -> Path:
@@ -1664,6 +1705,9 @@ class ACPSession:
             else:
                 existing[field_name] = value
 
+        # Resolve the name first, so a single-frame call naming itself only through
+        # ``toolName``/``_meta.*.toolName`` (``schedule``, ``invoke_subagent``) is tracked.
+        existing["name"] = _extract_tool_name(existing)
         status = str(existing.get("status") or "").lower()
         if status in _TERMINAL_TOOL_STATUSES:
             if call_id in turn.open_long_tools:
@@ -1671,6 +1715,10 @@ class ACPSession:
                 turn.long_tool_done_at = time.monotonic()
         elif _is_long_running_tool(existing):
             turn.open_long_tools.add(call_id)
+        else:
+            # A late ``IsDaemon: True`` (or any update that makes it no longer long-running)
+            # must not keep stretching the timeout or trigger a post-settle hold.
+            turn.open_long_tools.discard(call_id)
 
         if call_id in turn.update_steps_calls or _is_update_steps_call(existing):
             # agy's checklist: a plan update, never a raw-JSON tool card.
@@ -2323,6 +2371,11 @@ class ACPSession:
             hold_slice = min(poll_slice, max(0.01, float(POST_SETTLE_POLL_SECONDS)))
             # Monotonic start of the current post-settle hold (None while a prompt runs).
             hold_started: float | None = None
+            # The settled prompt the current hold follows (a later live prompt is a steer).
+            held_rpc: _PromptRpc | None = None
+            # (hold_started, held_rpc, post_settle_usage) saved while a hold steer is pending,
+            # restored if agy refuses that steer so the hold (and its reply) carries on.
+            hold_snapshot: tuple[float, _PromptRpc | None, dict[str, Any]] | None = None
 
             while True:
                 if turn.cancelled:
@@ -2336,12 +2389,29 @@ class ACPSession:
                         if self._drop_refused_steer(rpcs, dropped, on_steer_requeue):
                             # Requeued steers wait for the turn's end (no re-send loop).
                             steerable = False
+                            if hold_snapshot is not None and live.after_settle:
+                                # agy refused a hold steer: resume the hold it interrupted.
+                                hold_started, held_rpc, saved_usage = hold_snapshot
+                                turn.post_settle = True
+                                turn.post_settle_usage.clear()
+                                turn.post_settle_usage.update(saved_usage)
+                                turn.post_settle_last_update_at = time.monotonic()
+                            hold_snapshot = None
                             continue
+                        hold_snapshot = None
+                        if hold_started is not None and live is not held_rpc:
+                            # A hold steer settled before the loop saw it running: judge the
+                            # turn by that prompt (its stop reason and usage), not the old hold.
+                            hold_started = None
+                            held_rpc = None
+                            turn.post_settle = False
+                            turn.post_settle_usage.clear()
                         if hold_started is None:
                             # Ordinary turns (no running command/schedule/subagent) end here.
                             if not await self._should_hold_after_settle(turn, live, log_mark):
                                 break
                             hold_started = self._begin_post_settle_hold(turn)
+                            held_rpc = live
                         elif not self.is_alive:
                             # agy died with the work still running: nothing will report back.
                             raise ACPError(
@@ -2354,7 +2424,9 @@ class ACPSession:
                     else:
                         if hold_started is not None:
                             # A steer sent during the hold: follow its prompt until it settles.
+                            hold_snapshot = (hold_started, held_rpc, dict(turn.post_settle_usage))
                             hold_started = None
+                            held_rpc = None
                             turn.post_settle = False
                             turn.post_settle_usage.clear()
                         outstanding = [live.fut]
@@ -2408,9 +2480,10 @@ class ACPSession:
                     # Pause inactivity timeout while waiting on interactive permission/elicitation.
                     self._last_activity = now
                     if turn.post_settle:
-                        # agy goes on with its own reply once the question is answered.
                         turn.post_settle_last_update_at = now
-                        turn.post_settle_reply_open = True
+                        if not turn.held_tools():
+                            # agy goes on with its own reply once the question is answered.
+                            turn.post_settle_reply_open = True
                     continue
 
                 if hold_started is not None:
@@ -2649,6 +2722,12 @@ class ACPSession:
             or live.fut.cancelled()
             or not isinstance(live.fut.exception(), ACPError)
         ):
+            return False
+        exc = live.fut.exception()
+        assert isinstance(exc, ACPError)
+        if not self.is_alive or exc.is_auth_required or exc.status_code in (401, 429, 503):
+            # A crash, disconnect, auth failure or rate limit is the turn's error, not a
+            # refusal of this one steer: never turn it into a fake clean end_turn.
             return False
         dropped.append(rpcs.pop())
         self._waiters.pop(live.rid, None)

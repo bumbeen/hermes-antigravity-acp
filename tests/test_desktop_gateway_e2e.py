@@ -420,7 +420,7 @@ class TestHermesPluginsCLIAndLayouts:
         row = next((item for item in listed if item.get("name") == "antigravity-acp"), None)
         assert row is not None, f"antigravity-acp missing from plugins list: {listed}"
         assert row["status"] == "enabled"
-        assert row["version"] == "0.4.1"
+        assert row["version"] == "0.5.0"
 
         # Verify `providers` loads from the installed copy with zero load errors.
         _write_desktop_config(hermes_home, fake["binary"], set_default_provider=False)

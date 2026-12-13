@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 PROVIDER_ID = "antigravity-acp"
 BRIDGE_SERVER_NAME = "hermes-antigravity-acp"
-PLUGIN_VERSION = "0.4.1"
+PLUGIN_VERSION = "0.5.0"
 
 _WINDOWS_EXECUTABLE_EXTS: tuple[str, ...] = (".exe", ".cmd", ".bat")
 

@@ -25,7 +25,6 @@ import sqlite3
 import stat
 from typing import Any
 from urllib import parse as urllib_parse
-from urllib.request import url2pathname
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +45,7 @@ _UUID4_RE = re.compile(
 # The Go harness's rendering of a Google API error. Status is a gRPC code or an HTTP status line.
 _API_ERROR_RE = re.compile(
     r"Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), "
-    r"Status: ([A-Z_]+|\d{3}[^,\n]*)",
+    r"Status: ([A-Z_]+|\d{3}[^\x00-\x1f\x7f-\x9f,\n]*)",
     re.DOTALL,
 )
 # Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
@@ -75,6 +74,9 @@ _GO_DURATION_UNIT_SECONDS: dict[str, float] = {
 }
 _PATHLIKE_RE = re.compile(r"(?:[A-Za-z]:)?(?:[/\\][^\s/\\'\"]+){2,}")
 _MAX_PUBLIC_MESSAGE_CHARS = 200
+_MAX_STATUS_NAME_CHARS = 64
+# ``/c:/…`` (or the legacy ``/c|/…``) after percent-decoding a Windows ``file://`` URI path.
+_WINDOWS_DRIVE_URI_RE = re.compile(r"^/([A-Za-z])[:|](?=[/\\]|$)")
 
 # Native trajectory metadata proto field numbers (``trajectory_metadata_blob.data``).
 _TRAJECTORY_WORKSPACES = 1
@@ -345,7 +347,7 @@ def classify_turn_failure(stop_reason: str, step: LastStep | None) -> TurnFailur
             retryable=False,
         )
     http_status, raw_message, status_name = api_error
-    status_name = status_name.strip()
+    status_name = _public_message(status_name)[:_MAX_STATUS_NAME_CHARS].strip()
     public = _public_message(raw_message)
     if http_status == "429" or status_name == "RESOURCE_EXHAUSTED":
         reset = format_reset_delay(reset_after)
@@ -429,11 +431,22 @@ def _proto_length_fields(blob: bytes) -> list[tuple[int, bytes]]:
     return fields
 
 
-def _file_uri_to_path(uri: str) -> str | None:
+def _file_uri_to_path(uri: str, *, windows: bool | None = None) -> str | None:
+    """A local path from a ``file://`` URI; *windows* defaults to ``os.name == "nt"``.
+
+    The path is percent-decoded first, so ``file:///c%3A/Users/x`` maps to ``c:\\Users\\x``.
+    """
     parsed = urllib_parse.urlsplit(uri)
     if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
         return None
-    path = url2pathname(parsed.path)
+    path = urllib_parse.unquote(parsed.path)
+    if windows is None:
+        windows = os.name == "nt"
+    if windows and path:
+        drive = _WINDOWS_DRIVE_URI_RE.match(path)
+        if drive:
+            path = f"{drive.group(1)}:{path[drive.end():]}"
+        path = path.replace("/", "\\")
     return path or None
 
 
