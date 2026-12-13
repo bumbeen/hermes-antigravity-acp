@@ -22,6 +22,9 @@ Prompt directives (inside user text blocks):
   - `@@call_bridge <tool_name> <json_args>`: spawns `mcpServers[0]` stdio shim,
     runs real MCP `initialize` -> `tools/list` -> `tools/call`, and echoes the result
   - `@@slow <seconds>`: waits cleanly while honoring `session/cancel`
+  - `@@stream_until_cancel [tag]`: streams `<tag>-N` chunks until `session/cancel`, then
+    returns `stopReason: cancelled`; the session stays alive and remembers the prompt
+  - `@@ignore_cancel <seconds>`: emits one chunk, then ignores `session/cancel` for <seconds>
   - `@@auth_error`: returns JSON-RPC `-32000` Authentication required
   - `@@dump_log`: flushes received RPC transcript to `--log` / `FAKE_AGY_LOG`
 """
@@ -408,6 +411,45 @@ class FakeAgyServer:
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": f"SLOW_DONE:{duration:.2f}"},
             })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
+        # The interrupt triggers match only the final text block (the actual user message), so a
+        # condensed-history reseed that quotes an earlier interrupted prompt does not re-fire them.
+        last_text = text_parts[-1] if text_parts else ""
+        stream_match = re.search(r"@@stream_until_cancel(?:\s+(\S+))?", last_text)
+        if stream_match:
+            # Like real agy 1.5.30: the interrupted prompt stays in session memory and
+            # session/cancel is answered promptly with stopReason=cancelled.
+            sess["history"].append(full_prompt)
+            self._save_shared_session(sid, sess)
+            tag = stream_match.group(1) or "partial"
+            for idx in range(500):
+                if sess["cancel_event"].is_set():
+                    break
+                await self.send_update(sid, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"{tag}-{idx} "},
+                })
+                await asyncio.sleep(0.02)
+            stop = "cancelled" if sess["cancel_event"].is_set() else "end_turn"
+            await self.send({
+                "id": rid,
+                "result": {
+                    "stopReason": stop,
+                    "usage": {"inputTokens": 30, "outputTokens": 5, "totalTokens": 35},
+                },
+            })
+            return
+
+        ignore_match = re.search(r"@@ignore_cancel\s+([0-9]+(?:\.[0-9]+)?)", last_text)
+        if ignore_match:
+            # Misbehaving server: never acknowledges session/cancel in time.
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "IGNORING_CANCEL "},
+            })
+            await asyncio.sleep(float(ignore_match.group(1)))
             await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
             return
 

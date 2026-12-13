@@ -90,6 +90,90 @@ def last_assistant_fingerprint(messages: Sequence[Mapping[str, Any]]) -> str:
     return ""
 
 
+# Hermes's hidden interrupt placeholder ``api_content`` (current and pre-#132949 spelling),
+# substituted into ``content`` on the wire copy of an interrupted turn with no visible output.
+_HERMES_INTERRUPT_PLACEHOLDERS: frozenset[str] = frozenset({
+    "[interrupt: no assistant output for this turn]",
+    "[response interrupted]",
+})
+# In-memory only bound on the streamed partial reply kept for prefix matching.
+MAX_INTERRUPTED_PARTIAL_CHARS = 256 * 1024
+# Hermes appends at most one assistant row (partial reply or hidden placeholder) per interrupt.
+_MAX_INTERRUPTED_ASSISTANT_ROWS = 1
+
+
+def message_fingerprint(message: Mapping[str, Any]) -> str:
+    """Return the transcript-normalized fingerprint of one message."""
+    return _session_store.transcript_fingerprint([message])
+
+
+def is_interrupted_assistant_row(
+    msg: Any,
+    *,
+    partial_fp: str = "",
+    partial_text: str = "",
+) -> bool:
+    """Return True iff *msg* is Hermes's record of the interrupted assistant reply.
+
+    Accepts the visible partial reply (``finish_reason="interrupted"``, or text equal to /
+    a prefix of what this session streamed before the cancel), the hidden placeholder row,
+    or an empty assistant row. Rejects tool calls and any other completed assistant turn.
+    """
+    if not isinstance(msg, Mapping):
+        return False
+    if str(msg.get("role") or "").strip().lower() != "assistant":
+        return False
+    if msg.get("tool_calls"):
+        return False
+    if msg.get("finish_reason") == "interrupted":
+        return True
+    display_meta = msg.get("display_metadata")
+    if isinstance(display_meta, Mapping) and display_meta.get("interrupted") is True:
+        return True
+    norm = _normalize_content_for_fp(msg.get("content"))
+    if not norm or norm in _HERMES_INTERRUPT_PLACEHOLDERS:
+        return True
+    if partial_fp and fingerprint_assistant_text(msg.get("content")) == partial_fp:
+        return True
+    partial_norm = (partial_text or "").strip()
+    return bool(partial_norm) and partial_norm.startswith(norm)
+
+
+def pending_interrupt_matches(
+    prior_messages: Sequence[Mapping[str, Any]],
+    *,
+    prefix_count: int,
+    prefix_fp: str,
+    user_fp: str,
+    partial_fp: str = "",
+    partial_text: str = "",
+) -> bool:
+    """Return True iff *prior_messages* continue a cleanly interrupted turn.
+
+    The first ``prefix_count`` messages (committed history plus any earlier interrupted
+    exchanges, ending with the latest interrupted user message) must hash to
+    ``prefix_fp``; the only messages after them may be Hermes's interrupted assistant
+    row(s). The new trailing user message is the current turn and is not in
+    *prior_messages*.
+    """
+    if prefix_count <= 0 or not prefix_fp:
+        return False
+    if len(prior_messages) < prefix_count:
+        return False
+    prefix = prior_messages[:prefix_count]
+    if _session_store.transcript_fingerprint(prefix) != prefix_fp:
+        return False
+    if user_fp and message_fingerprint(prefix[-1]) != user_fp:
+        return False
+    tail = prior_messages[prefix_count:]
+    if len(tail) > _MAX_INTERRUPTED_ASSISTANT_ROWS:
+        return False
+    return all(
+        is_interrupted_assistant_row(msg, partial_fp=partial_fp, partial_text=partial_text)
+        for msg in tail
+    )
+
+
 def _settings_session_fingerprint(
     settings: PluginSettings,
     binary: str,
@@ -290,16 +374,34 @@ def _record_matches_session(
     prior_messages: Sequence[Mapping[str, Any]],
     prior_transcript_fp: str,
 ) -> bool:
-    """Return True iff *candidate* matches all 6 session fields and the exact transcript."""
-    prior_count = len(prior_messages)
-    return (
+    """Return True iff *candidate* matches all 6 session fields and the history.
+
+    History matches the exact committed transcript or, when a clean user interrupt is
+    pending, that transcript continued by the interrupted exchange (see
+    :func:`pending_interrupt_matches`). A pending record never matches the bare committed
+    transcript: without the interrupted text on disk a ``/undo`` cannot be told apart
+    from Hermes merging the interrupted message into the new one, so start fresh.
+    """
+    if not (
         bool(candidate.acp_session_id)
         and candidate.binary == str(binary)
         and candidate.gemini_dir == gemini_dir
         and candidate.cwd == str(cwd)
         and candidate.config_fp == config_fp
         and candidate.system_prompt_fp == system_prompt_fp
-        and candidate.committed_history_count > 0
+    ):
+        return False
+    if candidate.interrupted_prefix_count > 0:
+        return pending_interrupt_matches(
+            prior_messages,
+            prefix_count=candidate.interrupted_prefix_count,
+            prefix_fp=candidate.interrupted_prefix_fp,
+            user_fp=candidate.interrupted_user_fp,
+            partial_fp=candidate.interrupted_partial_fp,
+        )
+    prior_count = len(prior_messages)
+    return (
+        candidate.committed_history_count > 0
         and candidate.committed_history_count == prior_count
         and bool(candidate.committed_transcript_fp)
         and candidate.committed_transcript_fp == prior_transcript_fp
@@ -415,6 +517,19 @@ class PooledACPSession:
     catalog_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     in_use: bool = False
     needs_reset: bool = False
+    # Pending clean user interrupt on top of the committed boundary (see
+    # ``pending_interrupt_matches``); ``interrupted_prefix_count == 0`` means none.
+    interrupted_prefix_count: int = 0
+    interrupted_prefix_fp: str = ""
+    interrupted_user_fp: str = ""
+    interrupted_partial_fp: str = ""
+    interrupted_partial_text: str = field(default="", repr=False)
+    # In-memory only: transcript fp of the history before the interrupted user message
+    # and that message's normalized text, to recognise Hermes merging it into the next one.
+    interrupted_base_fp: str = field(default="", repr=False)
+    interrupted_user_text: str = field(default="", repr=False)
+    # True when the current acquisition reused this session across a pending interrupt.
+    resumed_after_interrupt: bool = False
     _catalog_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _auto_permission_fn: PermissionHandler | None = field(default=None, repr=False)
     _interactive_permission_fn: PermissionHandler | None = field(default=None, repr=False)
@@ -484,7 +599,134 @@ class PooledACPSession:
         self.committed_last_assistant_fp = fingerprint_assistant_text(assistant_text)
         if transcript_fp:
             self.committed_transcript_fp = transcript_fp
+        self.clear_pending_interrupt()
         self.touch()
+
+    @property
+    def has_pending_interrupt(self) -> bool:
+        return self.interrupted_prefix_count > 0 and bool(self.interrupted_prefix_fp)
+
+    def mark_interrupted(
+        self,
+        *,
+        prior_messages: Sequence[Mapping[str, Any]],
+        user_message: Mapping[str, Any],
+        partial_text: str = "",
+    ) -> None:
+        """Record a clean user interrupt without touching the committed boundary.
+
+        The pending prefix covers *prior_messages* plus the interrupted *user_message*;
+        a later interrupt simply replaces it, so chained interrupts advance the pending
+        state while the committed fields stay at the last completed turn.
+        """
+        prefix = [*prior_messages, user_message]
+        self.interrupted_prefix_count = len(prefix)
+        self.interrupted_prefix_fp = _session_store.transcript_fingerprint(prefix)
+        self.interrupted_user_fp = message_fingerprint(user_message)
+        self.interrupted_partial_fp = fingerprint_assistant_text(partial_text)
+        self.interrupted_partial_text = (partial_text or "")[:MAX_INTERRUPTED_PARTIAL_CHARS]
+        self.interrupted_base_fp = _session_store.transcript_fingerprint(prior_messages)
+        self.interrupted_user_text = _normalize_content_for_fp(user_message.get("content"))[
+            :MAX_INTERRUPTED_PARTIAL_CHARS
+        ]
+        self.needs_reset = False
+        self.touch()
+
+    def clear_pending_interrupt(self) -> None:
+        self.interrupted_prefix_count = 0
+        self.interrupted_prefix_fp = ""
+        self.interrupted_user_fp = ""
+        self.interrupted_partial_fp = ""
+        self.interrupted_partial_text = ""
+        self.interrupted_base_fp = ""
+        self.interrupted_user_text = ""
+        self.resumed_after_interrupt = False
+
+    def pending_interrupt_matches(
+        self,
+        prior_messages: Sequence[Mapping[str, Any]],
+        current_message: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Return True iff the new request continues this session's pending interrupt."""
+        if not self.has_pending_interrupt:
+            return False
+        if pending_interrupt_matches(
+            prior_messages,
+            prefix_count=self.interrupted_prefix_count,
+            prefix_fp=self.interrupted_prefix_fp,
+            user_fp=self.interrupted_user_fp,
+            partial_fp=self.interrupted_partial_fp,
+            partial_text=self.interrupted_partial_text,
+        ):
+            return True
+        # No assistant row was recorded, so Hermes merged the interrupted user message
+        # into the new one (``_merge_consecutive_users``: ``prev + "\n\n" + new``, plain
+        # strings only): history is back at the base and the new message is the
+        # interrupted text, the "\n\n" separator, then non-empty new text. A ``/undo`` +
+        # ``/retry`` or a new prompt that merely starts with the same text does not match.
+        if current_message is None or not self.interrupted_user_text:
+            return False
+        if self.interrupted_partial_fp:
+            # Hermes keeps a reply row after partial output, so it never merges users.
+            return False
+        if len(prior_messages) != self.interrupted_prefix_count - 1:
+            return False
+        if _session_store.transcript_fingerprint(prior_messages) != self.interrupted_base_fp:
+            return False
+        content = current_message.get("content")
+        if not isinstance(content, str):
+            return False
+        current = content.lstrip()
+        if not current.startswith(self.interrupted_user_text):
+            return False
+        # The stored text is stripped; the raw interrupted message may have ended in spaces/tabs.
+        rest = current[len(self.interrupted_user_text):].lstrip(" \t")
+        return rest.startswith("\n\n") and bool(rest[2:].strip())
+
+    def to_session_record(
+        self,
+        *,
+        home_key: str,
+        session_id: str,
+        gemini_dir: str,
+    ) -> _session_store.SessionRecord | None:
+        """Return the persisted resume record for this session's current state."""
+        if not self.acp_session_id:
+            return None
+        now = time.time()
+        return _session_store.SessionRecord(
+            home_key=home_key,
+            session_id=session_id,
+            acp_session_id=self.acp_session_id,
+            binary=self.binary,
+            gemini_dir=gemini_dir,
+            cwd=str(self.cwd),
+            config_fp=self.config_fp,
+            system_prompt_fp=self.system_prompt_fp,
+            committed_history_count=self.committed_history_count,
+            committed_transcript_fp=self.committed_transcript_fp,
+            committed_last_assistant_fp=self.committed_last_assistant_fp,
+            created_at=now,
+            last_used_at=now,
+            interrupted_prefix_count=self.interrupted_prefix_count,
+            interrupted_prefix_fp=self.interrupted_prefix_fp,
+            interrupted_user_fp=self.interrupted_user_fp,
+            interrupted_partial_fp=self.interrupted_partial_fp,
+        )
+
+    def hydrate_from_record(self, record: _session_store.SessionRecord) -> None:
+        """Restore delta-tracking (committed + pending interrupt) state from *record*."""
+        self.committed_history_count = record.committed_history_count
+        self.committed_last_assistant_fp = record.committed_last_assistant_fp
+        self.committed_transcript_fp = record.committed_transcript_fp
+        self.system_prompt_fp = record.system_prompt_fp
+        self.interrupted_prefix_count = max(0, int(record.interrupted_prefix_count))
+        self.interrupted_prefix_fp = record.interrupted_prefix_fp
+        self.interrupted_user_fp = record.interrupted_user_fp
+        self.interrupted_partial_fp = record.interrupted_partial_fp
+        self.interrupted_partial_text = ""
+        self.interrupted_base_fp = ""
+        self.interrupted_user_text = ""
 
     async def close(self) -> None:
         """Tear down both the ``ACPSession`` subprocess and the loopback MCP bridge."""
@@ -587,6 +829,7 @@ class ACPSessionPool:
         system_prompt_fp: str,
         config_fp: str,
         prior_messages: Sequence[Mapping[str, Any]],
+        current_message: Mapping[str, Any] | None = None,
     ) -> bool:
         if pooled.needs_reset:
             return False
@@ -596,6 +839,11 @@ class ACPSessionPool:
             return False
         if pooled.system_prompt_fp != system_prompt_fp:
             return False
+
+        if pooled.has_pending_interrupt:
+            # Only a continuation of the interrupted exchange may reuse the session; the
+            # bare committed history after an interrupt means /undo or a rewrite.
+            return pooled.pending_interrupt_matches(prior_messages, current_message)
 
         prior_count = len(prior_messages)
         if pooled.committed_history_count == 0:
@@ -669,6 +917,7 @@ class ACPSessionPool:
         agent: Any = None,
         hermes_home: Path | None = None,
         turn_ctx: contextvars.Context | None = None,
+        current_message: Mapping[str, Any] | None = None,
     ) -> tuple[PooledACPSession, bool]:
         """Return ``(pooled_session, needs_history_seed)`` on the pool's event loop.
 
@@ -691,6 +940,7 @@ class ACPSessionPool:
             agent=agent,
             hermes_home=hermes_home,
             turn_ctx=turn_ctx,
+            current_message=current_message,
             acquire_turn_lock=False,
         )
 
@@ -712,6 +962,7 @@ class ACPSessionPool:
         agent: Any = None,
         hermes_home: Path | None = None,
         turn_ctx: contextvars.Context | None = None,
+        current_message: Mapping[str, Any] | None = None,
     ) -> AsyncIterator[tuple[PooledACPSession, bool]]:
         """Atomically ensure a session and hold its ``turn_lock`` with ``in_use=True``."""
         pooled, needs_history_seed = await self._ensure_session(
@@ -729,6 +980,7 @@ class ACPSessionPool:
             agent=agent,
             hermes_home=hermes_home,
             turn_ctx=turn_ctx,
+            current_message=current_message,
             acquire_turn_lock=True,
         )
         try:
@@ -755,6 +1007,7 @@ class ACPSessionPool:
         agent: Any = None,
         hermes_home: Path | None = None,
         turn_ctx: contextvars.Context | None = None,
+        current_message: Mapping[str, Any] | None = None,
         acquire_turn_lock: bool = False,
     ) -> tuple[PooledACPSession, bool]:
         key = (home_key, session_id)
@@ -796,8 +1049,10 @@ class ACPSessionPool:
                             system_prompt_fp=system_fp,
                             config_fp=config_fp,
                             prior_messages=prior_messages,
+                            current_message=current_message,
                         ):
                             locked_existing.settings = settings
+                            locked_existing.resumed_after_interrupt = locked_existing.has_pending_interrupt
                             locked_existing.touch()
                             if acquire_turn_lock:
                                 locked_existing.in_use = True
@@ -883,25 +1138,14 @@ class ACPSessionPool:
                                         or live_parent.turn_lock.locked()
                                     ):
                                         live_parent_busy = True
-                                    elif (
-                                        live_parent.acp_session_id
-                                        and live_parent.committed_history_count > 0
+                                    elif live_parent.acp_session_id and (
+                                        live_parent.committed_history_count > 0
+                                        or live_parent.has_pending_interrupt
                                     ):
-                                        now_ts = time.time()
-                                        live_parent_snapshot = _session_store.SessionRecord(
+                                        live_parent_snapshot = live_parent.to_session_record(
                                             home_key=home_key,
                                             session_id=branch_parent_id,
-                                            acp_session_id=live_parent.acp_session_id,
-                                            binary=live_parent.binary,
                                             gemini_dir=live_parent.settings.gemini_dir,
-                                            cwd=str(live_parent.cwd),
-                                            config_fp=live_parent.config_fp,
-                                            system_prompt_fp=live_parent.system_prompt_fp,
-                                            committed_history_count=live_parent.committed_history_count,
-                                            committed_transcript_fp=live_parent.committed_transcript_fp,
-                                            committed_last_assistant_fp=live_parent.committed_last_assistant_fp,
-                                            created_at=now_ts,
-                                            last_used_at=now_ts,
                                         )
                             if not live_parent_busy:
                                 parent_candidate = await asyncio.to_thread(
@@ -949,10 +1193,8 @@ class ACPSessionPool:
                             resume_session_id=resume_record.acp_session_id,
                             additional_directories=additional_dirs,
                         )
-                        pooled.committed_history_count = resume_record.committed_history_count
-                        pooled.committed_last_assistant_fp = resume_record.committed_last_assistant_fp
-                        pooled.committed_transcript_fp = resume_record.committed_transcript_fp
-                        pooled.system_prompt_fp = resume_record.system_prompt_fp
+                        pooled.hydrate_from_record(resume_record)
+                        pooled.resumed_after_interrupt = pooled.has_pending_interrupt
                         hydrated = True
                     except (ACPError, TimeoutError, OSError) as exc:
                         if isinstance(exc, ACPError) and exc.is_auth_required:
@@ -993,10 +1235,8 @@ class ACPSessionPool:
                             fork_session_id=fork_record.acp_session_id,
                             additional_directories=additional_dirs,
                         )
-                        pooled.committed_history_count = fork_record.committed_history_count
-                        pooled.committed_last_assistant_fp = fork_record.committed_last_assistant_fp
-                        pooled.committed_transcript_fp = fork_record.committed_transcript_fp
-                        pooled.system_prompt_fp = fork_record.system_prompt_fp
+                        pooled.hydrate_from_record(fork_record)
+                        pooled.resumed_after_interrupt = pooled.has_pending_interrupt
                         hydrated = True
                     except (ACPError, TimeoutError, OSError) as exc:
                         if isinstance(exc, ACPError) and exc.is_auth_required:

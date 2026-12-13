@@ -718,7 +718,7 @@ class TestAuditHardeningRegressions:
         finally:
             pool.shutdown_all_sync()
 
-    def test_aborted_turn_sets_needs_reset_and_next_turn_starts_fresh_session(
+    def test_aborted_turn_then_unrelated_history_starts_fresh_session(
         self,
         make_fake_agy: Any,
         isolated_hermes_env: dict[str, Path],
@@ -759,8 +759,9 @@ class TestAuditHardeningRegressions:
 
             assert len(captured_first) == 1
             first_pooled = captured_first[0]
-            assert first_pooled.needs_reset is True
 
+            # A clean cancel keeps the session alive, but this history drops the
+            # interrupted message (like /undo), so it must not be reused.
             resp = client.chat.completions.create(
                 model="gemini-4-neon",
                 messages=[{"role": "user", "content": "fresh after abort"}],

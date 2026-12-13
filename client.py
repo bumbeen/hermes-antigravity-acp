@@ -105,6 +105,9 @@ INSTALL_HINT = (
     "run `agy login`, or set HERMES_ANTIGRAVITY_ACP_COMMAND / AGY_COMMAND."
 )
 
+# Prefixed to the delta prompt when a session is reused right after a clean user interrupt.
+INTERRUPTED_PIVOT_NOTE = "[Previous request was interrupted by the user.]"
+
 
 class AntigravityBinaryMissing(RuntimeError):
     """Raised when the official ``agy`` binary cannot be located."""
@@ -1838,8 +1841,15 @@ class _ActiveTurn:
     def _schedule_acp_cancel(self, acp: ACPSession) -> None:
         if not self.pool.loop_thread.is_running:
             return
+
+        async def _cancel_if_still_attached() -> None:
+            # A cleanly interrupted turn detaches before releasing the (kept-alive)
+            # session, so a late cancel never lands on the next turn's prompt.
+            if self._acp is acp:
+                await acp.cancel_turn()
+
         with suppress(Exception):
-            self.pool.submit(acp.cancel_turn())
+            self.pool.submit(_cancel_if_still_attached())
 
     def cancel(self) -> None:
         if self.completed.is_set():
@@ -2488,6 +2498,9 @@ class AntigravityACPClient:
                         retrying_crash = False
                         prompt_dispatched = False
                         committed = False
+                        # Clean user interrupt: agy acknowledged session/cancel on a live
+                        # session, so it stays pooled (no close, no resume-record delete).
+                        kept_after_interrupt = False
                         acquired_pooled: _session_pool.PooledACPSession | None = None
                         try:
                             async with pool.acquire_session(
@@ -2505,10 +2518,10 @@ class AntigravityACPClient:
                                 agent=agent,
                                 hermes_home=hermes_home,
                                 turn_ctx=turn_ctx,
+                                current_message=current_msg,
                             ) as (pooled, needs_history_seed):
                                 acquired_pooled = pooled
                                 pooled.acp.prepare_for_turn()
-                                turn.attach_session(pooled.acp)
                                 approved_ask_calls = _bridge_tools.TurnApprovalTracker()
                                 session_meta: dict[str, Any] = {
                                     "session_id": session_id,
@@ -2584,6 +2597,8 @@ class AntigravityACPClient:
                                     interactive_permission=_interactive_perm,
                                     elicitation_handler=_elicit,
                                 )
+                                # Paired with the unconditional detach in this try's finally.
+                                turn.attach_session(pooled.acp)
                                 try:
                                     if _is_cancelled() or pooled.acp._turn_cancelled:
                                         raise _make_cancel_exc()
@@ -2617,12 +2632,29 @@ class AntigravityACPClient:
                                                 {"type": "text", "text": seeded},
                                                 *content_blocks,
                                             ]
+                                    elif pooled.resumed_after_interrupt:
+                                        content_blocks = [
+                                            {"type": "text", "text": INTERRUPTED_PIVOT_NOTE},
+                                            *content_blocks,
+                                        ]
 
                                     if _is_cancelled() or pooled.acp._turn_cancelled:
                                         raise _make_cancel_exc()
 
+                                    committed_user_msg: dict[str, Any] = {
+                                        "role": current_msg.get("role") or "user",
+                                        "content": current_msg.get("content"),
+                                    }
+                                    if current_msg.get("tool_calls"):
+                                        committed_user_msg["tool_calls"] = current_msg["tool_calls"]
+                                    if current_msg.get("name"):
+                                        committed_user_msg["name"] = current_msg["name"]
+                                    if current_msg.get("tool_call_id"):
+                                        committed_user_msg["tool_call_id"] = current_msg["tool_call_id"]
+
                                     prompt_dispatched = True
                                     pooled.needs_reset = True
+                                    rpc_counter_before = pooled.acp._counter
                                     turn_result = await pooled.acp.prompt(
                                         content_blocks,
                                         callbacks=callbacks,
@@ -2632,16 +2664,6 @@ class AntigravityACPClient:
                                     )
                                     if not _is_cancelled() and not turn_result.interrupted:
                                         full_text = "".join(emitted_text_parts) or turn_result.text
-                                        committed_user_msg: dict[str, Any] = {
-                                            "role": current_msg.get("role") or "user",
-                                            "content": current_msg.get("content"),
-                                        }
-                                        if current_msg.get("tool_calls"):
-                                            committed_user_msg["tool_calls"] = current_msg["tool_calls"]
-                                        if current_msg.get("name"):
-                                            committed_user_msg["name"] = current_msg["name"]
-                                        if current_msg.get("tool_call_id"):
-                                            committed_user_msg["tool_call_id"] = current_msg["tool_call_id"]
                                         next_transcript_fp = _session_store.transcript_fingerprint([
                                             *prior_messages,
                                             committed_user_msg,
@@ -2654,27 +2676,51 @@ class AntigravityACPClient:
                                         )
                                         pooled.needs_reset = False
                                         committed = True
-                                        if settings.persist_sessions and pooled.acp_session_id:
-                                            now = time.time()
-                                            record = _session_store.SessionRecord(
+                                        if settings.persist_sessions:
+                                            record = pooled.to_session_record(
                                                 home_key=home_key,
                                                 session_id=session_id,
-                                                acp_session_id=pooled.acp_session_id,
-                                                binary=pooled.binary,
                                                 gemini_dir=settings.gemini_dir,
-                                                cwd=str(pooled.cwd),
-                                                config_fp=pooled.config_fp,
-                                                system_prompt_fp=pooled.system_prompt_fp,
-                                                committed_history_count=pooled.committed_history_count,
-                                                committed_transcript_fp=pooled.committed_transcript_fp,
-                                                committed_last_assistant_fp=pooled.committed_last_assistant_fp,
-                                                created_at=now,
-                                                last_used_at=now,
                                             )
-                                            await asyncio.to_thread(
-                                                _session_store.SessionStore(hermes_home).save,
-                                                record,
+                                            if record is not None:
+                                                await asyncio.to_thread(
+                                                    _session_store.SessionStore(hermes_home).save,
+                                                    record,
+                                                )
+                                    elif (
+                                        _is_cancelled()
+                                        and pooled.acp.is_alive
+                                        and not turn_result.cancel_grace_expired
+                                    ):
+                                        # agy answered session/cancel in time and its session
+                                        # stays coherent (verified live on agy 1.5.30): keep it.
+                                        # Detach first so a late cancel cannot hit the next turn.
+                                        turn.attach_session(None)
+                                        # prompt() has returned, so clear this turn's cancel
+                                        # latch: idle eviction/shutdown can close gracefully.
+                                        pooled.acp.prepare_for_turn()
+                                        kept_after_interrupt = True
+                                        if pooled.acp._counter == rpc_counter_before:
+                                            # prompt() bailed out before sending anything: agy
+                                            # never saw this message, so nothing to record.
+                                            pooled.needs_reset = False
+                                        else:
+                                            pooled.mark_interrupted(
+                                                prior_messages=prior_messages,
+                                                user_message=committed_user_msg,
+                                                partial_text="".join(emitted_text_parts),
                                             )
+                                            if settings.persist_sessions:
+                                                record = pooled.to_session_record(
+                                                    home_key=home_key,
+                                                    session_id=session_id,
+                                                    gemini_dir=settings.gemini_dir,
+                                                )
+                                                if record is not None:
+                                                    await asyncio.to_thread(
+                                                        _session_store.SessionStore(hermes_home).save,
+                                                        record,
+                                                    )
                                 except BaseException as exc:
                                     if (
                                         attempt == 0
@@ -2692,7 +2738,7 @@ class AntigravityACPClient:
                                     else:
                                         raise
                                 finally:
-                                    if prompt_dispatched and not committed:
+                                    if prompt_dispatched and not committed and not kept_after_interrupt:
                                         pooled.needs_reset = True
                                         if settings.persist_sessions and not retrying_crash:
                                             await asyncio.to_thread(
@@ -2701,11 +2747,16 @@ class AntigravityACPClient:
                                                 session_id,
                                                 expected_acp_session_id=pooled.acp_session_id,
                                             )
+                                    # Detach on every exit (pre-dispatch cancel or error, commit,
+                                    # clean interrupt) before the turn lock is released, so a late
+                                    # stream close() can never cancel the next turn on this session.
+                                    turn.attach_session(None)
                                     pooled.clear_turn_handlers()
                                     pooled.bridge.clear_turn_context()
                         finally:
                             if acquired_pooled is not None and (
-                                retrying_crash or (prompt_dispatched and not committed)
+                                retrying_crash
+                                or (prompt_dispatched and not committed and not kept_after_interrupt)
                             ):
                                 turn.attach_session(None)
                                 await pool.aclose_session(

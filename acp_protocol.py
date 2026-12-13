@@ -282,6 +282,9 @@ class TurnResult:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     auto_approved: list[str] = field(default_factory=list)
     interrupted: bool = False
+    # True when ``prompt()`` gave up after ``CANCEL_GRACE_SECONDS`` without agy answering
+    # ``session/cancel``: the ``session/prompt`` may still be running, so the session is unusable.
+    cancel_grace_expired: bool = False
 
 
 def options_flat(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -1810,7 +1813,11 @@ class ACPSession:
                         if turn.cancelled_at is None:
                             turn.cancelled_at = now
                         if (now - turn.cancelled_at) >= max(0.0, float(CANCEL_GRACE_SECONDS)):
-                            return TurnResult(stop_reason="cancelled", interrupted=True)
+                            return TurnResult(
+                                stop_reason="cancelled",
+                                interrupted=True,
+                                cancel_grace_expired=True,
+                            )
                         continue
 
                     if keepalive_interval > 0 and (now - last_keepalive) >= keepalive_interval:

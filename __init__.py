@@ -31,12 +31,14 @@ try:
     from . import client as _client
     from . import config as _config
     from . import process_supervisor as _process_supervisor
+    from . import quota as _quota
     from . import session_pool as _session_pool
 except ImportError:
     import acp_protocol as _acp_protocol
     import client as _client
     import config as _config
     import process_supervisor as _process_supervisor
+    import quota as _quota
     import session_pool as _session_pool
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,14 @@ _PROBE_TTL_SECONDS = 300.0
 _PROBE_NEGATIVE_TTL_SECONDS = 60.0
 _PROBE_LOCK = threading.Lock()
 _PROBE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+# `agy usage --json` budgets: `/usage` runs it beside the metadata probe inside Hermes's 10s
+# plugin-hook deadline; error classification refreshes a quota older than 15s (a 429 is exactly
+# when a window may have just run out) with a 5s bound.
+_QUOTA_USAGE_TIMEOUT_SECONDS = 5.5
+_USAGE_HOOK_BUDGET_SECONDS = 9.0
+_QUOTA_CLASSIFY_TIMEOUT_SECONDS = 5.0
+_QUOTA_CLASSIFY_MAX_AGE_SECONDS = 15.0
 
 _LOGIN_HINT = (
     "Antigravity CLI (`agy`) is installed but not signed in. "
@@ -154,13 +164,96 @@ def _record_logged_out_probe(binary: str, gemini_dir: str) -> None:
 
 
 def clear_probe_cache() -> None:
-    """Clear the cached zero-inference probe table."""
+    """Clear the cached zero-inference probe table (and the account's cached quota)."""
     with _PROBE_LOCK:
         _PROBE_CACHE.clear()
+    _quota.clear_quota_cache()
 
 
 def _setup_reasoning_efforts(_model: str | None = None) -> tuple[str, ...]:
     return REASONING_EFFORTS
+
+
+def _configured_default_model() -> str:
+    with suppress(Exception):
+        return str(_config.load_settings().default_model or "")
+    return ""
+
+
+def _suggest_model_for_group(group: Any, snapshot: Any) -> str:
+    """A known model id served by *group*, for the `/model` hint ("" when none maps)."""
+    for model_id in FALLBACK_MODELS:
+        if _quota.find_group_for_model(snapshot, model_id) is group:
+            return model_id
+    return ""
+
+
+def _plan_limit_message(group: Any, model: str, snapshot: Any) -> str:
+    bucket = group.blocking_bucket()
+    window = _quota.window_phrase(bucket.window) if bucket is not None else "usage"
+    reset = _quota.format_reset(bucket.reset_time) if bucket is not None else ""
+    served = f" (serving {model})" if model else ""
+    parts = [
+        f"Antigravity plan limit reached: the {group.short_name} group's {window} quota{served} is used up"
+        + (f" and resets {reset}." if reset else "; no reset time was reported.")
+    ]
+    others = [other for other in snapshot.groups if other is not group]
+    for other in others:
+        if other.exhausted:
+            other_bucket = other.blocking_bucket()
+            other_reset = _quota.format_reset(other_bucket.reset_time) if other_bucket is not None else ""
+            parts.append(
+                f"The {other.short_name} group is also out of quota"
+                + (f" (resets {other_reset})." if other_reset else ".")
+            )
+        else:
+            suggestion = _suggest_model_for_group(other, snapshot)
+            hint = f" Switch with `/model {suggestion}` to keep going." if suggestion else ""
+            parts.append(f"The {other.short_name} group still has {_quota.format_headroom(other)}.{hint}")
+    parts.append(
+        "Hermes skipped provider fallback for this limit so the turn is not silently moved to "
+        "another (possibly paid API) provider."
+    )
+    return " ".join(parts)
+
+
+def _plan_limit_verdict(message: str, model: Any) -> dict[str, Any] | None:
+    """Hermes ``usage_window`` plan-limit verdict when ``agy usage --json`` shows the active model's
+    quota group exhausted; ``None`` (keep the transient rate-limit verdict) otherwise."""
+    try:
+        snapshot = _quota.fetch_quota_snapshot(
+            timeout=_QUOTA_CLASSIFY_TIMEOUT_SECONDS,
+            max_age=_QUOTA_CLASSIFY_MAX_AGE_SECONDS,
+        )
+        if snapshot is None:
+            return None
+        active = model.strip() if isinstance(model, str) else ""
+        group = _quota.find_group_for_model(snapshot, active)
+        if group is None and not active:
+            # Only an absent model means "the configured default"; an explicit model that maps to
+            # no group (orchestrator, unlisted id) must not be blamed on the default's quota.
+            default_model = _configured_default_model()
+            group = _quota.find_group_for_model(snapshot, default_model)
+            if group is not None:
+                active = default_model
+        if group is None:
+            # No model maps (explicit but unmapped, or none passed and none configured): accept a
+            # group only when the error text
+            # itself names its models and that group is the exhausted one.
+            group = _quota.find_group_in_text(snapshot, message)
+            active = ""
+        if group is None or not group.exhausted:
+            return None
+        display = _plan_limit_message(group, active, snapshot)
+    except Exception as exc:  # never break classification: fall back to the rate-limit verdict
+        logger.debug("antigravity-acp: quota-aware classification failed: %s", type(exc).__name__)
+        return None
+    return {
+        "reason": "billing",
+        "retryable": False,
+        "should_fallback": False,
+        "error_context": {"usage_window": True, "display_message": display},
+    }
 
 
 def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] | None:
@@ -223,6 +316,9 @@ def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] |
         or "resource_exhausted" in lower
         or "quota" in lower
     ):
+        plan_limit = _plan_limit_verdict(msg, _kwargs.get("model"))
+        if plan_limit is not None:
+            return plan_limit
         return {
             "reason": "rate_limit",
             "status_code": 429,
@@ -520,6 +616,40 @@ def antigravity_auth_handler(action: str, args: Any) -> bool:
     return False
 
 
+def _quota_usage_windows(snapshot: Any) -> tuple[Any, ...]:
+    """``AccountUsageWindow`` rows (``Gemini · 5h``, ``Gemini · Weekly`` …) from a quota snapshot."""
+    if snapshot is None:
+        return ()
+    try:
+        from agent.account_usage import AccountUsageWindow
+    except ImportError:
+        return ()
+    windows: list[Any] = []
+    for group in snapshot.groups:
+        for bucket in group.ordered_buckets():
+            detail = None
+            if bucket.reset_time is None:
+                detail = "full" if bucket.remaining_fraction >= 1.0 else "no reset time reported"
+            windows.append(
+                AccountUsageWindow(
+                    label=f"{group.short_name} · {bucket.window_label}",
+                    used_percent=bucket.percent_used,
+                    reset_at=bucket.reset_time,
+                    detail=detail,
+                    scope="model",
+                )
+            )
+    return tuple(windows)
+
+
+def _with_quota_note(note: str, model_id: str, label: str, snapshot: Any) -> str:
+    group = _quota.find_group_for_model(snapshot, model_id) or _quota.find_group_for_model(snapshot, label)
+    if group is None:
+        return note
+    headroom = _quota.format_group_headroom(group)
+    return f"{note} · {headroom}" if note else headroom
+
+
 class AntigravityACPProfile(ProviderProfile):
     """Hermes v1.0.0 external-process provider profile for Google Antigravity ACP."""
 
@@ -622,6 +752,27 @@ class AntigravityACPProfile(ProviderProfile):
             return None
 
         now = datetime.now(UTC)
+        started = time.monotonic()
+        # `agy usage --json` (~1-2s) runs beside the metadata probe so both fit Hermes's hook deadline.
+        quota_box: dict[str, Any] = {}
+        # Load settings here: a new thread starts with an empty context, so it would lose a
+        # profile's context-local Hermes home override and report the default profile's quota.
+        try:
+            quota_settings = _config.load_settings()
+        except Exception as exc:
+            logger.debug("antigravity-acp: quota settings unavailable: %s", type(exc).__name__)
+            quota_settings = None
+
+        def _fetch_quota() -> None:
+            if quota_settings is None:
+                return
+            quota_box["snapshot"] = _quota.fetch_quota_snapshot(
+                settings=quota_settings,
+                timeout=_QUOTA_USAGE_TIMEOUT_SECONDS,
+            )
+
+        quota_thread = threading.Thread(target=_fetch_quota, name="antigravity-acp-quota", daemon=True)
+        quota_thread.start()
         binary, probe = _probe_metadata_cached(timeout=8.0)
         if binary is None:
             return AccountUsageSnapshot(
@@ -679,13 +830,17 @@ class AntigravityACPProfile(ProviderProfile):
             if model_count > 0:
                 details.append(f"Models: {model_count} available")
         details.append("Billing: subscription-included")
+        quota_thread.join(timeout=max(0.0, _USAGE_HOOK_BUDGET_SECONDS - (time.monotonic() - started)))
+        windows = _quota_usage_windows(quota_box.get("snapshot"))
         return AccountUsageSnapshot(
             provider=_config.PROVIDER_ID,
             source="antigravity_cli",
             fetched_at=now,
             title="Antigravity Account",
             plan=plan,
+            windows=windows,
             details=tuple(details),
+            usage_window=bool(windows),
         )
 
     def supported_reasoning_efforts(self, model: str | None = None) -> tuple[str, ...]:
@@ -790,6 +945,8 @@ class AntigravityACPProfile(ProviderProfile):
         if not isinstance(raw_models, list) or not raw_models:
             return None
 
+        # Only an already-warm quota cache: model discovery never spawns `agy usage`.
+        quota_snapshot = _quota.peek_cached_quota(command=command if isinstance(command, str) else None)
         rows: list[dict[str, Any]] = []
         for item in raw_models:
             if not isinstance(item, Mapping):
@@ -801,6 +958,8 @@ class AntigravityACPProfile(ProviderProfile):
             note = str(item.get("description") or "").strip()
             if not note and item.get("current"):
                 note = "current"
+            if quota_snapshot is not None:
+                note = _with_quota_note(note, mid, label, quota_snapshot)
             rows.append({"id": mid, "label": label, "note": note})
             if mid not in self.model_capabilities:
                 self.model_capabilities[mid] = {

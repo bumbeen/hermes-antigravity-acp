@@ -47,11 +47,24 @@ CREATE TABLE IF NOT EXISTS acp_sessions (
     committed_last_assistant_fp TEXT NOT NULL,
     created_at REAL NOT NULL,
     last_used_at REAL NOT NULL,
+    interrupted_prefix_count INTEGER NOT NULL DEFAULT 0,
+    interrupted_prefix_fp TEXT NOT NULL DEFAULT '',
+    interrupted_user_fp TEXT NOT NULL DEFAULT '',
+    interrupted_partial_fp TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (home_key, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_acp_sessions_home_last_used
     ON acp_sessions (home_key, last_used_at);
 """
+
+# Columns added after v0.3.1. Older store files are migrated in place with
+# ``ALTER TABLE ... ADD COLUMN`` (each column carries a constant default).
+_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("interrupted_prefix_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("interrupted_prefix_fp", "TEXT NOT NULL DEFAULT ''"),
+    ("interrupted_user_fp", "TEXT NOT NULL DEFAULT ''"),
+    ("interrupted_partial_fp", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 @dataclass(frozen=True)
@@ -71,6 +84,14 @@ class SessionRecord:
     committed_last_assistant_fp: str
     created_at: float
     last_used_at: float
+    # Pending clean user interrupt (``/stop`` or mid-turn redirect) on top of the
+    # committed boundary: the first ``interrupted_prefix_count`` messages (ending
+    # with the interrupted user message) hash to ``interrupted_prefix_fp``.
+    # ``interrupted_prefix_count == 0`` means no interrupt is pending.
+    interrupted_prefix_count: int = 0
+    interrupted_prefix_fp: str = ""
+    interrupted_user_fp: str = ""
+    interrupted_partial_fp: str = ""
 
 
 def normalize_content_for_fp(content: Any) -> str:
@@ -332,11 +353,29 @@ class SessionStore:
             conn.execute("PRAGMA synchronous=NORMAL")
             if create:
                 conn.executescript(_SCHEMA_SQL)
+            self._migrate(conn)
             return conn
         except BaseException:
             with suppress(Exception):
                 conn.close()
             raise
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Add columns missing from an older store file (no-op when current or absent)."""
+        existing = {str(row[1]) for row in conn.execute("PRAGMA table_info(acp_sessions)")}
+        if not existing:
+            return
+        for name, decl in _MIGRATION_COLUMNS:
+            if name in existing:
+                continue
+            try:
+                with conn:
+                    conn.execute(f"ALTER TABLE acp_sessions ADD COLUMN {name} {decl}")
+            except sqlite3.OperationalError as exc:
+                # Another process sharing this HERMES_HOME migrated concurrently.
+                if "duplicate column" not in str(exc).lower():
+                    raise
 
     def load(self, home_key: str, session_id: str) -> SessionRecord | None:
         """Load one persisted :class:`SessionRecord`, or ``None`` if absent/expired/unreadable."""
@@ -353,7 +392,9 @@ class SessionStore:
                         home_key, session_id, acp_session_id, binary, gemini_dir, cwd,
                         config_fp, system_prompt_fp, committed_history_count,
                         committed_transcript_fp, committed_last_assistant_fp,
-                        created_at, last_used_at
+                        created_at, last_used_at,
+                        interrupted_prefix_count, interrupted_prefix_fp,
+                        interrupted_user_fp, interrupted_partial_fp
                     FROM acp_sessions
                     WHERE home_key = ? AND session_id = ?
                     """,
@@ -375,6 +416,10 @@ class SessionStore:
                     committed_last_assistant_fp=str(row[10]),
                     created_at=float(row[11]),
                     last_used_at=float(row[12]),
+                    interrupted_prefix_count=int(row[13] or 0),
+                    interrupted_prefix_fp=str(row[14] or ""),
+                    interrupted_user_fp=str(row[15] or ""),
+                    interrupted_partial_fp=str(row[16] or ""),
                 )
                 if self.max_age_seconds > 0 and (time.time() - record.last_used_at) > self.max_age_seconds:
                     with suppress(sqlite3.Error, OSError):
@@ -412,8 +457,10 @@ class SessionStore:
                             home_key, session_id, acp_session_id, binary, gemini_dir, cwd,
                             config_fp, system_prompt_fp, committed_history_count,
                             committed_transcript_fp, committed_last_assistant_fp,
-                            created_at, last_used_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            created_at, last_used_at,
+                            interrupted_prefix_count, interrupted_prefix_fp,
+                            interrupted_user_fp, interrupted_partial_fp
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(home_key, session_id) DO UPDATE SET
                             acp_session_id = excluded.acp_session_id,
                             binary = excluded.binary,
@@ -429,7 +476,11 @@ class SessionStore:
                                     THEN acp_sessions.created_at
                                 ELSE excluded.created_at
                             END,
-                            last_used_at = excluded.last_used_at
+                            last_used_at = excluded.last_used_at,
+                            interrupted_prefix_count = excluded.interrupted_prefix_count,
+                            interrupted_prefix_fp = excluded.interrupted_prefix_fp,
+                            interrupted_user_fp = excluded.interrupted_user_fp,
+                            interrupted_partial_fp = excluded.interrupted_partial_fp
                         """,
                         (
                             record.home_key,
@@ -445,6 +496,10 @@ class SessionStore:
                             record.committed_last_assistant_fp,
                             float(created_at),
                             float(last_used_at),
+                            max(0, int(record.interrupted_prefix_count)),
+                            record.interrupted_prefix_fp,
+                            record.interrupted_user_fp,
+                            record.interrupted_partial_fp,
                         ),
                     )
                     if self.max_age_seconds > 0:
