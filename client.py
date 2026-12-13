@@ -99,6 +99,12 @@ _THINKING_ALIASES: dict[str, str] = {
     "xhigh": "xhigh",
     "max": "xhigh",
 }
+# Explicitly disabled reasoning: lowered to the model's lowest advertised thought_level.
+THINKING_DISABLED = "none"
+_DISABLED_EFFORTS: frozenset[str] = frozenset({"none", "off", "false", "disabled"})
+# Hermes surfaces that print MEDIA: tags as literal text (agent/prompt_builder.py PLATFORM_HINTS);
+# an unset platform is the bare CLI (agent_init.py: ``agent.platform or "cli"``).
+_NON_RENDERING_MEDIA_PLATFORMS: frozenset[str] = frozenset({"cli", "tui"})
 
 INSTALL_HINT = (
     "Antigravity CLI (`agy`) was not found on PATH. Install Google Antigravity CLI, "
@@ -939,6 +945,12 @@ def _extract_requested_thinking(
     kwargs: Mapping[str, Any],
     default_thinking: str,
 ) -> str | None:
+    """Requested thinking level, ``THINKING_DISABLED`` for an explicit off, ``None`` when unspecified.
+
+    ``/reasoning none`` reaches the provider as ``{"enabled": False}`` (Hermes
+    ``parse_reasoning_effort``); it must lower a live session's level, while an omitted reasoning
+    config leaves the session as it is.
+    """
     reasoning_cfg = kwargs.get("_acp_reasoning_config")
     if not isinstance(reasoning_cfg, Mapping):
         extra = kwargs.get("extra_body")
@@ -948,7 +960,7 @@ def _extract_requested_thinking(
     effort: str | None = None
     if isinstance(reasoning_cfg, Mapping):
         if reasoning_cfg.get("enabled") is False:
-            return None
+            return THINKING_DISABLED
         raw_effort = reasoning_cfg.get("effort")
         if isinstance(raw_effort, str) and raw_effort.strip():
             effort = raw_effort.strip().lower()
@@ -956,12 +968,41 @@ def _extract_requested_thinking(
         raw_top = kwargs["reasoning_effort"].strip().lower()
         if raw_top:
             effort = raw_top
+    if effort in _DISABLED_EFFORTS:
+        return THINKING_DISABLED
     if effort is None and default_thinking:
         effort = default_thinking.strip().lower()
 
-    if not effort or effort == "none":
+    if not effort or effort in _DISABLED_EFFORTS:
         return None
     return _THINKING_ALIASES.get(effort, effort)
+
+
+def _renders_media_tags(agent: Any) -> bool:
+    """Whether the agent's surface turns ``MEDIA:`` tags into attachments (not cli/tui/unset)."""
+    platform = getattr(agent, "platform", None)
+    if not isinstance(platform, str) or not platform.strip():
+        return False
+    return platform.strip().lower() not in _NON_RENDERING_MEDIA_PLATFORMS
+
+
+def _clamp_thinking_to_levels(thinking: str | None, available: Sequence[str]) -> str | None:
+    """Clamp *thinking* onto *available* levels; ``THINKING_DISABLED`` picks the lowest level."""
+    if not thinking or not available:
+        return None
+    if thinking == THINKING_DISABLED:
+        return min(
+            available,
+            key=lambda lv: _THINKING_ORDER.index(lv) if lv in _THINKING_ORDER else len(_THINKING_ORDER),
+        )
+    if thinking in available:
+        return thinking
+    if thinking in _THINKING_ORDER:
+        idx = _THINKING_ORDER.index(thinking)
+        for weaker in reversed(_THINKING_ORDER[:idx]):
+            if weaker in available:
+                return weaker
+    return available[0]
 
 
 def _clamp_thinking_for_session(acp: ACPSession, thinking: str | None) -> str | None:
@@ -976,16 +1017,7 @@ def _clamp_thinking_for_session(acp: ACPSession, thinking: str | None) -> str | 
         for item in _acp_protocol.options_flat(opt.get("options") or [])
         if isinstance(item.get("value"), str) and item["value"]
     ]
-    if not available:
-        return None
-    if thinking in available:
-        return thinking
-    if thinking in _THINKING_ORDER:
-        idx = _THINKING_ORDER.index(thinking)
-        for weaker in reversed(_THINKING_ORDER[:idx]):
-            if weaker in available:
-                return weaker
-    return available[0]
+    return _clamp_thinking_to_levels(thinking, available)
 
 
 def _map_finish_reason(stop_reason: str) -> str:
@@ -2156,6 +2188,10 @@ class AntigravityACPClient:
             tool_display_names: dict[str, str] = {}
             plan_seq = 0
             last_plan_state: tuple[int, list[dict[str, str]]] | None = None
+            # (path, is_voice) from successful bridged producer tools this turn.
+            turn_media: list[tuple[str, bool]] = []
+            # Closing MEDIA: lines, computed once at clean completion (committed and streamed).
+            media_suffix = ""
 
             def _emit_text(text: str) -> None:
                 nonlocal tool_ran_since_text, emitted_any_text, emitted_any_output, last_text_char
@@ -2486,7 +2522,10 @@ class AntigravityACPClient:
                         content_blocks=aux_blocks,
                         system_prompt=system_prompt,
                         model=effective_model,
-                        thinking=thinking,
+                        # A fresh aux session: clamp against the model's known levels up front.
+                        thinking=_clamp_thinking_to_levels(
+                            thinking, _config.thinking_levels_for_model(effective_model)
+                        ),
                         extra_args=self._extra_args,
                         callbacks=callbacks,
                         inactivity_timeout=settings.turn_inactivity_timeout_seconds,
@@ -2531,6 +2570,8 @@ class AntigravityACPClient:
                                         or session_id
                                     ),
                                     "_approved_ask_calls": approved_ask_calls,
+                                    # Shared by reference with the bridge (shallow-copied meta).
+                                    _bridge_tools.TURN_MEDIA_KEY: turn_media,
                                 }
                                 pooled.bridge.set_turn_context(turn_ctx, agent, session_meta)
                                 with suppress(Exception):
@@ -2664,6 +2705,13 @@ class AntigravityACPClient:
                                     )
                                     if not _is_cancelled() and not turn_result.interrupted:
                                         full_text = "".join(emitted_text_parts) or turn_result.text
+                                        if turn_media and _renders_media_tags(agent):
+                                            media_suffix = _bridge_tools.build_turn_media_suffix(
+                                                turn_media, full_text
+                                            )
+                                        # Hermes stores the reply with its MEDIA: suffix, so the
+                                        # committed transcript must hash the same text.
+                                        full_text += media_suffix
                                         next_transcript_fp = _session_store.transcript_fingerprint([
                                             *prior_messages,
                                             committed_user_msg,
@@ -2767,6 +2815,7 @@ class AntigravityACPClient:
 
                         if retrying_crash:
                             latest_usage.clear()
+                            turn_media.clear()
                             continue
                         break
 
@@ -2785,6 +2834,18 @@ class AntigravityACPClient:
                 )
 
                 final_text = "".join(emitted_text_parts) or turn_result.text
+                if media_suffix:
+                    # Same text for streamed deltas and the final message.content.
+                    final_text += media_suffix
+                    turn.queue.put((
+                        "chunk",
+                        _make_chunk(
+                            chunk_id=chunk_id,
+                            created=created,
+                            model=display_model,
+                            delta={"content": media_suffix},
+                        ),
+                    ))
                 final_reasoning = "".join(emitted_reasoning_parts) or turn_result.reasoning
                 finish_reason = _map_finish_reason(turn_result.stop_reason)
                 usage_obj = _build_usage_obj(

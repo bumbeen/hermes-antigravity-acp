@@ -21,6 +21,9 @@ Prompt directives (inside user text blocks):
   - `@@elicit_secret`: sends password/secret `elicitation/create` form
   - `@@call_bridge <tool_name> <json_args>`: spawns `mcpServers[0]` stdio shim,
     runs real MCP `initialize` -> `tools/list` -> `tools/call`, and echoes the result
+  - `@@call_bridge_quiet <tool_name> <json_args>` (one per line, repeatable): same real bridge
+    calls without echoing results; replies with the `@@reply <text>` line (`\n` escapes become
+    newlines) or "Here you go."
   - `@@slow <seconds>`: waits cleanly while honoring `session/cancel`
   - `@@stream_until_cancel [tag]`: streams `<tag>-N` chunks until `session/cancel`, then
     returns `stopReason: cancelled`; the session stays alive and remembers the prompt
@@ -87,6 +90,45 @@ def _default_config_options() -> list[dict[str, Any]]:
     ]
 
 
+PER_MODEL_THINKING: dict[str, list[str]] = {
+    "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+    "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+    "gemini-4-carbon": ["low", "medium", "high"],
+    "gemini-pro-orchestrator-neon": [],
+    "claude-opus-5-5": ["low", "medium", "high"],
+    "claude-sonnet-5-5": ["low", "medium", "high"],
+}
+# Live agy's default level after a model switch (Gemini: high, Claude: medium).
+PER_MODEL_DEFAULT_THINKING: dict[str, str] = {
+    "claude-opus-5-5": "medium",
+    "claude-sonnet-5-5": "medium",
+}
+
+
+def _per_model_config_options(model: str, thinking: str | None) -> list[dict[str, Any]]:
+    """configOptions as live agy 1.5.30 advertises them for *model* (no thought_level when empty)."""
+    levels = PER_MODEL_THINKING.get(model, [])
+    options: list[dict[str, Any]] = [{
+        "id": "model",
+        "category": "model",
+        "name": "Model",
+        "currentValue": model,
+        "options": [{"value": mid, "name": mid} for mid in PER_MODEL_THINKING],
+    }]
+    if levels:
+        current = thinking if thinking in levels else PER_MODEL_DEFAULT_THINKING.get(model, "high")
+        options.append({
+            "id": "thought_level",
+            "category": "thought_level",
+            "name": "Thinking",
+            "currentValue": current,
+            "options": [{"value": lv, "name": lv} for lv in levels],
+        })
+    mode_opt = next(o for o in _default_config_options() if o["id"] == "mode")
+    options.append(mode_opt)
+    return options
+
+
 class FakeAgyServer:
     """Async ACP v2 server speaking JSON-RPC 2.0 on stdin/stdout."""
 
@@ -105,6 +147,8 @@ class FakeAgyServer:
         self.no_embedded_context = False
         self.no_additional_directories = False
         self.legacy_models = False
+        # Mirror live agy 1.5.30: thought_level choices follow the selected model.
+        self.per_model_thinking = False
 
         i = 0
         while i < len(argv):
@@ -139,6 +183,8 @@ class FakeAgyServer:
                 self.no_additional_directories = True
             elif arg == "--legacy-models":
                 self.legacy_models = True
+            elif arg == "--per-model-thinking":
+                self.per_model_thinking = True
             i += 1
 
         self._write_lock = asyncio.Lock()
@@ -239,7 +285,13 @@ class FakeAgyServer:
             "cwd": params.get("cwd", ""),
             "mcp_servers": list(params.get("mcpServers") or []),
             "system_prompt_append": sp_meta.get("append", ""),
-            "config_options": [] if self.legacy_models else _default_config_options(),
+            "config_options": (
+                []
+                if self.legacy_models
+                else _per_model_config_options("gemini-4-neon", "high")
+                if self.per_model_thinking
+                else _default_config_options()
+            ),
             "current_model": "gemini-4-neon",
             "current_thinking": "medium",
             "current_mode": "default",
@@ -811,6 +863,40 @@ class FakeAgyServer:
             await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
             return
 
+        quiet_calls = re.findall(r"^@@call_bridge_quiet\s+(\S+)\s+(\{.*\})\s*$", full_prompt, re.MULTILINE)
+        if quiet_calls:
+            decoder = json.JSONDecoder()
+            for idx, (tool_name, raw_json) in enumerate(quiet_calls, start=1):
+                tool_args, _ = decoder.raw_decode(raw_json)
+                call_id = f"tc-quiet-{idx}"
+                await self.send_update(sid, {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call_id,
+                    "name": tool_name,
+                    "title": f"MCP Tool {tool_name}",
+                    "status": "in_progress",
+                    "rawInput": tool_args,
+                })
+                outcome = await self._call_mcp_bridge(sess, tool_name, tool_args)
+                call_result = outcome.get("call_result") if isinstance(outcome, dict) else None
+                failed = not isinstance(call_result, dict) or bool(call_result.get("isError"))
+                await self.send_update(sid, {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": call_id,
+                    "status": "failed" if failed else "completed",
+                    "rawOutput": outcome,
+                })
+            reply_match = re.search(r"^@@reply (.*)$", full_prompt, re.MULTILINE)
+            await self.send_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": reply_match.group(1).replace("\\n", "\n") if reply_match else "Here you go.",
+                },
+            })
+            await self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+            return
+
         bridge_match = re.search(r"@@call_bridge\s+(\S+)\s+(\{.*\})", full_prompt)
         if bridge_match:
             tool_name = bridge_match.group(1)
@@ -1103,7 +1189,16 @@ class FakeAgyServer:
                         })
                         return
                     opt["currentValue"] = value
-                    if config_id == "model":
+                    if config_id == "model" and self.per_model_thinking:
+                        sess["current_model"] = value
+                        rebuilt = _per_model_config_options(value, None)
+                        for new_opt in rebuilt:
+                            if new_opt["id"] == "mode":
+                                new_opt["currentValue"] = sess["current_mode"]
+                            elif new_opt["id"] == "thought_level":
+                                sess["current_thinking"] = new_opt["currentValue"]
+                        sess["config_options"] = rebuilt
+                    elif config_id == "model":
                         sess["current_model"] = value
                     elif config_id == "thought_level":
                         sess["current_thinking"] = value

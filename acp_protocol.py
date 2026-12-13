@@ -16,7 +16,12 @@ import time
 from typing import Any
 
 try:
-    from .config import PLUGIN_VERSION, PluginSettings, resolve_extra_args
+    from .config import (
+        PLUGIN_VERSION,
+        PluginSettings,
+        record_observed_thinking_levels,
+        resolve_extra_args,
+    )
     from .process_supervisor import (
         build_agy_argv,
         build_clean_agy_env,
@@ -24,7 +29,12 @@ try:
         terminate_process_tree,
     )
 except ImportError:
-    from config import PLUGIN_VERSION, PluginSettings, resolve_extra_args
+    from config import (
+        PLUGIN_VERSION,
+        PluginSettings,
+        record_observed_thinking_levels,
+        resolve_extra_args,
+    )
     from process_supervisor import (
         build_agy_argv,
         build_clean_agy_env,
@@ -1064,6 +1074,21 @@ class ACPSession:
             if not fut.done():
                 fut.set_exception(exc)
 
+    def _observe_thinking_levels(self) -> None:
+        """Record the current model's advertised ``thought_level`` values (``()`` when absent)."""
+        model_opt = self._find_config_option("model")
+        model_id = model_opt.get("currentValue") if model_opt is not None else None
+        if not isinstance(model_id, str) or not model_id:
+            return
+        thought_opt = self._find_config_option("thought_level")
+        levels = (
+            [item.get("value") for item in options_flat(thought_opt.get("options") or [])]
+            if thought_opt is not None
+            else []
+        )
+        with suppress(Exception):
+            record_observed_thinking_levels(model_id, levels)
+
     def _clear_cached_context_window(self) -> None:
         """Clear cached context window size when the session switches models."""
         self.context_window_size = None
@@ -1116,6 +1141,7 @@ class ACPSession:
                 prev_model_opt = self._find_config_option("model")
                 prev_model_val = prev_model_opt.get("currentValue") if prev_model_opt is not None else None
                 self.config_options = list(opts)
+                self._observe_thinking_levels()
                 new_model_opt = self._find_config_option("model")
                 new_model_val = new_model_opt.get("currentValue") if new_model_opt is not None else None
                 if (
@@ -1585,6 +1611,7 @@ class ACPSession:
         self.session_state = dict(result)
         if isinstance(result.get("configOptions"), list):
             self.config_options = list(result["configOptions"])
+            self._observe_thinking_levels()
         models_block = result.get("models")
         if isinstance(models_block, Mapping) and isinstance(models_block.get("availableModels"), list):
             self.available_models = [dict(m) for m in models_block["availableModels"] if isinstance(m, Mapping)]
@@ -1646,6 +1673,7 @@ class ACPSession:
             )
             if isinstance(result.get("configOptions"), list):
                 self.config_options = list(result["configOptions"])
+                self._observe_thinking_levels()
             actual = next((o for o in self.config_options if o.get("id") == option["id"]), {})
             if actual.get("currentValue") != selected:
                 raise ACPError(f"Antigravity did not apply {category}={selected!r}")

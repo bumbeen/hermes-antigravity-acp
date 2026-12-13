@@ -126,6 +126,126 @@ class TurnApprovalTracker:
             return True
 
 
+# --- Producer-tool media (mirrors Hermes gateway/run_media_append.py) -------------------------
+# A bridged tool runs inside agy, so its result never reaches Hermes's own message list and the
+# gateway's auto-append cannot see it. ``dispatch_tool`` records each successful producer result
+# into ``session_meta["_turn_media"]`` (a per-turn list of ``(path, is_voice)``); the client adds
+# any missing ``MEDIA:`` tags to the reply at clean turn completion.
+TURN_MEDIA_KEY = "_turn_media"
+VOICE_DIRECTIVE = "[[audio_as_voice]]"
+JSON_MEDIA_TOOL_PATH_FIELDS: dict[str, tuple[str, ...]] = {
+    "image_generate": ("host_image", "image", "agent_visible_image"),
+    "video_generate": ("video",),
+}
+AUTO_APPEND_MEDIA_TOOL_NAMES: frozenset[str] = frozenset({
+    "text_to_speech",
+    "text_to_speech_tool",
+    *JSON_MEDIA_TOOL_PATH_FIELDS,
+})
+_ABS_PATH_PREFIX = r'(?:[A-Za-z]:[/\\]|/|~\/)'
+_MEDIA_EXTENSION = (r'\.(?:png|jpe?g|gif|webp|'
+                    r'mp4|mov|avi|mkv|webm|ogg|opus|mp3|wav|m4a|'
+                    r'flac|epub|pdf|zip|rar|7z|docx?|xlsx?|pptx?|'
+                    r'txt|csv|apk|ipa)')
+_TOOL_MEDIA_RE = re.compile(r'MEDIA:(' + _ABS_PATH_PREFIX + r'\S+' + _MEDIA_EXTENSION + ')', re.IGNORECASE)
+_JSON_MEDIA_PATH_RE = re.compile(_ABS_PATH_PREFIX + r'.+' + _MEDIA_EXTENSION, re.IGNORECASE)
+_MAX_MEDIA_PATH_CHARS = 4096
+
+
+def _is_safe_media_path(path: str) -> bool:
+    return (
+        0 < len(path) <= _MAX_MEDIA_PATH_CHARS
+        and path == path.strip()
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+    )
+
+
+def extract_produced_media(tool_name: str, raw: Any) -> tuple[list[str], bool]:
+    """``(paths, is_voice)`` a successful producer-tool result delivers, Hermes's rules exactly.
+
+    JSON producers yield only the first valid path field of a ``success`` payload (their text
+    echoes the prompt, so a ``MEDIA:`` in it can neither hide nor forge an attachment); TTS yields
+    its extension-anchored ``MEDIA:`` tags and the ``[[audio_as_voice]]`` flag.
+    """
+    if tool_name not in AUTO_APPEND_MEDIA_TOOL_NAMES:
+        return [], False
+    fields = JSON_MEDIA_TOOL_PATH_FIELDS.get(tool_name)
+    if fields:
+        payload: Any = raw
+        if isinstance(raw, (str, bytes, bytearray)):
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                return [], False
+        if not (isinstance(payload, Mapping) and payload.get("success")):
+            return [], False
+        for field_name in fields:
+            path = payload.get(field_name)
+            if isinstance(path, str) and path and _JSON_MEDIA_PATH_RE.fullmatch(path) and _is_safe_media_path(path):
+                return [path], False
+        return [], False
+    if isinstance(raw, str):
+        content = raw
+    else:
+        try:
+            content = json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):
+            content = str(raw)
+    if "MEDIA:" not in content:
+        return [], False
+    paths: list[str] = []
+    for match in _TOOL_MEDIA_RE.finditer(content):
+        path = match.group(1).strip().rstrip('",}')
+        if path and _is_safe_media_path(path) and path not in paths:
+            paths.append(path)
+    return paths, bool(paths) and VOICE_DIRECTIVE in content
+
+
+def record_turn_media(tool_name: str, raw: Any, session_meta: Mapping[str, Any] | None) -> None:
+    """Append a successful producer result's media to the turn's shared ``_turn_media`` list."""
+    sink = session_meta.get(TURN_MEDIA_KEY) if isinstance(session_meta, Mapping) else None
+    if not isinstance(sink, list):
+        return
+    paths, is_voice = extract_produced_media(tool_name, raw)
+    for path in paths:
+        sink.append((path, is_voice))
+
+
+def _text_references_media(text: str, path: str) -> bool:
+    if any(m.group(1).strip().rstrip('",}') == path for m in _TOOL_MEDIA_RE.finditer(text)):
+        return True
+    # Paths with spaces (JSON-field producers) are not \S+; match the literal tag at a boundary.
+    return re.search(re.escape(f"MEDIA:{path}") + r'(?=$|[\s"\'`),\]}>])', text) is not None
+
+
+def build_turn_media_suffix(entries: Iterable[Any], text: str) -> str:
+    """Closing ``MEDIA:`` lines for recorded media that *text* does not already deliver.
+
+    Deduplicated in record order; ``[[audio_as_voice]]`` leads when any appended path came from
+    a voice TTS result (the same layout as Hermes ``_append_auto_media_tags``).
+    """
+    text = text or ""
+    tags: list[str] = []
+    seen: set[str] = set()
+    voice = False
+    for entry in entries:
+        if not (isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str)):
+            continue
+        path, is_voice = entry
+        if not _is_safe_media_path(path) or path in seen:
+            continue
+        seen.add(path)
+        if _text_references_media(text, path):
+            continue
+        tags.append(f"MEDIA:{path}")
+        voice = voice or bool(is_voice)
+    if not tags:
+        return ""
+    lines = ([VOICE_DIRECTIVE] if voice and VOICE_DIRECTIVE not in text else []) + tags
+    separator = "" if not text or text.endswith("\n") else "\n"
+    return separator + "\n".join(lines)
+
+
 def _resolved_ask_tools(settings: Any) -> frozenset[str]:
     if settings is None:
         return frozenset(DEFAULT_ASK_TOOLS)
@@ -1455,7 +1575,12 @@ def dispatch_tool(
             force_error=True,
         )
 
-    return _format_mcp_output(raw)
+    output = _format_mcp_output(raw)
+    if not output.get("isError") and dispatch_kind not in ("mcp_list", "mcp_call"):
+        producer = registry_name if registry_name in AUTO_APPEND_MEDIA_TOOL_NAMES else name
+        with suppress(Exception):
+            record_turn_media(producer, raw, session_meta)
+    return output
 
 
 def _credential_violation_in_kv(items: Sequence[Mapping[str, str]], *, kind: str) -> str | None:

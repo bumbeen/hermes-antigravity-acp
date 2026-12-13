@@ -1,7 +1,7 @@
 """Configuration, constants, and path resolution for the Antigravity ACP Hermes plugin."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
@@ -173,6 +173,83 @@ def clear_observed_context_lengths() -> None:
     """Clear cached live-observed context lengths (primarily for test isolation)."""
     with _OBSERVED_CONTEXT_LOCK:
         _OBSERVED_CONTEXT_LENGTHS.clear()
+
+
+# Per-model ``thought_level`` choices as advertised by live ``agy 1.5.30`` configOptions. An
+# empty tuple means the model has no thinking control (agy omits the thought_level option).
+_FOUR_LEVEL_THINKING: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_THREE_LEVEL_THINKING: tuple[str, ...] = ("low", "medium", "high")
+STATIC_THINKING_LEVELS: dict[str, tuple[str, ...]] = {
+    "gemini-4-neon": _FOUR_LEVEL_THINKING,
+    "gemini-4-hydrogen": _FOUR_LEVEL_THINKING,
+    "gemini-4-carbon": _THREE_LEVEL_THINKING,
+    "claude-opus-5-5": _THREE_LEVEL_THINKING,
+    "claude-sonnet-5-5": _THREE_LEVEL_THINKING,
+}
+_ORCHESTRATOR_PREFIX = "gemini-pro-orchestrator"
+
+_OBSERVED_THINKING_LOCK = threading.Lock()
+_OBSERVED_THINKING_LEVELS: dict[str, tuple[str, ...]] = {}
+
+
+def _thinking_model_key(model_id: str | None) -> str:
+    """Canonical lookup key: provider prefix dropped, aliases and ``-<effort>`` suffixes resolved."""
+    key = _normalize_observed_model_key(model_id or "")
+    if not key or key == PROVIDER_ID:
+        return ""
+    key = (normalize_model_id_value(key) or key).lower()
+    for effort in REASONING_EFFORTS:
+        suffix = f"-{effort}"
+        stem = key[: -len(suffix)]
+        if key.endswith(suffix) and (stem in STATIC_THINKING_LEVELS or stem.startswith(_ORCHESTRATOR_PREFIX)):
+            return stem
+    return key
+
+
+def record_observed_thinking_levels(model_id: str, levels: Sequence[str]) -> None:
+    """Cache the ``thought_level`` values a live ACP session advertised for *model_id*."""
+    key = _thinking_model_key(model_id)
+    if not key:
+        return
+    cleaned = tuple(dict.fromkeys(
+        str(level).strip().lower() for level in levels if isinstance(level, str) and level.strip()
+    ))
+    with _OBSERVED_THINKING_LOCK:
+        _OBSERVED_THINKING_LEVELS[key] = cleaned
+
+
+def get_observed_thinking_levels(model_id: str) -> tuple[str, ...] | None:
+    """Return the live-observed ``thought_level`` values for *model_id*, if any were seen."""
+    key = _thinking_model_key(model_id)
+    if not key:
+        return None
+    with _OBSERVED_THINKING_LOCK:
+        return _OBSERVED_THINKING_LEVELS.get(key)
+
+
+def clear_observed_thinking_levels() -> None:
+    """Clear cached live-observed thinking levels (catalog invalidation and test isolation)."""
+    with _OBSERVED_THINKING_LOCK:
+        _OBSERVED_THINKING_LEVELS.clear()
+
+
+def thinking_levels_for_model(model_id: str | None) -> tuple[str, ...]:
+    """Thinking levels for *model_id*: live-observed first, then the static family table.
+
+    ``()`` means the model has no thinking control; an unknown model gets ``REASONING_EFFORTS``.
+    """
+    key = _thinking_model_key(model_id)
+    if not key:
+        return REASONING_EFFORTS
+    with _OBSERVED_THINKING_LOCK:
+        observed = _OBSERVED_THINKING_LEVELS.get(key)
+    if observed is not None:
+        return observed
+    if key in STATIC_THINKING_LEVELS:
+        return STATIC_THINKING_LEVELS[key]
+    if key.startswith(_ORCHESTRATOR_PREFIX):
+        return ()
+    return REASONING_EFFORTS
 
 
 @dataclass(frozen=True)

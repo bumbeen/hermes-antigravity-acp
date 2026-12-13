@@ -168,10 +168,12 @@ def clear_probe_cache() -> None:
     with _PROBE_LOCK:
         _PROBE_CACHE.clear()
     _quota.clear_quota_cache()
+    _config.clear_observed_thinking_levels()
 
 
-def _setup_reasoning_efforts(_model: str | None = None) -> tuple[str, ...]:
-    return REASONING_EFFORTS
+def _setup_reasoning_efforts(model: str | None = None) -> tuple[str, ...]:
+    """Thinking levels for *model* (Hermes appends "Disable reasoning" itself; ``()`` = no control)."""
+    return _config.thinking_levels_for_model(model)
 
 
 def _configured_default_model() -> str:
@@ -844,8 +846,7 @@ class AntigravityACPProfile(ProviderProfile):
         )
 
     def supported_reasoning_efforts(self, model: str | None = None) -> tuple[str, ...]:
-        del model
-        return REASONING_EFFORTS
+        return _setup_reasoning_efforts(model)
 
     def invalidate_catalog_cache(self) -> None:
         clear_probe_cache()

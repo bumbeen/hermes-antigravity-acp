@@ -103,6 +103,7 @@ def _shutdown_all_loaded_pools() -> None:
     with suppress(Exception):
         import config as plugin_config
         plugin_config.clear_observed_context_lengths()
+        plugin_config.clear_observed_thinking_levels()
     for mod_name, mod in list(sys.modules.items()):
         if mod is None:
             continue
@@ -112,6 +113,7 @@ def _shutdown_all_loaded_pools() -> None:
         if mod_name.endswith(".config") and hasattr(mod, "clear_observed_context_lengths"):
             with suppress(Exception):
                 mod.clear_observed_context_lengths()
+                mod.clear_observed_thinking_levels()
 
 
 @pytest.fixture(autouse=True)
