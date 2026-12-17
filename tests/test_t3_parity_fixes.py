@@ -168,10 +168,19 @@ class TestSessionDbOutcome:
         recovered = [(14, None, b"u"), (17, None, QUOTA_PAYLOAD.encode()), (15, None, b"a")]
         assert _turn_outcome(tmp_path / "b", "s-rec", recovered) is None
 
-    def test_typed_refusal_alone_is_quota(self) -> None:
-        failure = agy_session_db.classify_turn_failure("refusal", None)
+    def test_typed_refusal_distinguishes_quota_from_ordinary_refusal(self) -> None:
+        # Bare/content refusal without quota evidence is NOT treated as quota exhaustion.
+        assert agy_session_db.classify_turn_failure("refusal", None) is None
+        assert agy_session_db.classify_turn_failure("refusal", None, "I cannot assist with that.") is None
+        # Quota refusal prefix with stopReason=refusal IS quota exhaustion.
+        failure = agy_session_db.classify_turn_failure(
+            "refusal",
+            None,
+            "Usage Limit Reached: You have reached your current quota. Resets in 4m42s.",
+        )
         assert failure is not None and failure.kind == "quota_exhausted"
         assert "stopReason=refusal" in failure.message
+        assert failure.reset_after_seconds == 282.0
         assert agy_session_db.classify_turn_failure("end_turn", None) is None
 
     def test_new_session_file_created_by_the_prompt_is_read(self, tmp_path: Path) -> None:
@@ -506,7 +515,7 @@ class TestRefusalIsQuota:
             _run_turn(fake, monkeypatch, "@@refusal")
         assert not isinstance(info.value, acp_client_mod.AntigravityMidTurnError)
         assert info.value.agy_outcome == "quota_exhausted"
-        assert acp_client_mod._map_finish_reason("refusal") == "stop"
+        assert acp_client_mod._map_finish_reason("refusal") == "content_filter"
 
         # Unconfirmed by `agy usage` (it fails): still a no-fallback plan limit.
         mod = _load_plugin_init()

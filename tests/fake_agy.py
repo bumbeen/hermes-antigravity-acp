@@ -191,6 +191,7 @@ class FakeAgyServer:
         self.default_model = "gemini-4-neon"
         # agentInfo.version; >= 1.5.0 steers a running `@@steerable` prompt with the next prompt.
         self.version = "1.5.30"
+        self.reject_thinking = False
 
         i = 0
         while i < len(argv):
@@ -231,6 +232,8 @@ class FakeAgyServer:
                 self.default_model = arg.split("=", 1)[1]
             elif arg.startswith("--version="):
                 self.version = arg.split("=", 1)[1]
+            elif arg == "--reject-thinking":
+                self.reject_thinking = True
             i += 1
         match = re.match(r"(\d+)\.(\d+)\.(\d+)", self.version)
         self.steers_with_prompt = bool(match) and tuple(int(g) for g in match.groups()) >= (1, 5, 0)
@@ -518,6 +521,10 @@ class FakeAgyServer:
             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4m42s.",
             False,
         ),
+        "third_party_quota": (
+            "third-party quota reached for Claude models; resets in 1h30m",
+            False,
+        ),
     }
 
     def _append_error_step(self, sid: str, kind: str) -> None:
@@ -553,8 +560,32 @@ class FakeAgyServer:
 
     async def _handle_parity_scenario(self, sid: str, rid: Any, text: str) -> bool:
         """T3 Code parity scenarios (see the module docstring); True when one handled the prompt."""
+        if "@@safety_refusal" in text:
+            await self._finish(sid, rid, "I'm sorry, I cannot assist with that request.", stop="refusal")
+            return True
         if "@@refusal" in text:
-            await self._finish(sid, rid, "Partial ", stop="refusal")
+            await self._finish(
+                sid,
+                rid,
+                "Usage Limit Reached: You have reached your current quota for this period.",
+                stop="refusal",
+            )
+            return True
+        if "@@connection_lost" in text:
+            await self._finish(
+                sid,
+                rid,
+                "Agent connection was lost and could not be re-established: upstream stream EOF",
+                stop="end_turn",
+            )
+            return True
+        if "@@truncation_notice" in text:
+            await self._finish(
+                sid,
+                rid,
+                "Your message was truncated to fit context (4096 bytes removed).\nHere is the answer.",
+                stop="end_turn",
+            )
             return True
         match = re.search(r"@@error_step\s+(\w+)", text)
         if match:
@@ -1647,6 +1678,12 @@ class FakeAgyServer:
                 return
             config_id = str(params.get("configId") or "")
             value = str(params.get("value") or "")
+            if self.reject_thinking and config_id == "thought_level":
+                await self.send({
+                    "id": rid,
+                    "error": {"code": -32602, "message": f"Invalid params: unsupported thought_level {value!r}"},
+                })
+                return
             updated = False
             for opt in sess["config_options"]:
                 if opt.get("id") == config_id or opt.get("category") == config_id:

@@ -1090,9 +1090,9 @@ def _map_finish_reason(stop_reason: str) -> str:
     lower = (stop_reason or "").strip().lower()
     if lower in ("max_tokens", "length", "max_turn_requests"):
         return "length"
-    # agy's ``refusal`` is quota exhaustion (raised as AntigravityTurnOutcomeError), never a
-    # safety refusal, so it is deliberately not mapped to ``content_filter`` here.
-    if lower in ("content_filter", "safety"):
+    # Quota refusals raise AntigravityTurnOutcomeError before reaching here; ordinary
+    # content/safety refusals settle normally and map to OpenAI's ``content_filter``.
+    if lower in ("content_filter", "safety", "refusal"):
         return "content_filter"
     return "stop"
 
@@ -1613,6 +1613,45 @@ def _resolve_display_tool_name(
     return cleaned
 
 
+def _failure_category(exc: BaseException) -> str:
+    """Map an exception onto a fixed, PII-free failure category for pool diagnostics."""
+    if isinstance(exc, AntigravityTurnOutcomeError):
+        return str(exc.agy_outcome or "provider_error").strip().lower() or "provider_error"
+    if isinstance(exc, _config.DisallowedAgyArgError):
+        return "disallowed_arg"
+    if isinstance(exc, AntigravityBinaryMissing):
+        return "binary_missing"
+    if isinstance(exc, AntigravityAuxDisabled):
+        return "aux_disabled"
+    if isinstance(exc, AntigravityMidTurnError):
+        return "transport_crash"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, ACPError):
+        if exc.is_auth_required or exc.status_code == 401:
+            return "auth_required"
+        lower = str(exc).lower()
+        if "session pool is full" in lower:
+            return "pool_full"
+        if (
+            exc.status_code == 429
+            or exc.code == 429
+            or "rate limit" in lower
+            or "too many requests" in lower
+            or "resource_exhausted" in lower
+            or "quota" in lower
+        ):
+            return "rate_limited"
+        if "timed out" in lower:
+            return "timeout"
+        if _is_transient_transport_crash(exc):
+            return "transport_crash"
+        if "model " in lower and "is unavailable" in lower:
+            return "model_not_found"
+        return "provider_error"
+    return "other"
+
+
 def _is_transient_transport_crash(exc: BaseException) -> bool:
     """Return True if *exc* represents a transient ACP transport crash eligible for 1-shot retry."""
     if not isinstance(exc, ACPError) or exc.is_auth_required:
@@ -2084,6 +2123,7 @@ class AntigravityACPClient:
             extra_from_cmd = ()
 
         explicit_args = tuple(str(a) for a in (args or ()) if str(a))
+        _config.validate_extra_args((*extra_from_cmd, *explicit_args))
         if not extra_from_cmd and _config._is_windows():
             raw_env_args = os.environ.get("HERMES_ANTIGRAVITY_ACP_ARGS", "").strip()
             if raw_env_args:
@@ -2622,6 +2662,7 @@ class AntigravityACPClient:
             )
 
             try:
+                pool.record_turn()
                 turn_result: TurnResult | None = None
                 if is_aux:
                     aux_blocks = message_to_acp_blocks(
@@ -2924,6 +2965,8 @@ class AntigravityACPClient:
                                             session_id,
                                             exc,
                                         )
+                                        pool.record_failure("transport_crash")
+                                        pool.record_restart()
                                         retrying_crash = True
                                     else:
                                         raise
@@ -3021,6 +3064,12 @@ class AntigravityACPClient:
                 turn.queue.put(("chunk", final_chunk))
                 turn.queue.put(("done", None))
             except BaseException as exc:
+                if (
+                    not _is_cancelled()
+                    and not isinstance(exc, (AntigravityTurnCancelled, InterruptedError))
+                    and not getattr(exc, "_pool_failure_recorded", False)
+                ):
+                    pool.record_failure(_failure_category(exc))
                 if (
                     emitted_any_output
                     and isinstance(exc, ACPError)

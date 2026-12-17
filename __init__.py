@@ -80,6 +80,16 @@ _LOGIN_HINT = (
 )
 
 
+def diagnostics_summary() -> dict[str, Any]:
+    """Return a read-only, count-only diagnostics summary for the Antigravity ACP pool."""
+    return _session_pool.get_diagnostics_summary()
+
+
+def format_diagnostics_summary() -> str:
+    """Return a compact one-line troubleshooting summary for the Antigravity ACP pool."""
+    return _session_pool.format_diagnostics_summary()
+
+
 def _format_plan(tier: Any) -> str:
     if isinstance(tier, Mapping):
         name = tier.get("name") or tier.get("id") or ""
@@ -285,7 +295,7 @@ def _classify_turn_outcome(error: BaseException, outcome: str, msg: str, model: 
         }
     if outcome == "rate_limited":
         return {"reason": "rate_limit", "status_code": 429, "retryable": True, "should_fallback": True}
-    if outcome in ("server_error", "transient_not_found"):
+    if outcome in ("server_error", "transient_not_found", "connection_lost"):
         return {
             "reason": "server_error",
             "status_code": status_code if isinstance(status_code, int) else 503,
@@ -333,6 +343,14 @@ def classify_api_error(error: BaseException, **_kwargs: Any) -> dict[str, Any] |
             "reason": "server_error",
             "retryable": False,
             "should_fallback": False,
+        }
+
+    if err_type == "DisallowedAgyArgError":
+        return {
+            "reason": "format_error",
+            "retryable": False,
+            "should_fallback": False,
+            "error_context": {"display_message": msg},
         }
 
     if err_type == "AntigravityBinaryMissing" or isinstance(error, FileNotFoundError):
@@ -603,6 +621,7 @@ def antigravity_auth_handler(action: str, args: Any) -> bool:
                 print(f"  plan: {status['plan']}")
             if binary:
                 print(f"  command: {binary}")
+            print(f"  pool: {format_diagnostics_summary().removeprefix('Pool: ')}")
             return True
         print(f"{_config.PROVIDER_ID}: logged out")
         print(f"  {status.get('detail') or _LOGIN_HINT}")
@@ -888,6 +907,7 @@ class AntigravityACPProfile(ProviderProfile):
             if model_count > 0:
                 details.append(f"Models: {model_count} available")
         details.append("Billing: subscription-included")
+        details.append(format_diagnostics_summary())
         quota_thread.join(timeout=max(0.0, _USAGE_HOOK_BUDGET_SECONDS - (time.monotonic() - started)))
         windows = _quota_usage_windows(quota_box.get("snapshot"))
         return AccountUsageSnapshot(
@@ -903,6 +923,12 @@ class AntigravityACPProfile(ProviderProfile):
 
     def supported_reasoning_efforts(self, model: str | None = None) -> tuple[str, ...]:
         return _setup_reasoning_efforts(model)
+
+    def diagnostics_summary(self) -> dict[str, Any]:
+        return diagnostics_summary()
+
+    def format_diagnostics_summary(self) -> str:
+        return format_diagnostics_summary()
 
     def invalidate_catalog_cache(self) -> None:
         clear_probe_cache()

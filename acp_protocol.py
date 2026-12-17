@@ -22,6 +22,7 @@ try:
     from .config import (
         PLUGIN_VERSION,
         REASONING_EFFORTS,
+        DisallowedAgyArgError,
         PluginSettings,
         record_observed_thinking_levels,
         resolve_extra_args,
@@ -37,6 +38,7 @@ except ImportError:
     from config import (
         PLUGIN_VERSION,
         REASONING_EFFORTS,
+        DisallowedAgyArgError,
         PluginSettings,
         record_observed_thinking_levels,
         resolve_extra_args,
@@ -294,6 +296,82 @@ _NATIVE_IMAGE_TITLE_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])generat(?:e|ing)[ _]i
 _MCP_CALL_TOOL_NAMES: frozenset[str] = frozenset({"call_mcp_tool", "mcp_call", "mcp_list"})
 # Shell output tail window redacted before the preview is sliced to its budget.
 _SHELL_REDACT_WINDOW = 4096
+
+_TRUNCATION_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+_TRUNCATION_MESSAGE_LINE_RE = re.compile(
+    r"^\s*(?:[\[\(\*>\s]|note:\s*|warning:\s*)*"
+    r"your message was truncated\b[^\n]{0,120}?\b(\d[\d,]*)\s+bytes?\b[^\n]{0,40}$",
+    re.IGNORECASE,
+)
+_TRUNCATION_TAG_LINE_RE = re.compile(
+    r"^\s*<truncated\s+(\d[\d,]*)\s+bytes?(?:\s[^>\n]{0,60})?>\s*$",
+    re.IGNORECASE,
+)
+_TRUNCATION_ATTACHED_TAG_RE = re.compile(
+    r"(?:\.\.\.\s*|…\s*|(?<![\s`\"']))<truncated\s+(\d[\d,]*)\s+bytes?(?:\s[^>\n]{0,60})?>\s*$",
+    re.IGNORECASE,
+)
+
+
+def detect_truncation_notice(text: str) -> str | None:
+    """Return a short truncation notice summary when *text* contains an ``agy`` truncation notice.
+
+    Matches standalone notice lines (skipping fenced code blocks) such as
+    ``"Your message was truncated ... N bytes"`` or ``<truncated N bytes>``, and
+    buffer-attached trailing ``<truncated N bytes>`` markers while avoiding false positives
+    on ordinary prose discussing truncation.
+    """
+    if not isinstance(text, str) or not text or "truncated" not in text.lower():
+        return None
+    in_fence = False
+    for line in text.splitlines():
+        if _TRUNCATION_FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = _TRUNCATION_MESSAGE_LINE_RE.match(line)
+        if match:
+            return f"message truncated ({match.group(1)} bytes)"
+        match = _TRUNCATION_TAG_LINE_RE.match(line)
+        if match:
+            return f"<truncated {match.group(1)} bytes>"
+    if not in_fence:
+        tail = text.rstrip()
+        if tail.endswith(">"):
+            last_line = tail.rsplit("\n", 1)[-1]
+            match = _TRUNCATION_ATTACHED_TAG_RE.search(last_line)
+            if match:
+                return f"<truncated {match.group(1)} bytes>"
+    return None
+
+
+def _is_rejected_thinking_error(exc: ACPError, *, is_alive: bool) -> bool:
+    """True when *exc* is an invalid/unsupported ``thought_level`` rejection from ``agy``."""
+    if not is_alive or exc.is_auth_required or exc.status_code in (401, 429, 503):
+        return False
+    if exc.code == -32602:
+        return True
+    lower = str(exc).lower()
+    if "cannot configure acp session before start_session" in lower:
+        return False
+    return any(
+        token in lower
+        for token in (
+            "invalid param",
+            "invalid argument",
+            "invalid value",
+            "invalid thought",
+            "invalid reasoning",
+            "invalid effort",
+            "unsupported thought",
+            "unsupported reasoning",
+            "unsupported effort",
+            "thought_level",
+            "did not apply thought_level",
+            "did not advertise a selectable thought_level",
+        )
+    )
 
 
 def parse_agy_version(raw: Any) -> tuple[int, int, int] | None:
@@ -1064,6 +1142,8 @@ class _TurnState:
     def __init__(self, callbacks: TurnCallbacks) -> None:
         self.callbacks = callbacks
         self.text_parts: list[str] = []
+        self.segment_text_parts: list[str] = []
+        self.reset_segment_on_next_text: bool = False
         self.reasoning_parts: list[str] = []
         self.last_message_id: str | None = None
         self.tool_calls: dict[str, dict[str, Any]] = {}
@@ -1087,6 +1167,7 @@ class _TurnState:
         self.post_settle_usage_at: float | None = None
         self.post_settle_usage: dict[str, Any] = {}
         self.long_tool_done_at: float | None = None
+        self.truncation_warned: bool = False
 
     def held_tools(self) -> list[str]:
         """Open command/schedule/subagent calls that really started (they outlive the prompt)."""
@@ -1618,6 +1699,17 @@ class ACPSession:
                 # agy streams a reply of its own; its usage_update ends it.
                 turn.post_settle_reply_open = True
                 turn.post_settle_output_at = turn.post_settle_last_update_at
+        if kind == "user_message_chunk":
+            content = update.get("content")
+            if isinstance(content, Mapping) and content.get("type") == "text":
+                text = content.get("text")
+                if isinstance(text, str) and text and not turn.truncation_warned:
+                    notice = detect_truncation_notice(text)
+                    if notice is not None:
+                        turn.truncation_warned = True
+                        logger.warning("antigravity-acp: agy reported message truncation (%s)", notice)
+            return
+
         if kind == "agent_message_chunk":
             content = update.get("content")
             if isinstance(content, Mapping) and content.get("type") == "text":
@@ -1635,9 +1727,15 @@ class ACPSession:
                         if prev and not prev[-1].isspace() and not text[0].isspace():
                             turn.text_parts.append("\n\n")
                             _safe_invoke(turn.callbacks.on_text_delta, "\n\n")
+                        turn.segment_text_parts.clear()
+                        turn.reset_segment_on_next_text = False
+                    elif turn.reset_segment_on_next_text:
+                        turn.segment_text_parts.clear()
+                        turn.reset_segment_on_next_text = False
                     if isinstance(msg_id, str) and msg_id:
                         turn.last_message_id = msg_id
                     turn.text_parts.append(text)
+                    turn.segment_text_parts.append(text)
                     _safe_invoke(turn.callbacks.on_text_delta, text)
             return
 
@@ -1662,6 +1760,7 @@ class ACPSession:
             return
 
         if kind in ("tool_call", "tool_call_update"):
+            turn.reset_segment_on_next_text = True
             self._handle_tool_update(turn, kind, update)
 
     def _handle_tool_update(
@@ -2291,7 +2390,19 @@ class ACPSession:
                 effective_thinking = (
                     clamp_thinking_for_session(self, effective_thinking.casefold()) or effective_thinking
                 )
-        await self._select_config("thought_level", effective_thinking)
+        try:
+            await self._select_config("thought_level", effective_thinking)
+        except ACPError as exc:
+            if _is_rejected_thinking_error(exc, is_alive=self.is_alive):
+                logger.warning(
+                    "antigravity-acp: agy rejected thinking level %r for model %r (%s); "
+                    "falling back to model's default reasoning effort",
+                    effective_thinking,
+                    self.selected_model or model or "",
+                    exc,
+                )
+                return
+            raise
 
     def prepare_for_turn(self) -> None:
         """Reset per-turn cancellation latch before attaching a new turn handle."""
@@ -2530,17 +2641,24 @@ class ACPSession:
             if "size" not in turn_usage and self.context_window_size is not None:
                 turn_usage["size"] = self.context_window_size
 
+            reply_text = "".join(turn.text_parts)
+            segment_text = "".join(turn.segment_text_parts) or reply_text
             interrupted = turn.cancelled or stop_reason.lower() in (
                 "cancelled",
                 "canceled",
                 "interrupted",
             )
             if not interrupted:
+                if not turn.truncation_warned:
+                    notice = detect_truncation_notice(reply_text)
+                    if notice is not None:
+                        turn.truncation_warned = True
+                        logger.warning("antigravity-acp: agy reported message truncation (%s)", notice)
                 step: _session_db.LastStep | None = None
                 if log_mark is not None:
                     with suppress(Exception):
                         step = await asyncio.to_thread(_session_db.read_last_step, log_mark)
-                failure = _session_db.classify_turn_failure(stop_reason, step)
+                failure = _session_db.classify_turn_failure(stop_reason, step, reply_text=segment_text)
                 if failure is not None:
                     logger.warning(
                         "antigravity-acp: agy ended the turn on an upstream failure (%s, stopReason=%s)",
@@ -2549,7 +2667,7 @@ class ACPSession:
                     )
                     raise AntigravityTurnOutcomeError(failure)
             return TurnResult(
-                text="".join(turn.text_parts),
+                text=reply_text,
                 reasoning="".join(turn.reasoning_parts),
                 stop_reason=stop_reason,
                 usage=turn_usage or None,
@@ -2582,6 +2700,9 @@ class ACPSession:
         )
         self._waiters[rpc.rid] = rpc.fut
         rpcs.append(rpc)
+        if self._turn is not None and len(rpcs) > 1:
+            self._turn.segment_text_parts.clear()
+            self._turn.reset_segment_on_next_text = False
         await self._send({
             "id": rpc.rid,
             "method": "session/prompt",
@@ -2609,12 +2730,17 @@ class ACPSession:
         stop_reason = str(result.get("stopReason") or result.get("stop_reason") or "")
         if stop_reason.strip().lower() != "end_turn":
             return False
+        step: _session_db.LastStep | None = None
         if log_mark is not None:
-            step: _session_db.LastStep | None = None
             with suppress(Exception):
                 step = await asyncio.to_thread(_session_db.read_last_step, log_mark)
-            if _session_db.classify_turn_failure(stop_reason, step) is not None:
-                return False
+        segment_text = "".join(turn.segment_text_parts) or "".join(turn.text_parts)
+        if _session_db.classify_turn_failure(
+            stop_reason,
+            step,
+            reply_text=segment_text,
+        ) is not None:
+            return False
         return True
 
     def _begin_post_settle_hold(self, turn: _TurnState) -> float:
@@ -2908,6 +3034,11 @@ async def probe_agy_metadata(
             result["available_models"] = list(session.available_models)
             result["config_options"] = list(session.config_options)
             result["thinking_levels"] = _extract_thinking_levels(session)
+            return result
+        except DisallowedAgyArgError as exc:
+            result["available"] = False
+            result["logged_in"] = False
+            result["error"] = str(exc)
             return result
         except ACPError as exc:
             if session.agent_info:

@@ -16,9 +16,9 @@ import time
 from typing import Any
 
 try:
-    from .config import PluginSettings, expand_path
+    from .config import PluginSettings, expand_path, validate_extra_args
 except ImportError:
-    from config import PluginSettings, expand_path
+    from config import PluginSettings, expand_path, validate_extra_args
 
 ACP_STREAM_LIMIT = 40 * 1024 * 1024  # 40 MiB line buffer for large JSON-RPC messages
 
@@ -141,6 +141,12 @@ def unregister_live_pid(pid: int | None) -> None:
     if isinstance(pid, int) and pid > 0:
         with _LIVE_LOCK:
             _LIVE_PIDS.discard(pid)
+
+
+def list_live_pids() -> tuple[int, ...]:
+    """Return a sorted read-only snapshot of currently tracked live ``agy`` PIDs."""
+    with _LIVE_LOCK:
+        return tuple(sorted(_LIVE_PIDS))
 
 
 def _is_stripped_env_key(key: str) -> bool:
@@ -288,7 +294,7 @@ def build_agy_argv(
     extra_args: tuple[str, ...] = (),
 ) -> list[str]:
     """Construct the command-line argv for ``agy acp``."""
-    extra = [str(a) for a in extra_args if str(a)]
+    extra = list(validate_extra_args(extra_args))
     if "acp" in extra:
         argv = [str(binary), *extra]
     else:

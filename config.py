@@ -17,7 +17,17 @@ logger = logging.getLogger(__name__)
 
 PROVIDER_ID = "antigravity-acp"
 BRIDGE_SERVER_NAME = "hermes-antigravity-acp"
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.5.1"
+
+DISALLOWED_AGENT_FLAG_ERROR = (
+    "Disallowed agy CLI argument '--agent': passing --agent to `agy acp` is blocked by "
+    "antigravity-acp because it triggers 4x quota billing and carries Google Antigravity "
+    "Terms of Service risk. Remove --agent from HERMES_ANTIGRAVITY_ACP_ARGS or custom CLI args."
+)
+
+
+class DisallowedAgyArgError(ValueError):
+    """Raised when disallowed ``agy`` CLI flags (such as ``--agent``) are supplied."""
 
 _WINDOWS_EXECUTABLE_EXTS: tuple[str, ...] = (".exe", ".cmd", ".bat")
 
@@ -723,6 +733,24 @@ def _split_windows_args(raw: str) -> list[str]:
     return args
 
 
+def _is_disallowed_agent_flag(arg: str) -> bool:
+    lower = arg.strip().lower()
+    return (
+        lower in ("--agent", "-agent")
+        or lower.startswith("--agent=")
+        or lower.startswith("-agent=")
+    )
+
+
+def validate_extra_args(args: Sequence[str]) -> tuple[str, ...]:
+    """Validate extra ``agy`` CLI arguments, hard-blocking ``--agent`` (4x billing + ToS risk)."""
+    cleaned = tuple(str(a) for a in args if str(a))
+    for arg in cleaned:
+        if _is_disallowed_agent_flag(arg):
+            raise DisallowedAgyArgError(DISALLOWED_AGENT_FLAG_ERROR)
+    return cleaned
+
+
 def resolve_extra_args() -> tuple[str, ...]:
     """Parse optional extra ``agy`` arguments from ``HERMES_ANTIGRAVITY_ACP_ARGS``."""
     raw = os.environ.get("HERMES_ANTIGRAVITY_ACP_ARGS", "").strip()
@@ -730,11 +758,13 @@ def resolve_extra_args() -> tuple[str, ...]:
         return ()
     try:
         if _is_windows():
-            return tuple(_split_windows_args(raw))
-        return tuple(shlex.split(raw, posix=True))
+            parsed = tuple(_split_windows_args(raw))
+        else:
+            parsed = tuple(shlex.split(raw, posix=True))
     except ValueError as exc:
         logger.warning("%s: could not parse HERMES_ANTIGRAVITY_ACP_ARGS: %s", PROVIDER_ID, exc)
         return ()
+    return validate_extra_args(parsed)
 
 
 def resolve_workspace_dir(

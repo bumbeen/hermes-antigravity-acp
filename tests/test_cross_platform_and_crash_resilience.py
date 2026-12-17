@@ -806,7 +806,7 @@ class TestCrashRecoveryInterruptsAndDiagnostics:
             prefix="antigravity-acp",
         )
         assert manifest is not None
-        assert manifest.version == "0.5.0"
-        assert plugin_config.PLUGIN_VERSION == "0.5.0"
-        assert plugin_mod.PLUGIN_VERSION == "0.5.0"
-        assert mcp_stdio_shim.SHIM_VERSION == "0.5.0"
+        assert manifest.version == "0.5.1"
+        assert plugin_config.PLUGIN_VERSION == "0.5.1"
+        assert plugin_mod.PLUGIN_VERSION == "0.5.1"
+        assert mcp_stdio_shim.SHIM_VERSION == "0.5.1"

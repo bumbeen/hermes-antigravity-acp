@@ -838,6 +838,55 @@ class ACPSessionPool:
         self._lock_refs: dict[tuple[str, str], int] = {}
         self._reaper_interval = max(0.2, float(reaper_interval))
         self._reaper_task: asyncio.Task[None] | None = None
+        self._total_turns: int = 0
+        self._process_starts: int = 0
+        self._process_restarts: int = 0
+        self._failures_by_category: dict[str, int] = {}
+        self._active_aux_pids: set[int] = set()
+
+    def record_turn(self) -> None:
+        """Increment the pool's read-only total turn counter."""
+        with self._lock:
+            self._total_turns += 1
+
+    def record_restart(self) -> None:
+        """Increment the pool's process restart counter."""
+        with self._lock:
+            self._process_restarts += 1
+
+    def record_failure(self, category: str) -> None:
+        """Increment the count for a normalized failure *category* (no prompts/IDs/paths)."""
+        key = str(category or "other").strip().lower() or "other"
+        with self._lock:
+            self._failures_by_category[key] = self._failures_by_category.get(key, 0) + 1
+
+    def diagnostics_summary(self) -> dict[str, Any]:
+        """Return a read-only, count-only diagnostics snapshot (zero session IDs, prompts, or secrets)."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+            live_sessions = len(sessions)
+            busy_sessions = sum(1 for s in sessions if s.in_use or s.turn_lock.locked())
+            pids: set[int] = set(self._active_aux_pids)
+            for s in sessions:
+                proc = getattr(s.acp, "proc", None)
+                pid = getattr(proc, "pid", None)
+                if s.acp.is_alive and isinstance(pid, int) and pid > 0:
+                    pids.add(pid)
+            sorted_pids = sorted(pids)
+            return {
+                "live_sessions": live_sessions,
+                "busy_sessions": busy_sessions,
+                "active_processes": len(sorted_pids),
+                "active_pids": sorted_pids,
+                "total_turns": self._total_turns,
+                "process_starts": self._process_starts,
+                "process_restarts": self._process_restarts,
+                "failures_by_category": dict(sorted(self._failures_by_category.items())),
+            }
+
+    def format_diagnostics_summary(self) -> str:
+        """Format :meth:`diagnostics_summary` as a compact one-line troubleshooting string."""
+        return format_diagnostics_summary_dict(self.diagnostics_summary())
 
     @property
     def loop_thread(self) -> _AsyncLoopThread:
@@ -976,10 +1025,15 @@ class ACPSessionPool:
                     key=lambda item: item[0],
                 )
                 if len(idle_candidates) < overflow:
-                    raise ACPError(
+                    self._failures_by_category["pool_full"] = (
+                        self._failures_by_category.get("pool_full", 0) + 1
+                    )
+                    pool_err = ACPError(
                         f"Antigravity ACP session pool is full ({max_concurrent} active sessions); "
                         "wait for an active turn to finish or raise max_concurrent_sessions."
                     )
+                    pool_err._pool_failure_recorded = True  # type: ignore[attr-defined]
+                    raise pool_err
                 for _, evict_key, evict_sess in idle_candidates[:overflow]:
                     self._sessions.pop(evict_key, None)
                     self._drop_unused_key_lock_locked(evict_key)
@@ -1119,6 +1173,7 @@ class ACPSessionPool:
 
         async with self._acquire_key_lock(key):
             had_needs_reset = False
+            replacing_existing = False
             replaced_acp_session_id: str | None = None
             existing: PooledACPSession | None
             with self._lock:
@@ -1152,6 +1207,7 @@ class ACPSessionPool:
                                 keep_lock = True
                             return locked_existing, False
                         had_needs_reset = bool(locked_existing.needs_reset)
+                        replacing_existing = True
                         replaced_acp_session_id = locked_existing.acp_session_id
                         with self._lock:
                             if self._sessions.get(key) is locked_existing:
@@ -1265,6 +1321,7 @@ class ACPSessionPool:
             hydrated = False
             try:
                 pooled: PooledACPSession | None = None
+                fallback_restart = False
                 if resume_record is not None:
                     try:
                         pooled = await self._create_session(
@@ -1285,6 +1342,7 @@ class ACPSessionPool:
                             turn_ctx=turn_ctx,
                             resume_session_id=resume_record.acp_session_id,
                             additional_directories=additional_dirs,
+                            is_restart=replacing_existing,
                         )
                         pooled.hydrate_from_record(resume_record)
                         pooled.resumed_after_interrupt = pooled.has_pending_interrupt
@@ -1310,6 +1368,7 @@ class ACPSessionPool:
                                 expected_last_used_at=resume_record.last_used_at,
                             )
                         pooled = None
+                        fallback_restart = True
                 elif fork_record is not None:
                     try:
                         pooled = await self._create_session(
@@ -1330,6 +1389,7 @@ class ACPSessionPool:
                             turn_ctx=turn_ctx,
                             fork_session_id=fork_record.acp_session_id,
                             additional_directories=additional_dirs,
+                            is_restart=replacing_existing,
                         )
                         pooled.hydrate_from_record(fork_record)
                         pooled.resumed_after_interrupt = pooled.has_pending_interrupt
@@ -1348,6 +1408,7 @@ class ACPSessionPool:
                             exc,
                         )
                         pooled = None
+                        fallback_restart = True
 
                 if pooled is None:
                     pooled = await self._create_session(
@@ -1367,6 +1428,7 @@ class ACPSessionPool:
                         agent=agent,
                         turn_ctx=turn_ctx,
                         additional_directories=additional_dirs,
+                        is_restart=replacing_existing or fallback_restart,
                     )
 
                 lock_acquired = False
@@ -1426,6 +1488,7 @@ class ACPSessionPool:
         resume_session_id: str | None = None,
         fork_session_id: str | None = None,
         additional_directories: Sequence[str] | None = None,
+        is_restart: bool = False,
     ) -> PooledACPSession:
         holder: dict[str, PooledACPSession | None] = {"pooled": None}
 
@@ -1562,6 +1625,10 @@ class ACPSessionPool:
         ]
         try:
             await acp.open(cwd=cwd)
+            with self._lock:
+                self._process_starts += 1
+                if is_restart:
+                    self._process_restarts += 1
             await acp.start_session(
                 cwd=cwd,
                 mcp_servers=mcp_servers,
@@ -1609,10 +1676,18 @@ class ACPSessionPool:
             acp.prepare_for_turn()
             if on_session_created is not None:
                 on_session_created(acp)
+            aux_pid: int | None = None
             try:
                 if acp._turn_cancelled or (cancel_check is not None and cancel_check()):
                     return TurnResult(stop_reason="cancelled", interrupted=True)
                 await acp.open(cwd=tmpdir)
+                proc = getattr(acp, "proc", None)
+                pid = getattr(proc, "pid", None)
+                with self._lock:
+                    self._process_starts += 1
+                    if isinstance(pid, int) and pid > 0:
+                        aux_pid = pid
+                        self._active_aux_pids.add(pid)
                 if acp._turn_cancelled or (cancel_check is not None and cancel_check()):
                     return TurnResult(stop_reason="cancelled", interrupted=True)
                 await acp.start_session(
@@ -1642,6 +1717,9 @@ class ACPSessionPool:
                     cancel_check=cancel_check,
                 )
             finally:
+                if aux_pid is not None:
+                    with self._lock:
+                        self._active_aux_pids.discard(aux_pid)
                 await acp.close()
                 # The aux session ran in this unique temp dir: drop its native agy files too.
                 await _acp_protocol.remove_throwaway_session_files(acp, tmpdir)
@@ -1713,9 +1791,73 @@ class ACPSessionPool:
         self._loop_thread.stop(timeout=5.0)
 
 
+def format_diagnostics_summary_dict(summary: Mapping[str, Any]) -> str:
+    """Format a read-only diagnostics dict as a compact one-line troubleshooting string."""
+    live = int(summary.get("live_sessions") or 0)
+    busy = int(summary.get("busy_sessions") or 0)
+    procs = int(summary.get("active_processes") or 0)
+    raw_pids = summary.get("active_pids") or ()
+    pids = [int(p) for p in raw_pids if isinstance(p, int) and not isinstance(p, bool) and p > 0]
+    turns = int(summary.get("total_turns") or 0)
+    starts = int(summary.get("process_starts") or 0)
+    restarts = int(summary.get("process_restarts") or 0)
+    raw_failures = summary.get("failures_by_category")
+    failures = (
+        {
+            str(k): int(v)
+            for k, v in sorted(raw_failures.items())
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0
+        }
+        if isinstance(raw_failures, Mapping)
+        else {}
+    )
+
+    live_part = f"{live} live ({busy} busy)" if busy else f"{live} live"
+    pid_part = f" [pids: {', '.join(str(p) for p in pids)}]" if pids else ""
+    parts = [
+        live_part,
+        f"{procs} {'proc' if procs == 1 else 'procs'}{pid_part}",
+        f"{turns} {'turn' if turns == 1 else 'turns'}",
+        f"{starts} {'start' if starts == 1 else 'starts'}",
+        f"{restarts} {'restart' if restarts == 1 else 'restarts'}",
+    ]
+    if failures:
+        fail_str = ", ".join(f"{k}={v}" for k, v in failures.items())
+        parts.append(f"failures: {fail_str}")
+    return "Pool: " + ", ".join(parts)
+
+
 _POOL_LOCK = threading.Lock()
 _SESSION_POOL: ACPSessionPool | None = None
 _ATEXIT_REGISTERED = False
+
+
+def peek_session_pool() -> ACPSessionPool | None:
+    """Return the singleton :class:`ACPSessionPool` if already created, without starting one."""
+    with _POOL_LOCK:
+        return _SESSION_POOL
+
+
+def get_diagnostics_summary() -> dict[str, Any]:
+    """Return a read-only, count-only diagnostics summary for the active session pool."""
+    pool = peek_session_pool()
+    if pool is None:
+        return {
+            "live_sessions": 0,
+            "busy_sessions": 0,
+            "active_processes": 0,
+            "active_pids": [],
+            "total_turns": 0,
+            "process_starts": 0,
+            "process_restarts": 0,
+            "failures_by_category": {},
+        }
+    return pool.diagnostics_summary()
+
+
+def format_diagnostics_summary() -> str:
+    """Return a compact one-line troubleshooting summary for the active session pool."""
+    return format_diagnostics_summary_dict(get_diagnostics_summary())
 
 
 def get_session_pool() -> ACPSessionPool:

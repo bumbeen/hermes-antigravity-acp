@@ -50,7 +50,23 @@ _API_ERROR_RE = re.compile(
 )
 # Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
 _STATUS_ERROR_RE = re.compile(r"(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): ([^\x00-\x1f\x7f-\x9f]+)")
-_QUOTA_EXHAUSTED_RE = re.compile(r"\breason:QUOTA_EXHAUSTED\b")
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"\breason:QUOTA_EXHAUSTED\b|third[- ]party quota reached",
+    re.IGNORECASE,
+)
+_QUOTA_STEP_TEXT_RE = re.compile(
+    r"\b(?:usage limit reached|you have reached your current quota)\b",
+    re.IGNORECASE,
+)
+_QUOTA_REPLY_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:#+\s*|\*\*?)?(?:usage limit reached\b|you have reached your current quota\b|"
+    r"(?:error:\s*)?third[- ]party quota reached\b))",
+    re.IGNORECASE,
+)
+_CONNECTION_LOST_REPLY_RE = re.compile(
+    r"^\s*Agent connection was lost and could not be re-established(?::\s*(.*)|\.\s*$|\s*$)",
+    re.IGNORECASE | re.DOTALL,
+)
 # Claude rejects a saved thinking block without a valid signature; it sits in the native
 # history, so every later prompt to that session fails the same way.
 _INVALID_THINKING_SIGNATURE_RE = re.compile(
@@ -106,7 +122,8 @@ class TurnFailure:
     """An upstream failure ``agy`` reported as a normal turn end.
 
     ``kind`` is one of ``quota_exhausted``, ``rate_limited``, ``server_error``,
-    ``invalid_thinking_signature``, ``transient_not_found`` or ``provider_error``.
+    ``connection_lost``, ``invalid_thinking_signature``, ``transient_not_found`` or
+    ``provider_error``.
     """
 
     kind: str
@@ -305,29 +322,77 @@ def _api_error(text: str) -> tuple[str, str, str] | None:
     return None
 
 
-def classify_turn_failure(stop_reason: str, step: LastStep | None) -> TurnFailure | None:
-    """The failure a settled turn hides, from its typed stop reason and last log step."""
-    refusal = (stop_reason or "").strip().lower() == "refusal"
-    error_text = step.payload_text if step is not None and step.step_type == ERROR_STEP_TYPE else None
-    # agy maps only the SDK's QUOTA_EXHAUSTED stop reason to ``refusal``.
-    if error_text is None and not refusal:
+def _connection_lost_failure(reply_text: str) -> TurnFailure | None:
+    if not reply_text:
         return None
-    text = error_text or ""
-    api_error = _api_error(text)
-    reset_after = _reset_after_seconds(text)
-    if refusal or _QUOTA_EXHAUSTED_RE.search(text):
-        reset = format_reset_delay(reset_after)
-        return TurnFailure(
-            kind="quota_exhausted",
-            message="Antigravity quota exhausted for this period"
-            + (f" (resets in {reset})" if reset else "")
-            + (" (stopReason=refusal)" if refusal else " (QUOTA_EXHAUSTED)"),
-            status_code=429,
-            retryable=False,
+    match = _CONNECTION_LOST_REPLY_RE.match(reply_text)
+    if not match:
+        return None
+    detail = _public_message(match.group(1) or "")
+    msg = "Antigravity agent connection was lost and could not be re-established" + (
+        f": {detail}" if detail else ""
+    )
+    return TurnFailure(
+        kind="connection_lost",
+        message=msg,
+        status_code=503,
+        retryable=True,
+        code="CONNECTION_LOST",
+        needs_fresh_session=True,
+    )
+
+
+def _quota_failure(
+    *,
+    reset_after: float | None,
+    refusal: bool,
+    code: str | None = None,
+) -> TurnFailure:
+    reset = format_reset_delay(reset_after)
+    return TurnFailure(
+        kind="quota_exhausted",
+        message="Antigravity quota exhausted for this period"
+        + (f" (resets in {reset})" if reset else "")
+        + (" (stopReason=refusal)" if refusal else " (QUOTA_EXHAUSTED)"),
+        status_code=429,
+        retryable=False,
+        code=code or "QUOTA_EXHAUSTED",
+        reset_after_seconds=reset_after,
+    )
+
+
+def classify_turn_failure(
+    stop_reason: str,
+    step: LastStep | None,
+    reply_text: str = "",
+) -> TurnFailure | None:
+    """The failure a settled turn hides, from its stop reason, last log step, and reply text.
+
+    Distinguishes quota refusals (step-17 quota/429 errors or quota refusal prefixes) from
+    ordinary content/safety ``refusal`` stops, and catches silent connection-loss replies
+    anchored at the start of the assistant text.
+    """
+    refusal = (stop_reason or "").strip().lower() == "refusal"
+    reply = reply_text if isinstance(reply_text, str) else ""
+    error_text = step.payload_text if step is not None and step.step_type == ERROR_STEP_TYPE else None
+
+    if error_text is None:
+        if refusal and _QUOTA_REPLY_PREFIX_RE.match(reply):
+            return _quota_failure(
+                reset_after=_reset_after_seconds(reply),
+                refusal=True,
+            )
+        return _connection_lost_failure(reply)
+
+    api_error = _api_error(error_text)
+    reset_after = _reset_after_seconds(error_text) or _reset_after_seconds(reply)
+    if _QUOTA_EXHAUSTED_RE.search(error_text) or _QUOTA_STEP_TEXT_RE.search(error_text):
+        return _quota_failure(
+            reset_after=reset_after,
+            refusal=refusal,
             code=(api_error[2] if api_error else None) or "QUOTA_EXHAUSTED",
-            reset_after_seconds=reset_after,
         )
-    if _INVALID_THINKING_SIGNATURE_RE.search(text):
+    if _INVALID_THINKING_SIGNATURE_RE.search(error_text):
         return TurnFailure(
             kind="invalid_thinking_signature",
             message=(
@@ -340,6 +405,11 @@ def classify_turn_failure(stop_reason: str, step: LastStep | None) -> TurnFailur
             needs_fresh_session=True,
         )
     if api_error is None:
+        if refusal and _QUOTA_REPLY_PREFIX_RE.match(reply):
+            return _quota_failure(reset_after=reset_after, refusal=True)
+        conn_lost = _connection_lost_failure(reply)
+        if conn_lost is not None:
+            return conn_lost
         return TurnFailure(
             kind="provider_error",
             message="Antigravity stopped this turn because of an upstream error",
@@ -350,6 +420,12 @@ def classify_turn_failure(stop_reason: str, step: LastStep | None) -> TurnFailur
     status_name = _public_message(status_name)[:_MAX_STATUS_NAME_CHARS].strip()
     public = _public_message(raw_message)
     if http_status == "429" or status_name == "RESOURCE_EXHAUSTED":
+        if refusal:
+            return _quota_failure(
+                reset_after=reset_after,
+                refusal=True,
+                code=status_name or "QUOTA_EXHAUSTED",
+            )
         reset = format_reset_delay(reset_after)
         return TurnFailure(
             kind="rate_limited",

@@ -11,15 +11,16 @@ Works across **Hermes Desktop**, **Ink TUI**, **CLI**, **Discord**, **Telegram**
 
 ---
 
-## Google Antigravity ToS Safety
+## Google Antigravity Terms & Acceptable-Use Alignment
 
-This plugin is designed to stay strictly within Google Antigravity's intended usage model:
+This plugin is built to work through the official Antigravity CLI rather than bypass it (this is a factual design summary, not legal advice — review Google's current Antigravity Terms, including Section 6 Acceptable Use, for your own account):
 
-- **Unmodified official CLI only:** Launches `agy acp` as a normal local subprocess using your existing OS user login (`agy login`).
-- **True persistent stateful ACP sessions:** Follows the standard `initialize` → `session/new` → `session/prompt` (and `session/resume`) lifecycle. Never fakes a stateless completions proxy or scrapes `<tool_call>` tags.
-- **No credential extraction or proxying:** Never reads, exports, relays, or intercepts Antigravity OAuth tokens, cookies, or refresh credentials. Strips unrelated API keys (`GEMINI_*`, `GOOGLE_*`, `OPENAI_*`, `ANTHROPIC_*`, etc.) from the spawned `agy` environment.
-- **Human-in-the-loop approval for ACP permission requests:** Under `default_mode: default` (the default) and `plan`, the plugin **never** auto-approves native `agy` tools (`run_command`, `write_file`, `edit_file`, etc.) — every permission request emitted by `agy` escalates through Hermes's interactive approval gate (`approval.gate.request_tool_approval`) using strictly one-time `allow_once` / `reject_once` picks. Note that `agy`'s own CLI permission rules/modes (`default_mode: accept-edits` or `auto`) and Hermes's `/yolo` or `approvals.mode` settings also apply.
-- **Single-user personal entitlement ownership:** Your Antigravity CLI login is a personal entitlement. When running Hermes messaging gateways (Discord, Telegram, Slack, WhatsApp), restrict access via `allowed_users` strictly to the account owner per Google's Antigravity terms — never share a personal Antigravity login across multiple users.
+- **Unmodified official CLI only:** Launches `agy acp` as a normal local subprocess using your existing OS user login (`agy login`), without modifying, patching, or replacing the official binary.
+- **Documented stateful ACP sessions:** Uses the standard `initialize` → `session/new` → `session/prompt` (and `session/resume` / `session/fork`) ACP lifecycle rather than scraping CLI output or emulating an unofficial stateless API proxy.
+- **No credential extraction or proxying:** Never reads, copies, exports, relays, or intercepts Antigravity OAuth tokens, cookies, or refresh credentials. Strips unrelated provider API keys (`GEMINI_*`, `GOOGLE_*`, `OPENAI_*`, `ANTHROPIC_*`, etc.) from the spawned `agy` environment.
+- **`--agent` hard-blocked:** Passing `--agent` or `--agent=...` (via `HERMES_ANTIGRAVITY_ACP_ARGS` or custom CLI args) is rejected up front because it triggers 4× quota billing and carries Terms risk.
+- **Human-in-the-loop approval for ACP permission requests:** Under `default_mode: default` (the default) and `plan`, the plugin **never** auto-approves native `agy` tools (`run_command`, `write_file`, `edit_file`, etc.) — every permission request emitted by `agy` escalates through Hermes's interactive approval gate (`approval.gate.request_tool_approval`) using strictly one-time `allow_once` / `reject_once` picks. Note that `agy >= 1.5.30` also honors saved allow/deny/ask permission rules in your Antigravity `settings.json` before escalating prompts to Hermes, and `default_mode: accept-edits` / `auto` plus Hermes's `/yolo` or `approvals.mode` settings still apply.
+- **Personal single-user access only:** Your Antigravity CLI login is a personal entitlement. When running Hermes messaging gateways (Discord, Telegram, Slack, WhatsApp), restrict access via `allowed_users` strictly to the account owner — do not share, resell, or redistribute a personal Antigravity login across multiple users.
 - **Opt-in auxiliary calls & billing transparency:** `allow_aux_calls` defaults to `false` (opt-in) so background title/summary tasks fall back to Hermes's configured auxiliary provider unless explicitly enabled. Hermes reports Antigravity usage as subscription-included (`$0` / `included`), though Google AI plan overage credits may apply if enabled on your Google account.
 
 ---
@@ -45,8 +46,6 @@ hermes plugins install --enable /path/to/hermes-antigravity-acp
 # or from a git repository:
 hermes plugins install --enable https://github.com/bumbeen/hermes-antigravity-acp
 ```
-
-Or drop/symlink the repository into `~/.hermes/plugins/model-providers/antigravity-acp`.
 
 ---
 
@@ -176,7 +175,7 @@ plugins:
 - **Subscription-included cost & `/usage`:** Reports Antigravity usage as subscription-included (`$0` / `included` in Hermes) and integrates with Hermes `/usage` to display your active Antigravity plan, CLI version, and available model count. Note that Google AI plan overage credits may still apply on your Google account if you have overage credits enabled.
 - **Real 5-hour & weekly quota bars:** `/usage` shows each model group's 5-hour and weekly plan quota (percent left and reset time) from the official, read-only `agy usage --json` command (zero inference, cached for 60 seconds). With a custom `gemini_dir`, quota is skipped rather than shown for the wrong account, since `agy usage` always reports the default login.
 - **Plan-limit exhaustion:** When a turn fails and `agy usage --json` shows the active model's quota group used up, Hermes reports a plan-limit error with the reset time and skips provider fallback, so the turn is never silently moved to another (possibly paid API) provider. The message suggests a `/model` from the other model group when it still has quota.
-- **Hidden upstream failures:** `agy` signals spent quota as `stopReason: "refusal"` (not a safety refusal) and reports upstream API errors as a normal reply. The plugin treats `refusal` as a plan limit (no provider fallback) and, after each turn, reads only the newest step of that session's own local log (`antigravity-cli/conversations/<session>.db`, strictly read-only, links refused, silently skipped if unreadable): `QUOTA_EXHAUSTED` becomes a plan limit, 429/`RESOURCE_EXHAUSTED` a rate limit, 5xx and a 404 after the reply started a retryable error, and Claude's `INVALID_THINKING_SIGNATURE` drops the broken session (and its resume record) so the retry starts fresh.
+- **Hidden upstream failures, refusal accuracy & truncation warnings:** Quota refusals (`stopReason: "refusal"` paired with a quota/429 step error or a quota refusal prefix such as `"Usage Limit Reached"`, `"You have reached your current quota"`, or `"third-party quota reached"`) are treated as plan limits (no provider fallback), while ordinary content/safety refusals pass through cleanly as `content_filter`. Silent connection-loss replies anchored at the start of the assistant text (`"Agent connection was lost and could not be re-established:"`) are caught as retryable errors instead of normal replies. After each turn, the plugin also reads only the newest step of that session's own local log (`antigravity-cli/conversations/<session>.db`, strictly read-only, links refused, silently skipped if unreadable): `QUOTA_EXHAUSTED` and `"third-party quota reached"` become plan limits, 429/`RESOURCE_EXHAUSTED` a rate limit, 5xx and a 404 after the reply started a retryable error, and Claude's `INVALID_THINKING_SIGNATURE` drops the broken session (and its resume record) so the retry starts fresh. When `agy` emits a message truncation notice (e.g., `"Your message was truncated ... N bytes"` or `<truncated N bytes>`), a warning is logged.
 
 ### Cross-Platform Support & Resilience (Linux, macOS, Windows)
 - **Desktop GUI binary discovery & Windows `.cmd` support:** Automatically discovers `agy` across common macOS, Linux, and Windows GUI install paths (Homebrew, mise, npm, bun, Volta, asdf, Scoop, WinGet, `~/.hermes/bin`), expands `$VAR`/`%VAR%` paths, prefers Windows `.exe`/`.cmd`/`.bat` executables over extensionless POSIX shims, wraps `.cmd`/`.bat` shims via `cmd.exe`, and cleans up full Windows child process trees (`taskkill /T`).
@@ -203,7 +202,7 @@ Thinking levels follow the selected model, as `agy` advertises them for that mod
 | Gemini 4 Carbon, Claude Opus, Claude Sonnet | `low`, `medium`, `high` |
 | Orchestrator models (`gemini-pro-orchestrator-*`) | no thinking control |
 
-- A level the model does not support steps down to the nearest one it does (`xhigh` on Opus runs at `high`); on models with no thinking control the level is ignored.
+- A level the model does not support steps down to the nearest one it does (`xhigh` on Opus runs at `high`); on models with no thinking control the level is ignored. If `agy` rejects a requested thinking level (for example with a JSON-RPC `-32602` invalid-param error), the plugin logs a warning and falls back to the model's default reasoning effort rather than failing the turn.
 - `/reasoning none` (reasoning disabled) lowers the session to the model's lowest supported level; Antigravity has no "off" setting.
 - Leaving reasoning unset keeps the session's current level.
 
@@ -217,7 +216,7 @@ Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
 - Use **`extra_mcp_servers`** only for small, credential-free local stdio or unauthenticated HTTP MCP servers you want attached directly to `agy acp`. Any `extra_mcp_servers` entry containing credential-bearing HTTP headers (`Authorization`, `Cookie`, `X-Api-Key`, etc.), URL userinfo (`https://user:pass@...`), or secret/provider environment variables (`GEMINI_*`, `GOOGLE_*`, `OPENAI_*`, `ANTHROPIC_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, etc.) is skipped with a warning directing you to `bridged_mcp_servers` / `bridge_all_hermes_mcp`. Servers listed in `extra_mcp_servers` are automatically excluded from the lazy bridge so they are never double-exposed. Note that Hermes `tools.include` / `tools.exclude` filters do not apply to directly attached `extra_mcp_servers`; keep servers on the lazy bridge when tool filtering or authentication is needed.
 
 ### Approval Policy
-- **Native `agy` tools** (`run_command`, `write_file`, `edit_file`, etc.) escalate every permission request emitted by `agy` through Hermes's approval gate under `default_mode: default` and `plan` — the plugin never auto-approves native tools and only selects one-time `allow_once` / `reject_once` options (cancelling if none are offered). Note that `agy`'s own CLI permission rules/modes (`accept-edits`, `auto`) and Hermes's `/yolo` or `approvals.mode: off` also apply (live per tool call). `default_mode: auto` lets `agy` approve its own native tools directly without ever consulting Hermes's approval gate or command guards, so keep the default `default` mode if you want Hermes to gate native tool approvals.
+- **Native `agy` tools** (`run_command`, `write_file`, `edit_file`, etc.) escalate every permission request emitted by `agy` through Hermes's approval gate under `default_mode: default` and `plan` — the plugin never auto-approves native tools and only selects one-time `allow_once` / `reject_once` options (cancelling if none are offered). Note that `agy >= 1.5.30` honors saved allow/deny/ask permission rules in your Antigravity `settings.json` before escalating prompts to Hermes, and `default_mode: accept-edits` / `auto` plus Hermes's `/yolo` or `approvals.mode: off` also apply (live per tool call). `default_mode: auto` lets `agy` approve its own native tools directly without ever consulting Hermes's approval gate or command guards, so keep the default `default` mode if you want Hermes to gate native tool approvals.
 - **Hermes command guards on shell requests:** Every `execute` permission request is first checked against Hermes's non-bypassable command floor (hardline blocks, the `sudo -S` guard, and your `approvals.deny` rules), so `/yolo` and `approvals.mode: off` can never approve a command Hermes would refuse. A guard error, or a shell request with no readable command while approvals are bypassed, is refused.
 - **Grant scopes & visibility:** Native shell/execute approval prompts display the full redacted command and working directory (`cwd`); a request too long to show in full (over 4096 characters) is refused rather than truncated. Grants are scoped per command, arguments, and `cwd` so distinct commands or directories never share a grant key. Edit/write and MCP tools are scoped per-tool.
 - **Bridged Hermes MCP tools** auto-approve when `auto_approve_mcp: true`, except tools listed in `ask_tools` (default: `["computer_use", "browser_vault", "manage_catalog", "discord_admin"]`).
@@ -227,7 +226,7 @@ Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
 
 ### Environment Overrides
 - `HERMES_ANTIGRAVITY_ACP_COMMAND` or `AGY_COMMAND`: override the `agy` executable path.
-- `HERMES_ANTIGRAVITY_ACP_ARGS`: extra CLI arguments passed to `agy acp` (shell-split).
+- `HERMES_ANTIGRAVITY_ACP_ARGS`: extra CLI arguments passed to `agy acp` (shell-split). `--agent` and `--agent=...` are hard-blocked (disallowed due to 4× quota billing and Google Antigravity Terms risk).
 
 ---
 
@@ -236,6 +235,7 @@ Antigravity CLI enforces a **127-tool cap** across all attached MCP servers:
 - **`Antigravity CLI (agy) was not found`:** Ensure `agy` is installed and on `PATH`, or set `plugins.entries.antigravity-acp.settings.binary` / `HERMES_ANTIGRAVITY_ACP_COMMAND` (environment variables such as `%APPDATA%\npm\agy.cmd` and `$HOME/.local/bin/agy` are supported).
 - **`Antigravity CLI is installed but not signed in`:** Run `hermes auth add antigravity-acp` (or `agy login`) as the same OS user running Hermes.
 - **Session pool full:** Raise `max_concurrent_sessions` if you run many simultaneous chats, or wait for active turns to finish (idle sessions are evicted automatically).
+- **Pool diagnostics:** `/usage` and `hermes auth status antigravity-acp` include a compact, count-only pool diagnostics summary (live sessions, active processes/PIDs, total turns, process starts/restarts, and failure counts by category — zero session IDs, prompts, or credentials).
 - **Auxiliary calls (titles/summaries):** `allow_aux_calls` defaults to `false` (opt-in) so background title and summary tasks fall back to Hermes's configured auxiliary provider. Set `allow_aux_calls: true` (and optionally `aux_model: gemini-4-hydrogen`) only if you want Antigravity to run auxiliary tasks (note that Google AI plan overage credits may apply if enabled on your account).
 
 ---
