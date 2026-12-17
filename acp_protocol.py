@@ -19,6 +19,7 @@ from urllib import parse as urllib_parse
 
 try:
     from . import agy_session_db as _session_db
+    from . import quota as _quota
     from .config import (
         PLUGIN_VERSION,
         REASONING_EFFORTS,
@@ -35,6 +36,7 @@ try:
     )
 except ImportError:
     import agy_session_db as _session_db
+    import quota as _quota
     from config import (
         PLUGIN_VERSION,
         REASONING_EFFORTS,
@@ -297,7 +299,7 @@ _MCP_CALL_TOOL_NAMES: frozenset[str] = frozenset({"call_mcp_tool", "mcp_call", "
 # Shell output tail window redacted before the preview is sliced to its budget.
 _SHELL_REDACT_WINDOW = 4096
 
-_TRUNCATION_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+_TRUNCATION_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _TRUNCATION_MESSAGE_LINE_RE = re.compile(
     r"^\s*(?:[\[\(\*>\s]|note:\s*|warning:\s*)*"
     r"your message was truncated\b[^\n]{0,120}?\b(\d[\d,]*)\s+bytes?\b[^\n]{0,40}$",
@@ -313,30 +315,46 @@ _TRUNCATION_ATTACHED_TAG_RE = re.compile(
 )
 
 
-def detect_truncation_notice(text: str) -> str | None:
+def detect_truncation_notice(text: str, *, include_tag_markers: bool = False) -> str | None:
     """Return a short truncation notice summary when *text* contains an ``agy`` truncation notice.
 
-    Matches standalone notice lines (skipping fenced code blocks) such as
-    ``"Your message was truncated ... N bytes"`` or ``<truncated N bytes>``, and
-    buffer-attached trailing ``<truncated N bytes>`` markers while avoiding false positives
-    on ordinary prose discussing truncation.
+    Tracks CommonMark fenced code blocks (a fence of ``N >= 3`` backticks/tildes only closes on a
+    matching line of ``>= N`` identical characters) so code examples never trigger false positives.
+    Set ``include_tag_markers=True`` for ``user_message_chunk`` payloads where ``<truncated N bytes>``
+    markers indicate actual user-message clipping; leave ``False`` for assistant replies so models
+    quoting tool-output ``<truncated N bytes>`` lines do not trigger noisy warnings.
     """
     if not isinstance(text, str) or not text or "truncated" not in text.lower():
         return None
-    in_fence = False
+    fence_char: str | None = None
+    fence_len = 0
     for line in text.splitlines():
-        if _TRUNCATION_FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        if fence_char is None:
+            open_match = _TRUNCATION_FENCE_OPEN_RE.match(line)
+            if open_match:
+                marker, rest = open_match.group(1), open_match.group(2)
+                # CommonMark: a backtick info string cannot contain backticks (inline code line).
+                if marker[0] == "~" or "`" not in rest:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+        else:
+            stripped = line.strip()
+            if (
+                len(stripped) >= fence_len
+                and set(stripped) == {fence_char}
+            ):
+                fence_char = None
+                fence_len = 0
             continue
         match = _TRUNCATION_MESSAGE_LINE_RE.match(line)
         if match:
             return f"message truncated ({match.group(1)} bytes)"
-        match = _TRUNCATION_TAG_LINE_RE.match(line)
-        if match:
-            return f"<truncated {match.group(1)} bytes>"
-    if not in_fence:
+        if include_tag_markers:
+            match = _TRUNCATION_TAG_LINE_RE.match(line)
+            if match:
+                return f"<truncated {match.group(1)} bytes>"
+    if include_tag_markers and fence_char is None:
         tail = text.rstrip()
         if tail.endswith(">"):
             last_line = tail.rsplit("\n", 1)[-1]
@@ -344,6 +362,43 @@ def detect_truncation_notice(text: str) -> str | None:
             if match:
                 return f"<truncated {match.group(1)} bytes>"
     return None
+
+
+def _check_refusal_quota_exhausted(
+    binary: str,
+    settings: PluginSettings,
+    model: str | None,
+) -> tuple[bool, float | None]:
+    """Cross-check live/cached quota when ``stopReason=refusal`` lacks explicit quota text/DB evidence."""
+    try:
+        snapshot = _quota.fetch_quota_snapshot(
+            command=binary,
+            settings=settings,
+            timeout=5.0,
+            max_age=15.0,
+        )
+    except Exception:
+        return False, None
+    if snapshot is None:
+        return False, None
+    active_model = (model or "").strip() or (settings.default_model or "").strip()
+    group = _quota.find_group_for_model(snapshot, active_model) if active_model else None
+    if group is None:
+        if snapshot.groups and all(g.exhausted for g in snapshot.groups):
+            group = snapshot.groups[0]
+        else:
+            return False, None
+    if not group.exhausted:
+        return False, None
+    reset_after: float | None = None
+    blocking = group.blocking_bucket()
+    if blocking is not None and blocking.reset_time is not None:
+        from datetime import UTC, datetime
+
+        delta = (blocking.reset_time - datetime.now(UTC)).total_seconds()
+        if delta > 0:
+            reset_after = delta
+    return True, reset_after
 
 
 def _is_rejected_thinking_error(exc: ACPError, *, is_alive: bool) -> bool:
@@ -1704,7 +1759,7 @@ class ACPSession:
             if isinstance(content, Mapping) and content.get("type") == "text":
                 text = content.get("text")
                 if isinstance(text, str) and text and not turn.truncation_warned:
-                    notice = detect_truncation_notice(text)
+                    notice = detect_truncation_notice(text, include_tag_markers=True)
                     if notice is not None:
                         turn.truncation_warned = True
                         logger.warning("antigravity-acp: agy reported message truncation (%s)", notice)
@@ -2396,7 +2451,7 @@ class ACPSession:
             if _is_rejected_thinking_error(exc, is_alive=self.is_alive):
                 logger.warning(
                     "antigravity-acp: agy rejected thinking level %r for model %r (%s); "
-                    "falling back to model's default reasoning effort",
+                    "keeping the session's current/default reasoning effort",
                     effective_thinking,
                     self.selected_model or model or "",
                     exc,
@@ -2659,6 +2714,21 @@ class ACPSession:
                     with suppress(Exception):
                         step = await asyncio.to_thread(_session_db.read_last_step, log_mark)
                 failure = _session_db.classify_turn_failure(stop_reason, step, reply_text=segment_text)
+                if failure is None and stop_reason.strip().lower() == "refusal":
+                    exhausted, reset_after = await asyncio.to_thread(
+                        _check_refusal_quota_exhausted,
+                        self.binary,
+                        self.settings,
+                        self.selected_model,
+                    )
+                    if exhausted:
+                        failure = _session_db.classify_turn_failure(
+                            stop_reason,
+                            step,
+                            reply_text=segment_text,
+                            quota_exhausted_hint=True,
+                            quota_reset_after_seconds=reset_after,
+                        )
                 if failure is not None:
                     logger.warning(
                         "antigravity-acp: agy ended the turn on an upstream failure (%s, stopReason=%s)",

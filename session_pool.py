@@ -1792,12 +1792,10 @@ class ACPSessionPool:
 
 
 def format_diagnostics_summary_dict(summary: Mapping[str, Any]) -> str:
-    """Format a read-only diagnostics dict as a compact one-line troubleshooting string."""
+    """Format a read-only diagnostics dict as a compact, count-only one-line summary (no PIDs)."""
     live = int(summary.get("live_sessions") or 0)
     busy = int(summary.get("busy_sessions") or 0)
     procs = int(summary.get("active_processes") or 0)
-    raw_pids = summary.get("active_pids") or ()
-    pids = [int(p) for p in raw_pids if isinstance(p, int) and not isinstance(p, bool) and p > 0]
     turns = int(summary.get("total_turns") or 0)
     starts = int(summary.get("process_starts") or 0)
     restarts = int(summary.get("process_restarts") or 0)
@@ -1813,10 +1811,9 @@ def format_diagnostics_summary_dict(summary: Mapping[str, Any]) -> str:
     )
 
     live_part = f"{live} live ({busy} busy)" if busy else f"{live} live"
-    pid_part = f" [pids: {', '.join(str(p) for p in pids)}]" if pids else ""
     parts = [
         live_part,
-        f"{procs} {'proc' if procs == 1 else 'procs'}{pid_part}",
+        f"{procs} {'proc' if procs == 1 else 'procs'}",
         f"{turns} {'turn' if turns == 1 else 'turns'}",
         f"{starts} {'start' if starts == 1 else 'starts'}",
         f"{restarts} {'restart' if restarts == 1 else 'restarts'}",

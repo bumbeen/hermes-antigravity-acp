@@ -143,12 +143,6 @@ def unregister_live_pid(pid: int | None) -> None:
             _LIVE_PIDS.discard(pid)
 
 
-def list_live_pids() -> tuple[int, ...]:
-    """Return a sorted read-only snapshot of currently tracked live ``agy`` PIDs."""
-    with _LIVE_LOCK:
-        return tuple(sorted(_LIVE_PIDS))
-
-
 def _is_stripped_env_key(key: str) -> bool:
     upper = key.upper()
     if upper in _STRIPPED_ENV_KEYS:

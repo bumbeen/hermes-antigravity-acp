@@ -563,12 +563,41 @@ class FakeAgyServer:
         if "@@safety_refusal" in text:
             await self._finish(sid, rid, "I'm sorry, I cannot assist with that request.", stop="refusal")
             return True
+        if "@@refusal_partial" in text:
+            await self._finish(sid, rid, "Partial ", stop="refusal")
+            return True
+        if "@@refusal_5h" in text:
+            await self._finish(
+                sid,
+                rid,
+                "5-hour third-party usage limit reached. Resets in 2h15m.",
+                stop="refusal",
+            )
+            return True
         if "@@refusal" in text:
             await self._finish(
                 sid,
                 rid,
                 "Usage Limit Reached: You have reached your current quota for this period.",
                 stop="refusal",
+            )
+            return True
+        if "@@user_chunk_truncated" in text:
+            await self.send_update(
+                sid,
+                {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "prompt... <truncated 2048 bytes>"},
+                },
+            )
+            await self._finish(sid, rid, "Got it.")
+            return True
+        if "@@quote_truncated_tag" in text:
+            await self._finish(
+                sid,
+                rid,
+                "The tool output contained:\n<truncated 4096 bytes>\nSo I summarized the tail.",
+                stop="end_turn",
             )
             return True
         if "@@connection_lost" in text:

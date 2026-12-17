@@ -621,7 +621,6 @@ def antigravity_auth_handler(action: str, args: Any) -> bool:
                 print(f"  plan: {status['plan']}")
             if binary:
                 print(f"  command: {binary}")
-            print(f"  pool: {format_diagnostics_summary().removeprefix('Pool: ')}")
             return True
         print(f"{_config.PROVIDER_ID}: logged out")
         print(f"  {status.get('detail') or _LOGIN_HINT}")

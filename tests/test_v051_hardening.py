@@ -11,11 +11,15 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import logging
 from pathlib import Path
+import shlex
+import stat
 import sys
 from types import SimpleNamespace
 from typing import Any
+import uuid
 
 import pytest
 
@@ -24,6 +28,7 @@ import agy_session_db
 import client as acp_client_mod
 import config as plugin_config
 import process_supervisor
+import quota as quota_mod
 import session_pool as pool_mod
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -160,6 +165,10 @@ class TestRefusalAndSilentDisconnect:
         "reply_prefix",
         [
             "Usage Limit Reached: please try again later.",
+            "5-hour usage limit reached",
+            "5-hour third-party usage limit reached. Resets in 2h15m.",
+            "Weekly third-party usage limit reached",
+            "Partial answer before limit...\n\n5-hour usage limit reached",
             "You have reached your current quota for Claude models. Resets in 15m.",
             "Third-party quota reached for this period.",
             "  **Usage Limit Reached**\nTry later.",
@@ -171,6 +180,87 @@ class TestRefusalAndSilentDisconnect:
         assert failure.kind == "quota_exhausted"
         assert failure.status_code == 429
         assert failure.retryable is False
+
+    def test_five_hour_quota_refusal_end_to_end_never_settles_as_content_filter(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake = make_fake_agy(name="agy-refusal-5h")
+        with pytest.raises(acp_protocol.AntigravityTurnOutcomeError) as exc_info:
+            _run_stream_turn(fake, monkeypatch, "@@refusal_5h", session_id="ref-5h")
+        assert exc_info.value.agy_outcome == "quota_exhausted"
+        assert exc_info.value.reset_after_seconds == 8100.0
+        verdict = _load_plugin_init().classify_api_error(exc_info.value, model=MODEL)
+        assert verdict is not None
+        assert verdict["reason"] == "billing"
+        assert verdict["should_fallback"] is False
+
+    def test_partial_text_refusal_cross_checks_quota_and_blocks_fallback(
+        self,
+        make_fake_agy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        quota_mod.clear_quota_cache()
+        fake = make_fake_agy(name="agy-refusal-partial")
+
+        def _wrap_with_quota(remaining: float) -> dict[str, Any]:
+            root = tmp_path / f"agy-q-{uuid.uuid4().hex[:6]}"
+            root.mkdir()
+            payload = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-5h",
+                                        "name": "Five Hour Limit Remaining",
+                                        "window": "5h",
+                                        "remaining_fraction": remaining,
+                                        "reset_time": "2099-01-01T00:00:00Z",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+            pf = root / "usage.json"
+            pf.write_text(json.dumps(payload), encoding="utf-8")
+            script = (
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "usage" ]; then\n'
+                f"  cat {shlex.quote(str(pf))}\n"
+                "  exit 0\n"
+                "fi\n"
+                f'exec {shlex.quote(str(fake["binary"]))} "$@"\n'
+            )
+            wrapper = root / "agy"
+            wrapper.write_text(script, encoding="utf-8")
+            wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+            return {"binary": str(wrapper)}
+
+        # Exhausted quota + partial text + stopReason=refusal -> quota_exhausted (no fallback).
+        exhausted_agy = _wrap_with_quota(0.0)
+        with pytest.raises(acp_protocol.AntigravityTurnOutcomeError) as exc_info:
+            _run_stream_turn(exhausted_agy, monkeypatch, "@@refusal_partial", session_id="ref-part-0")
+        assert exc_info.value.agy_outcome == "quota_exhausted"
+        assert exc_info.value.retryable is False
+        verdict = _load_plugin_init().classify_api_error(exc_info.value, model=MODEL)
+        assert verdict is not None
+        assert verdict["reason"] == "billing" and verdict["should_fallback"] is False
+
+        # Healthy quota + genuine safety refusal -> settles as content_filter.
+        quota_mod.clear_quota_cache()
+        healthy_agy = _wrap_with_quota(0.75)
+        resp = _run_stream_turn(healthy_agy, monkeypatch, "@@safety_refusal", session_id="ref-safe-ok")
+        assert resp.choices[0].finish_reason == "content_filter"
 
     def test_non_quota_refusal_and_step17_variants(self) -> None:
         # Plain content/safety refusal without step-17 -> None (handled as content_filter).
@@ -293,7 +383,7 @@ class TestSoftFallbackRejectedThinking:
         assert "thinking=medium" in resp.choices[0].message.content
         assert ": say ok" in resp.choices[0].message.content
         assert any(
-            "rejected thinking level" in rec.getMessage() and "default reasoning effort" in rec.getMessage()
+            "rejected thinking level" in rec.getMessage() and "current/default reasoning effort" in rec.getMessage()
             for rec in caplog.records
         )
 
@@ -321,36 +411,48 @@ class TestSoftFallbackRejectedThinking:
 
 class TestTruncationNoticeDetection:
     @pytest.mark.parametrize(
-        ("text", "expected_substr"),
+        ("text", "include_tags", "expected_substr"),
         [
-            ("Your message was truncated to fit context (4096 bytes removed).\nAnswer here.", "4096 bytes"),
-            ("[Your message was truncated, omitting 12,345 bytes]", "12,345 bytes"),
-            ("Note: your message was truncated by 512 bytes.", "512 bytes"),
-            ("<truncated 4096 bytes>", "4096 bytes"),
-            ("Long output line\n<truncated 8,192 bytes>\n", "8,192 bytes"),
-            ("partial output... <truncated 2048 bytes>", "2048 bytes"),
-            ("partial output<truncated 1024 bytes>", "1024 bytes"),
+            ("Your message was truncated to fit context (4096 bytes removed).\nAnswer here.", False, "4096 bytes"),
+            ("[Your message was truncated, omitting 12,345 bytes]", False, "12,345 bytes"),
+            ("Note: your message was truncated by 512 bytes.", False, "512 bytes"),
+            ("```inline``` code\nYour message was truncated (256 bytes)", False, "256 bytes"),
+            ("<truncated 4096 bytes>", True, "4096 bytes"),
+            ("Long output line\n<truncated 8,192 bytes>\n", True, "8,192 bytes"),
+            ("partial output... <truncated 2048 bytes>", True, "2048 bytes"),
+            ("partial output<truncated 1024 bytes>", True, "1024 bytes"),
         ],
     )
-    def test_detects_genuine_truncation_notices(self, text: str, expected_substr: str) -> None:
-        notice = acp_protocol.detect_truncation_notice(text)
+    def test_detects_genuine_truncation_notices(
+        self,
+        text: str,
+        include_tags: bool,
+        expected_substr: str,
+    ) -> None:
+        notice = acp_protocol.detect_truncation_notice(text, include_tag_markers=include_tags)
         assert notice is not None and expected_substr in notice
 
     @pytest.mark.parametrize(
-        "prose",
+        ("prose", "include_tags"),
         [
-            "Normal reply with no truncation at all.",
-            'The bug report said "your message was truncated by 4096 bytes" when pasting logs.',
-            "When output is huge, agy prints <truncated 4096 bytes> to signal clipping.",
-            "When output is huge, agy prints `<truncated 4096 bytes>`",
-            "When output is long, agy appends <truncated 4096 bytes>",
-            "Example:\n```\n<truncated 4096 bytes>\nYour message was truncated (100 bytes)\n```\nDone.",
+            ("Normal reply with no truncation at all.", True),
+            ('The bug report said "your message was truncated by 4096 bytes" when pasting logs.', True),
+            ("When output is huge, agy prints <truncated 4096 bytes> to signal clipping.", True),
+            ("When output is huge, agy prints `<truncated 4096 bytes>`", True),
+            ("When output is long, agy appends <truncated 4096 bytes>", True),
+            ("Example:\n```\n<truncated 4096 bytes>\nYour message was truncated (100 bytes)\n```\nDone.", True),
+            # Nested 4-backtick fence wrapping 3-backtick inner fence stays fenced.
+            ("````md\n```\nYour message was truncated (100 bytes)\n```\nYour message was truncated (200 bytes)\n````", False),
+            # Tilde fence does not close on backticks.
+            ("~~~~\n```\nYour message was truncated (300 bytes)\n~~~~", False),
+            # Assistant reply quoting a tool's standalone <truncated N bytes> line does not false-positive.
+            ("The tool output had:\n<truncated 4096 bytes>\nSo I read the tail.", False),
         ],
     )
-    def test_avoids_false_positives_on_ordinary_prose(self, prose: str) -> None:
-        assert acp_protocol.detect_truncation_notice(prose) is None
+    def test_avoids_false_positives_on_ordinary_prose(self, prose: str, include_tags: bool) -> None:
+        assert acp_protocol.detect_truncation_notice(prose, include_tag_markers=include_tags) is None
 
-    def test_truncation_notice_logs_warning_once_during_turn(
+    def test_truncation_notice_logs_warning_once_during_turn_and_ignores_quoted_tool_tag(
         self,
         make_fake_agy: Any,
         monkeypatch: pytest.MonkeyPatch,
@@ -363,6 +465,20 @@ class TestTruncationNoticeDetection:
         warnings = [r for r in caplog.records if "message truncation" in r.getMessage()]
         assert len(warnings) == 1
         assert "4096 bytes" in warnings[0].getMessage()
+
+        # user_message_chunk carrying <truncated N bytes> warns cleanly.
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=acp_protocol.logger.name):
+            _run_stream_turn(fake, monkeypatch, "@@user_chunk_truncated", session_id="trunc-user")
+        user_warnings = [r for r in caplog.records if "message truncation" in r.getMessage()]
+        assert len(user_warnings) == 1
+        assert "2048 bytes" in user_warnings[0].getMessage()
+
+        # Assistant reply quoting a tool's <truncated N bytes> marker produces zero warnings.
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=acp_protocol.logger.name):
+            _run_stream_turn(fake, monkeypatch, "@@quote_truncated_tag", session_id="trunc-quote")
+        assert not [r for r in caplog.records if "message truncation" in r.getMessage()]
 
 
 # ── 5. Compact read-only pool diagnostics summary ────────────────────────────
@@ -398,10 +514,17 @@ class TestPoolDiagnosticsSummary:
             assert after_one["busy_sessions"] == 0
             assert after_one["active_processes"] == 1
             assert len(after_one["active_pids"]) == 1
+            live_pid = after_one["active_pids"][0]
             assert after_one["total_turns"] == 1
             assert after_one["process_starts"] == 1
             assert after_one["process_restarts"] == 0
             assert after_one["failures_by_category"] == {}
+
+            # Formatted /usage summary is strictly count-only (never prints host PIDs).
+            formatted_live = pool.format_diagnostics_summary()
+            assert "1 live" in formatted_live and "1 proc" in formatted_live
+            assert "pids" not in formatted_live.lower()
+            assert str(live_pid) not in formatted_live
 
             # Mutating returned snapshot cannot corrupt pool internals.
             after_one["active_pids"].append(999999)
@@ -454,8 +577,11 @@ class TestPoolDiagnosticsSummary:
         mod.clear_probe_cache()
         usage = mod.profile.fetch_account_usage()
         assert usage is not None
-        assert any(line.startswith("Pool: ") for line in usage.details)
+        pool_lines = [line for line in usage.details if line.startswith("Pool: ")]
+        assert len(pool_lines) == 1
+        assert "pids" not in pool_lines[0].lower()
 
+        # Short-lived CLI `hermes auth status` must NOT print a misleading always-zero pool line.
         assert mod.antigravity_auth_handler("status", SimpleNamespace()) is True
         out = capsys.readouterr().out
-        assert "pool:" in out
+        assert "pool:" not in out.lower()

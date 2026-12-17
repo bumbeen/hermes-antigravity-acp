@@ -51,16 +51,22 @@ _API_ERROR_RE = re.compile(
 # Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
 _STATUS_ERROR_RE = re.compile(r"(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): ([^\x00-\x1f\x7f-\x9f]+)")
 _QUOTA_EXHAUSTED_RE = re.compile(
-    r"\breason:QUOTA_EXHAUSTED\b|third[- ]party quota reached",
+    r"\breason:QUOTA_EXHAUSTED\b|third[- ]party quota reached|"
+    r"(?:\b\d+-hour\s+|\bweekly\s+|\bdaily\s+)?(?:third[- ]party\s+)?usage limit reached\b",
     re.IGNORECASE,
 )
 _QUOTA_STEP_TEXT_RE = re.compile(
-    r"\b(?:usage limit reached|you have reached your current quota)\b",
+    r"\b(?:usage limit reached|you have reached your (?:current quota|usage limit)|"
+    r"quota (?:limit reached|exhausted))\b",
     re.IGNORECASE,
 )
-_QUOTA_REPLY_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:#+\s*|\*\*?)?(?:usage limit reached\b|you have reached your current quota\b|"
-    r"(?:error:\s*)?third[- ]party quota reached\b))",
+# Quota refusal messages emitted by live agy (including 1.5.32's "5-hour usage limit reached"
+# and "5-hour third-party usage limit reached", which may follow partial text on refusal).
+_QUOTA_REPLY_RE = re.compile(
+    r"(?:\b(?:\d+-hour|weekly|daily)\s+(?:third[- ]party\s+)?usage limit reached\b"
+    r"|\bthird[- ]party quota reached\b"
+    r"|\byou have reached your (?:current quota|usage limit)\b"
+    r"|(?:^|\n)\s*(?:(?:#+\s*|\*\*?)?(?:error:\s*)?(?:usage limit reached\b|quota (?:limit reached|exhausted)\b)))",
     re.IGNORECASE,
 )
 _CONNECTION_LOST_REPLY_RE = re.compile(
@@ -365,27 +371,34 @@ def classify_turn_failure(
     stop_reason: str,
     step: LastStep | None,
     reply_text: str = "",
+    *,
+    quota_exhausted_hint: bool = False,
+    quota_reset_after_seconds: float | None = None,
 ) -> TurnFailure | None:
     """The failure a settled turn hides, from its stop reason, last log step, and reply text.
 
-    Distinguishes quota refusals (step-17 quota/429 errors or quota refusal prefixes) from
-    ordinary content/safety ``refusal`` stops, and catches silent connection-loss replies
-    anchored at the start of the assistant text.
+    Distinguishes quota refusals (step-17 quota/429 errors, quota refusal text, or a confirmed
+    exhausted quota hint) from ordinary content/safety ``refusal`` stops, and catches silent
+    connection-loss replies anchored at the start of the assistant text.
     """
     refusal = (stop_reason or "").strip().lower() == "refusal"
     reply = reply_text if isinstance(reply_text, str) else ""
     error_text = step.payload_text if step is not None and step.step_type == ERROR_STEP_TYPE else None
 
     if error_text is None:
-        if refusal and _QUOTA_REPLY_PREFIX_RE.match(reply):
+        if refusal and (_QUOTA_REPLY_RE.search(reply) or quota_exhausted_hint):
             return _quota_failure(
-                reset_after=_reset_after_seconds(reply),
+                reset_after=_reset_after_seconds(reply) or quota_reset_after_seconds,
                 refusal=True,
             )
         return _connection_lost_failure(reply)
 
     api_error = _api_error(error_text)
-    reset_after = _reset_after_seconds(error_text) or _reset_after_seconds(reply)
+    reset_after = (
+        _reset_after_seconds(error_text)
+        or _reset_after_seconds(reply)
+        or quota_reset_after_seconds
+    )
     if _QUOTA_EXHAUSTED_RE.search(error_text) or _QUOTA_STEP_TEXT_RE.search(error_text):
         return _quota_failure(
             reset_after=reset_after,
@@ -405,7 +418,7 @@ def classify_turn_failure(
             needs_fresh_session=True,
         )
     if api_error is None:
-        if refusal and _QUOTA_REPLY_PREFIX_RE.match(reply):
+        if refusal and (_QUOTA_REPLY_RE.search(reply) or quota_exhausted_hint):
             return _quota_failure(reset_after=reset_after, refusal=True)
         conn_lost = _connection_lost_failure(reply)
         if conn_lost is not None:
