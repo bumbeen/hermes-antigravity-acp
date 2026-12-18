@@ -1,9 +1,7 @@
 # Hermes Antigravity ACP
 
-> [!IMPORTANT]
-> **This plugin was entirely vibe coded** using Claude (Anthropic), Gemini (Google), and ChatGPT / Codex (OpenAI). Before installing or trusting it with your setup, have your own AI agent review the source code against how you use Hermes to make sure it actually helps your workflow and behaves the way you expect.
->
-> **Not actively maintained:** This repository is shared as-is to show what is possible with Hermes and Antigravity ACP. Pull requests and issues are turned off — please **fork this repo** if you want additional functionality or customization.
+> [!NOTE]
+> Built with AI-assisted development (Claude, Gemini, and Codex) and shared as a reference implementation for running Hermes Agent with Antigravity ACP. Review the code for your own environment before installing. Issues and pull requests are closed — please fork if you want to customize or extend it.
 
 Standalone **Hermes Agent v1.0.0** `kind: model-provider` plugin that drives the official, unmodified Google Antigravity CLI (`agy acp`) over persistent stateful **Agent Client Protocol (ACP)** sessions.
 
@@ -44,7 +42,7 @@ Install directly from a local checkout or Git URL using the stock Hermes plugin 
 ```bash
 hermes plugins install --enable /path/to/hermes-antigravity-acp
 # or from a git repository:
-hermes plugins install --enable https://github.com/bumbeen/hermes-antigravity-acp
+hermes plugins install --enable https://github.com/lindsboggs/hermes-antigravity-acp
 ```
 
 ---
